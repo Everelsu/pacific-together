@@ -47,6 +47,7 @@ $Defaults.dayclock = @(2, 600)
 $Defaults.itemphysics = @(2, 600)
 $AutoJoin += "itemphysics"
 $AutoJoin += "passengerroll"
+$AutoJoin += "passengernative"
 $Defaults.itemhood = @(2, 420)
 $AutoJoin += "itemhood"
 $Defaults.garageparts = @(2, 420)

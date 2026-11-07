@@ -8,7 +8,7 @@ local function context()
     local pc={Pawn=char}
     local env={os={clock=function()return s.t end},log=function()end,tostring=tostring,
         localPC=function()return pc end,theCar=function()return car end,valid=function(o)return o and o.IsValid and o:IsValid()end,
-        same=function(a,b)return a==b end,dist=function()return s.distance end,
+        same=function(a,b)return a==b end,dist=function()return s.distance end,gliding=function()return false end,
         predictEnter=function(a,b)assert(a==char and b==car);s.predicted=s.predicted+1 end,
         RegisterLoadMapPreHook=function(fn)s.reset=fn end,
         common={lease=function(o)return o end,resolve=function(o)return not s.invalid and o or nil end,
@@ -26,3 +26,15 @@ for _,cancel in ipairs({function(s)s.invalid=true end,function(s)s.distance=601 
 end
 s=context();s.ready=true;assert(s.send()~=nil and s.sent==1 and #s.tasks==0)
 print('PASS passenger entry: waits for baseline, coalesces requests, cancels stale/far/expired/travel requests')
+local file=assert(io.open('mod/PacificTogether/Scripts/session.lua','rb'));local session=file:read('*a');file:close()
+local isolation=assert(session:match('(local LOCAL_ONLY.-)local function refreshBodies'))
+local mode,last,unmuted='client',nil,0
+local env={common={netMode=function()return mode end},PTNative_Mute=function(_,names)last=names end,
+    PTNative_Unmute=function()unmuted=unmuted+1 end}
+local isolate=assert(load(isolation..'return isolate','isolation','t',env))()
+local char={GetAddress=function()return 42 end}
+isolate(char,false);assert(last=='CommandEnterCar|Exit Car'and unmuted==0)
+isolate(char,false);assert(last=='CommandEnterCar|Exit Car'and unmuted==0,'body refresh removed passenger guard')
+isolate(char,true);assert(last:find('On player Burst feedback',1,true)and unmuted==0)
+mode='listen';isolate(char,false);assert(unmuted==1,'host native driver was muted')
+print('PASS passenger isolation: persistent client guard, remote isolation, native host driver allowed')

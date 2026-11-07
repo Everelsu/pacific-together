@@ -46,14 +46,14 @@ return function(T)
             add({check='camera_and_body_follow_roll_'..i,timeout=20,cond=function()
                 if not has('t.roll.'..i)then return false end
                 local car,pc=L.car(),T.localPC()
-                local expected=K:TransformRotation(car:GetTransform(),{Pitch=12,Yaw=28,Roll=0})
+                local expected=car.FirstPersonCamera:K2_GetComponentRotation()
                 local view=pc.PlayerCameraManager:GetCameraRotation()
                 local up,actual=K:GetUpVector(expected),K:GetUpVector(view)
                 local f,g=K:GetForwardVector(expected),K:GetForwardVector(view)
                 local body=T.myPawn().RootComponent.RelativeRotation
                 local cr=car:K2_GetActorRotation()
                 local aligned=K:Dot_VectorVector(K:GetUpVector(cr),K:GetUpVector(r))>0.999
-                local ok=aligned and up.X*actual.X+up.Y*actual.Y+up.Z*actual.Z>0.999
+                local ok=aligned and pc:GetViewTarget():GetAddress()==car:GetAddress() and up.X*actual.X+up.Y*actual.Y+up.Z*actual.Z>0.999
                     and f.X*g.X+f.Y*g.Y+f.Z*g.Z>0.999 and math.abs(body.Pitch)+math.abs(body.Roll)+math.abs(body.Yaw)<0.1
                 stable=ok and stable+1 or 0
                 T.log('PT|info roll %d car=%.1f,%.1f,%.1f body=%.1f,%.1f,%.1f view=%.1f,%.1f,%.1f expected=%.1f,%.1f,%.1f',i,cr.Pitch,cr.Yaw,cr.Roll,body.Pitch,body.Yaw,body.Roll,view.Pitch,view.Yaw,view.Roll,expected.Pitch,expected.Yaw,expected.Roll)

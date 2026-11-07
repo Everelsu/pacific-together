@@ -8,6 +8,7 @@ local UEHelpers = require("UEHelpers")
 
 return function(T)
     local GS = UEHelpers.GetGameplayStatics()
+    local KML=StaticFindObject('/Script/Engine.Default__KismetMathLibrary')
     T.act_loaded = os.date("%H:%M:%S")
     local ACT, jobs, nextId = {}, {}, 0
 
@@ -178,7 +179,13 @@ return function(T)
         local cam = c.PlayerCameraManager:GetCameraLocation()
         local dx, dy, dz = p.X - cam.X, p.Y - cam.Y, p.Z - cam.Z
         local yaw, pitch = math.deg(math.atan(dy, dx)), math.deg(math.atan(dz, math.sqrt(dx * dx + dy * dy)))
-        c:SetControlRotation({ Pitch = pitch, Yaw = yaw, Roll = 0 })
+        local rotation={Pitch=pitch,Yaw=yaw,Roll=0}
+        local view=c:GetViewTarget()
+        if alive(view)and T.cls(view)=='BP_PlayerCarNew_C'and T.cls(c.Pawn)==T.CHAR then
+            rotation=KML:InverseTransformRotation(view:GetTransform(),rotation)
+        end
+        c:SetControlRotation(rotation)
+        yaw,pitch=rotation.Yaw,rotation.Pitch
         return yaw, pitch
     end
     local function angErr(yaw, pitch)
@@ -673,7 +680,7 @@ return function(T)
         assert(door, "no allowed door interactable: " .. cands)
         local parent = pc().Pawn:GetAttachParentActor()
         if alive(parent) and parent:GetAddress() == cc:GetAddress() then
-            return ACT.interact({actor=door:GetFullName(),hold=o.hold or 0.3},job)
+            return ACT.interact({actor=cc:GetFullName(),component='Highlight_ExitDoor',approach=false,hold=o.hold or 0.3},job)
         end
         -- the car is in the way from the other side: first a spot 170 uu outside the door (away from the car's centre), then the door
         local dp, cp = boundsOrigin(door.Highlight.HighlightCollision[1]) or door:K2_GetActorLocation(), cc:K2_GetActorLocation()

@@ -1,5 +1,7 @@
 # Passenger frame and zone motion, 2026-11-07
 
+The camera and transition implementation below is superseded by [native passenger reuse](native-passenger-2026-11-07.md). Zero cabin displacement proved rigid alignment, not native camera inertia. Native driver entry can retain the character pawn while changing the view target to the car; it does not always possess the car.
+
 ## Observed causes
 
 - `seat` and `seatMe` discarded pitch and roll before a keep-world attachment. Native attachment updates could subsequently restore a walking rotation; the old seat guard checked position only.

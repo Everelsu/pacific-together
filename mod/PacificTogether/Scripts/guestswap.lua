@@ -90,4 +90,15 @@ LoopInGameThreadWithDelay(1000, function()
     if ok then done = true; log("PT|guestswap hooked") end
 end)
 
+-- Deny the native transfer before it creates a hand item. The host rejects writes during its baseline.
+local guarded=false
+LoopInGameThreadWithDelay(250,function()
+    if guarded or common.netMode()~='client'or os.getenv('PT_MUTATE')=='noswapguard'then return end
+    guarded=pcall(RegisterHook,'/Game/Characters/PlayerCar/Components/BP_CarPart_Interactive.BP_CarPart_Interactive_C:AllowsPlayerSwap',function(_,allowed)
+        if common.netMode()~='client'then return end
+        local pc=UEHelpers.GetPlayerController();local pawn=pc and pc.Pawn
+        if net.lifecycle()~='active'or(valid(pawn)and(car.gliding(pawn)or valid(pawn:GetAttachParentActor())))then allowed:set(false)end
+    end)
+end)
+
 return M

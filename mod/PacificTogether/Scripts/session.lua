@@ -142,7 +142,11 @@ end
 local LOCAL_ONLY = "CommandEnterCar|Exit Car|PlayerEnteredStorm|PlayerExitStorm|LongInventoryInteract|On player Burst feedback|On Player Ambient Feedback|ReceiveHit"
 local function isolate(c, remote)
     if not PTNative_Mute then return end
-    if remote then PTNative_Mute(c:GetAddress(), LOCAL_ONLY) else PTNative_Unmute(c:GetAddress()) end
+    if remote then PTNative_Mute(c:GetAddress(), LOCAL_ONLY)
+    elseif common.netMode()=='client'then
+        -- Keep the passenger guard installed between car.lua's ticks; native driver entry must not race it.
+        PTNative_Mute(c:GetAddress(),'CommandEnterCar|Exit Car')
+    else PTNative_Unmute(c:GetAddress())end
 end
 local function refreshBodies()
     local w = world()

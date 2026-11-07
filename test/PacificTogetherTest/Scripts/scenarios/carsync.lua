@@ -129,9 +129,9 @@ return function(T)
         add({ run = function()
             local car = L.car()
             S.char = T.myPawn()
-            L.forcePossess(car, S.char)
+            L.enterCar(car)
         end })
-        add({ check = "host_in_car", timeout = 20, cond = function() return L.possessing(L.car()) end })
+        add({ check = "host_in_car", timeout = 20, cond = function() return T.localPC():GetViewTarget():GetAddress()==L.car():GetAddress() and attached(S.char,L.car()) end })
         add({ run = function()
             local car = L.car()
             L.startEngine(car)
@@ -264,6 +264,9 @@ return function(T)
         end
         local cam = T.localPC().PlayerCameraManager:GetCameraLocation()
         local cl = L.toLocal(car, cam)
+        if not met.fp then
+            if T.localPC():GetViewTarget():GetAddress()==car:GetAddress()then met.fp=car.FirstPersonCamera end
+        end
         if not met.fp then
             for _, c in ipairs(FindAllOf("CameraComponent") or {}) do
                 if c:GetFName():ToString() == "FP_Camera" and c:GetOwner():IsValid() and c:GetOwner():GetFullName() == me:GetFullName() then met.fp = c end
@@ -419,9 +422,9 @@ return function(T)
         log("PT|info view against the camera after the car moved: p95 %.2f uu over %d moving frames", p95, n)
         return n > 100 and p95 < 1
     end })
-    add({ check = "guest_cabin_reference_stable", timeout = 1, cond = function()
-        log("PT|info passenger head sway max %.2f uu", met.swayMax)
-        return met.swayMax < 0.25
+    add({ check = "guest_native_camera_inertia", timeout = 1, cond = function()
+        log("PT|info native passenger head travel max %.2f uu", met.swayMax)
+        return met.swayMax>0.1 and met.swayMax<50 and T.localPC():GetViewTarget():GetAddress()==L.car():GetAddress()
     end })
     add({ check = "guest_car_settled", timeout = 20, cond = function()
         local m = got("t.settled")
