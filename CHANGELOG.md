@@ -12,12 +12,14 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 ### Changed
 
 - Smoother car movement, wheel rotation, steering and suspension on the guest, with a steady passenger view.
+- Passengers follow the car's pitch and roll, can look around inside, and return to the walking camera when leaving.
 - The bobblehead, hanging ornament and ignition key follow the host's motion.
 - Smoother thrown-item movement, preserving throw velocity and rotation.
 - The guest's day clock follows the host through loading; time synchronization is confirmed before the loading screen clears.
 
 ### Fixed
 
+- Entering before initial world synchronization finishes waits for the host, preventing an unconfirmed local passenger seat.
 - Removed car parts keep their paint and decals in hands, on the ground, after pickup and when installed again. Other players see the same appearance.
 - Dropped items and car parts retain health, durability, fuel and battery charge instead of returning to full condition.
 - Part lockers and shared containers load their contents on joining and synchronize item placement and changes.

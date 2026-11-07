@@ -451,6 +451,8 @@ end)
 local LEG_BONES = { "thigh_l", "thigh_r" }
 local function sitPose(char, on)
     if os.getenv("PT_MUTATE") == "nosit" then return end
+    -- Native driver mode suppresses the walking rotation solver without possessing the car.
+    char['Set ALS_MovementMode Event'](char,on and 5 or 1)
     local ok, sv = pcall(require, "survivor")
     if ok then sv.sit(char, on) end
     pcall(function()
@@ -460,6 +462,10 @@ local function sitPose(char, on)
     end)
 end
 local seated = {} -- host: guest character full name -> true while our seat() holds it (the game attaches a new character as DRIVER, playtest 2026-10-23)
+local function seatRotationError(char)
+    local r=char.RootComponent.RelativeRotation
+    return math.abs((r.Pitch+180)%360-180)+math.abs((r.Yaw+180)%360-180)+math.abs((r.Roll+180)%360-180)
+end
 -- what is under a spot on this side: "z=<impact z>" or "none" (diagnostic for the guest falling through the map after leaving the car)
 local function groundAt(who, p)
     local ok, r = pcall(function()
@@ -487,7 +493,7 @@ local function seat(char, car)
     pcall(function() char.CharacterMovement:DisableMovement() end)
     char:SetActorEnableCollision(false)
     local r = car:K2_GetActorRotation()
-    char:K2_SetActorLocationAndRotation(toWorld(car, lp), { Pitch = 0, Yaw = r.Yaw, Roll = 0 }, false, {}, true)
+    char:K2_SetActorLocationAndRotation(toWorld(car, lp), r, false, {}, true)
     char:K2_AttachToActor(car, NONE, 1, 1, 1, false)
     sitPose(char, true)
     -- tell the guest at once: the engine's attachment replication reached it 4-14 s later (it stood frozen by the shut door)
@@ -531,8 +537,8 @@ LoopInGameThreadWithDelay(16, function()
                 g.mesh:K2_SetWorldLocation(vec(m.X + w.X - l.X, m.Y + w.Y - l.Y, m.Z + w.Z - l.Z), false, {}, true)
             else
                 g.a:K2_SetActorLocation(w, false, {}, true)
-                local k, d = math.min(1, t / g.times[2]), ((g.yaw1 - g.yaw0 + 180) % 360) - 180
-                g.a:K2_SetActorRotation({ Pitch = 0, Yaw = g.yaw0 + d * k, Roll = 0 }, true)
+                local target = g.enter and g.car:K2_GetActorRotation() or {Pitch=0,Yaw=g.yaw1,Roll=0}
+                g.a:K2_SetActorRotation(kml():RLerp(g.rot0, target, math.min(1,t/g.times[2]),true), true)
             end
             if t >= g.times[2] then
                 glides[key] = nil
@@ -574,7 +580,7 @@ local function glideIn(char, car, seatLocal, after)
     local from = toLocal(car, char:K2_GetActorLocation())
     local mid = doorPoint(car, from) or from
     glideFlags(char, true)
-    glides[char:GetFullName()] = { a = char, car = car, actorLease = common.lease(char), carLease = common.lease(car), t0 = os.clock(), times = GLIDE_IN, yaw0 = char:K2_GetActorRotation().Yaw,
+    glides[char:GetFullName()] = { a = char, car = car, actorLease = common.lease(char), carLease = common.lease(car), t0 = os.clock(), times = GLIDE_IN, rot0 = char:K2_GetActorRotation(), enter=true,
         yaw1 = car:K2_GetActorRotation().Yaw, pts = { from, vec(mid.X, mid.Y, from.Z), seatLocal }, after = after }
 end
 -- the exit spot on the passenger side: the game's own safe exit point is the driver's, mirrored across the car's centre line
@@ -672,6 +678,7 @@ net.on("g.car.exit", function(pc)
     end
     seated[char:GetFullName()] = nil
     char:K2_DetachFromActor(1, 1, 1)
+    char:K2_SetActorRotation({Pitch=0,Yaw=car:K2_GetActorRotation().Yaw+90,Roll=0},true)
     sitPose(char, false)
     -- the game's own exit spot for the driver (traces for a free, grounded place): a fixed 2.5 m to the left put the guest inside the
     -- ground or a rail on a highway (hand play 2026-10-24, stuck under the road); beside the driver's door when it finds none
@@ -724,6 +731,7 @@ net.on("g.car.exit", function(pc)
             -- profile Custom): with the actor's collision back on it still fell through the ground on the host (zoneexit)
             if char.CapsuleComponent:GetCollisionEnabled() == 0 then char.CapsuleComponent:SetCollisionEnabled(3) end -- QueryAndPhysics
             char.CharacterMovement:SetMovementMode(1, 0)
+            sitPose(char,false) -- possession can restore the driver's animation mode after the first exit reset
         end
     end
     common.defer(150, function()
@@ -763,6 +771,7 @@ LoopInGameThreadWithDelay(16, function()
                 log("PT|car guest attached by the game, moved to the passenger seat")
                 seat(char, car)
             end
+            if on and seatRotationError(char)>0.1 then char:K2_SetActorRelativeRotation({Pitch=0,Yaw=0,Roll=0},false,{},true) end
         end
     end)
 end)
@@ -777,8 +786,9 @@ local function hermite(a, b, s, k)
     local s2, s3 = s * s, s * s * s
     local h00, h10, h01, h11 = 2 * s3 - 3 * s2 + 1, s3 - 2 * s2 + s, -2 * s3 + 3 * s2, s3 - s2
     local function ax(c, vk) return h00 * a[c] + h10 * h * a[vk] + h01 * b[c] + h11 * h * b[vk] end
-    local function ang(c) return a[c] + wrap(b[c] - a[c]) * s end
-    return vec(ax("x", "vx"), ax("y", "vy"), ax("z", "vz")), { Pitch = ang("pitch"), Yaw = ang("yaw"), Roll = ang("roll") }
+    -- Quaternion interpolation keeps a rollover continuous through Euler's pitch singularity.
+    local rot = kml():RLerp({Pitch=a.pitch,Yaw=a.yaw,Roll=a.roll}, {Pitch=b.pitch,Yaw=b.yaw,Roll=b.roll}, s, true)
+    return vec(ax("x", "vx"), ax("y", "vy"), ax("z", "vz")), rot
 end
 local function sample_at(buf, r, k)
     local n = #buf
@@ -808,7 +818,8 @@ end
 
 -- Keep the host's sample times: packet arrival gaps are not the car's travel time.
 local carMotion,carClock
-RegisterLoadMapPreHook(function()carMotion,carClock=nil,nil end)
+local carPending = {}
+RegisterLoadMapPreHook(function()carMotion,carClock=nil,nil;carPending={} end)
 net.on("g.motion.car",function(_,data)
     if common.netMode()~="client" or not net.hostSupports("car-motion") or #data>1024 then return end
     local fields={}
@@ -825,6 +836,8 @@ net.on("g.motion.car",function(_,data)
     carClock=carClock and carClock+math.max(-0.0005,math.min(0.0005,(offset-carClock)*0.01)) or offset
     carMotion={source=fields[2],tm=fields[2]+carClock,t=t,
         p=vec(fields[3],fields[4],fields[5]),r={Pitch=fields[6],Yaw=fields[7],Roll=fields[8]},v=vec(fields[9],fields[10],fields[11])}
+    carPending[#carPending+1] = carMotion
+    if #carPending > 64 then table.remove(carPending, 1) end
 end)
 LoopInGameThreadWithDelay(50,function()
     if common.netMode()~="listen" then return end
@@ -842,6 +855,53 @@ end)
 -- the actor ticks, before the camera: the step runs there, the loop only stands in when the tick stops (mutation nocartick: loop only).
 local TICK = os.getenv("PT_MUTATE") ~= "nocartick"
 local LOOK = os.getenv("PT_MUTATE") ~= "nocarlook"
+local passengerView, viewHooked
+local function updatePassengerView()
+    local v = passengerView
+    if not v then return end
+    local char, car, pc = common.resolve(v.char), common.resolve(v.car), localPC()
+    if not (char and car and pc and same(pc.Pawn,char) and same(char:GetAttachParentActor(),car)) then return end
+    -- As with the driver's car camera, look input is in the cabin frame, including when upside down.
+    char.FP_Camera:K2_SetWorldRotation(kml():TransformRotation(car:GetTransform(), pc:GetControlRotation()), false, {}, true)
+end
+local function beginPassengerView(char,car)
+    if passengerView or not LOOK then return end
+    local pc = localPC()
+    local camera = char.FP_Camera
+    local parent=camera.AttachParent
+    passengerView = {char=common.lease(char),car=common.lease(car),pawnControl=camera.bUsePawnControlRotation,
+        parent=common.lease(parent),socket=camera.AttachSocketName,
+        transform=kml():MakeRelativeTransform(camera:K2_GetComponentToWorld(),parent:K2_GetComponentToWorld())}
+    local look = kml():InverseTransformRotation(car:GetTransform(), pc:GetControlRotation())
+    camera.bUsePawnControlRotation = false
+    -- The walking spring arm updates after actor ticks; mount the existing camera on the car instead.
+    camera:K2_AttachToComponent(car.RootComponent,NONE,1,1,1,false)
+    pc:SetControlRotation({Pitch=look.Pitch,Yaw=look.Yaw,Roll=0})
+    if not viewHooked then
+        RegisterHook(char:GetClass():GetFullName():gsub('^%S+ ', '')..':ReceiveTick', function() end, function(self)
+            if passengerView and same(common.resolve(passengerView.char),self:get()) then updatePassengerView() end
+        end)
+        viewHooked = true
+    end
+    updatePassengerView()
+end
+local function endPassengerView()
+    local v = passengerView
+    passengerView = nil
+    local char,pc = v and common.resolve(v.char),localPC()
+    if char and valid(char.FP_Camera) then
+        local camera = char.FP_Camera
+        local look = camera:K2_GetComponentRotation()
+        local parent=common.resolve(v.parent)
+        if parent then
+            camera:K2_AttachToComponent(parent,v.socket,1,1,1,false)
+            camera:K2_SetRelativeTransform(v.transform,false,{},true)
+        end
+        camera.bUsePawnControlRotation = v.pawnControl
+        if pc and same(pc.Pawn,char) then pc:SetControlRotation({Pitch=look.Pitch,Yaw=look.Yaw,Roll=0}) end
+    end
+end
+RegisterLoadMapPreHook(function() passengerView=nil end)
 local followed, followLoop, followUnmute = nil, nil, nil
 local tickStep, tickAt, tickHooked = nil, 0, false
 local function hookTick(car)
@@ -1011,7 +1071,7 @@ local function follow(car)
     -- placed on the last sample's end point: nothing to do until the host's car moves again (a parked car cost the guest this
     -- loop's full price every frame, ~0.5 ms; part of 1-4 s a minute in the rendered profile, 2026-10-24)
     local settled = false
-    local lookYaw = car:K2_GetActorRotation().Yaw
+    local renderAt
     local name = car:GetFullName()
     log("PT|car follow %s", name)
     followed = name
@@ -1064,16 +1124,22 @@ local function follow(car)
                     local s = {}
                     for i, g in ipairs(gaps) do s[i] = g end
                     table.sort(s)
-                    target = math.max(0.1, math.min(0.25, 1.5 * s[math.ceil(#s * 0.95)] + 0.02))
+                    target = math.max(0.1, math.min(0.5, 1.5 * s[math.ceil(#s * 0.95)] + 0.02))
                 else
                     delay = target
                 end
                 last = { t = t, tm = tm, source=motion and motion.source, x = p.X, y = p.Y, z = p.Z, vx = v.X, vy = v.Y, vz = v.Z, pitch = r.Pitch, yaw = r.Yaw, roll = r.Roll }
-                table.insert(buf, last)
-                if #buf > 64 then table.remove(buf, 1) end
+                local pending = motion and carPending or { {p=p,r=r,v=v,tm=tm,t=t} }
+                for _, m in ipairs(pending) do
+                    buf[#buf+1] = {tm=m.tm,x=m.p.X,y=m.p.Y,z=m.p.Z,vx=m.v.X,vy=m.v.Y,vz=m.v.Z,pitch=m.r.Pitch,yaw=m.r.Yaw,roll=m.r.Roll}
+                    if #buf>64 then table.remove(buf,1) end
+                end
+                if motion then carPending={} end
             end
-            delay = delay + (target - delay) * 0.01
-            local to, rot = sample_at(buf, t - delay, "tm")
+            delay = delay + (target - delay) * math.min(1,dt*2)
+            -- Never rewind the presentation clock when jitter makes the buffer grow.
+            renderAt = renderAt and renderAt + dt * math.max(0.9,math.min(1.1,1+(t-delay-renderAt)*0.5)) or t-delay
+            local to, rot = sample_at(buf, renderAt, "tm")
             if to then
                 if physical then
                     to = kml():VInterpTo(car:K2_GetActorLocation(), to, dt, 10)
@@ -1095,15 +1161,7 @@ local function follow(car)
                 for _,entry in ipairs(cosmeticPose)do
                     entry.body:K2_SetWorldTransform(kml():ComposeTransforms(entry.relative,after),false,{},true)
                 end
-                local turn = wrap(rot.Yaw - lookYaw)
-                lookYaw = rot.Yaw
-                local pc = localPC()
-                if LOOK and math.abs(turn) > 0.0001 and pc
-                    and valid(pc.Pawn) and same(pc.Pawn:GetAttachParentActor(), car) then
-                    -- ControlRotation is world-space; carry the passenger's current look through the car's turn.
-                    local view = pc:GetControlRotation()
-                    pc:SetControlRotation({ Pitch = view.Pitch, Yaw = view.Yaw + turn, Roll = view.Roll })
-                end
+                updatePassengerView()
             end
             -- past the last sample by more than sample_at's 0.25 s of extrapolation: the pose no longer changes
             if last and t - delay > last.tm + 0.3 then settled = true end
@@ -1144,6 +1202,7 @@ local function seatErr(char, car, off)
     return dist(toLocal(car, char:K2_GetActorLocation()), vec(o.X, o.Y, o.Z))
 end
 local function stopRide(char)
+    endPassengerView()
     if riding then CancelDelayedAction(riding.loop) end
     riding = nil
     if valid(char) then
@@ -1164,6 +1223,7 @@ net.on("g.car.out", function(_, data)
     local function placed()
         if not valid(me) then return end
         me:K2_SetActorLocation(spot, false, {}, true)
+        sitPose(me,false)
         pcall(function() me:SetActorEnableCollision(true); me.CharacterMovement:SetMovementMode(1, 0) end)
         log("PT|car exit ground on the guest %s", groundAt(me, spot))
     end
@@ -1172,7 +1232,7 @@ net.on("g.car.out", function(_, data)
         local l = toLocal(car, spot)
         local mid = doorPoint(car, l) or l
         glideFlags(me, true)
-        glides[me:GetFullName()] = { a = me, car = car, actorLease = common.lease(me), carLease = common.lease(car), t0 = os.clock(), times = GLIDE_OUT, yaw0 = me:K2_GetActorRotation().Yaw,
+        glides[me:GetFullName()] = { a = me, car = car, actorLease = common.lease(me), carLease = common.lease(car), t0 = os.clock(), times = GLIDE_OUT, rot0 = me:K2_GetActorRotation(),
             yaw1 = car:K2_GetActorRotation().Yaw + 90, pts = { seatAt, vec(mid.X, mid.Y, (seatAt.Z + l.Z) / 2), l }, after = placed }
     else
         placed()
@@ -1197,27 +1257,29 @@ local function ride(char, car, off)
         -- the host's seat message comes before the replicated offset: its offset until the replicated one arrives
         if off and not same(char.AttachmentReplication.AttachParent, car) then o = off end
         char:K2_SetActorRelativeLocation(vec(o.X, o.Y, o.Z), false, {}, true)
+        char:K2_SetActorRelativeRotation({Pitch=0,Yaw=0,Roll=0}, false, {}, true)
     end
     place()
+    beginPassengerView(char,car)
     sitPose(char, true)
     local fixes = 0
     local loop
     loop = LoopInGameThreadWithDelay(1, function()
         -- the pawn and car of a world that was freed: reading them is an access violation pcall cannot catch (guest rejoin crash)
-        if os.getenv("PT_MUTATE") ~= "noridefree" and not (valid(char) and valid(car)) then CancelDelayedAction(loop); riding = nil; return end
+        if os.getenv("PT_MUTATE") ~= "noridefree" and not (valid(char) and valid(car)) then CancelDelayedAction(loop); endPassengerView(); riding = nil; return end
         local ok = pcall(function()
             if not same(char:GetAttachParentActor(), car) then
                 log("PT|car left the seat (fixes=%d)", fixes)
                 stopRide(char)
                 return
             end
-            if seatErr(char, car, off) > 1 then
+            if seatErr(char, car, off) > 1 or seatRotationError(char)>0.1 then
                 fixes = fixes + 1
                 if fixes <= 3 then log("PT|car seat guard n=%d", fixes) end
                 place()
             end
         end)
-        if not ok then CancelDelayedAction(loop); riding = nil end
+        if not ok then CancelDelayedAction(loop); endPassengerView(); riding = nil end
     end)
     riding = { loop = loop, car = car:GetFullName() }
     log("PT|car riding %s offset=%.1f,%.1f,%.1f", car:GetFullName(), char.AttachmentReplication.LocationOffset.X,
@@ -1227,7 +1289,7 @@ end
 local function seatMe(me, car, off)
     stopGlide(me) -- our own entry glide ends here at the latest
     local r = car:K2_GetActorRotation()
-    me:K2_SetActorRotation({ Pitch = 0, Yaw = r.Yaw, Roll = 0 }, true) -- facing forward, as the host seats the body
+    me:K2_SetActorRotation(r, true)
     me:K2_AttachToActor(car, NONE, 1, 1, 1, false)
     ride(me, car, off)
 end
@@ -1258,7 +1320,8 @@ local function predictEnter(me, car)
         end
         common.defer(4000, function() pcall(function()
             if seatConfirmedAt >= t0 or not (common.resolve(meLease) and common.resolve(carLease))
-                or not same(localPC() and localPC().Pawn, me) or same(me.AttachmentReplication.AttachParent, car) then return end
+                or not same(localPC() and localPC().Pawn, me)
+                or (not net.hostSupports('intents') and same(me.AttachmentReplication.AttachParent, car)) then return end
             if same(me:GetAttachParentActor(), car) then pcall(function() me:K2_DetachFromActor(1, 1, 1) end) end
             stopRide(me)
             local d = doorPoint(car, PASSENGER)
@@ -1424,8 +1487,29 @@ end)
 
 -- C1: the game's door interaction ends in the door's EnterCar, then a broadcast of CommandEnterCar to every character of
 -- this process, ours included (muted below). The intent goes to the host.
+local pendingEnter
+RegisterLoadMapPreHook(function()pendingEnter=nil end)
 local function sendEnter()
     local char = localPC() and localPC().Pawn
+    if net.lifecycle()~='active' then
+        local car=theCar(false)
+        if not pendingEnter and valid(char) and car then
+            local request={char=common.lease(char),car=common.lease(car),at=os.clock()}
+            pendingEnter=request
+            log('PT|car enter waiting for baseline')
+            local function retry()
+                if pendingEnter~=request then return end
+                local me,c=common.resolve(request.char),common.resolve(request.car)
+                if not (me and c and common.netMode()=='client' and same(localPC()and localPC().Pawn,me))
+                    or os.clock()-request.at>180 or dist(me:K2_GetActorLocation(),c:K2_GetActorLocation())>600 then pendingEnter=nil;return end
+                if net.lifecycle()~='active' then common.defer(100,retry);return end
+                pendingEnter=nil
+                if not valid(me:GetAttachParentActor()) then sendEnter();predictEnter(me,c) end
+            end
+            common.defer(100,retry)
+        end
+        return
+    end
     log("PT|car enter intent sent=%s", tostring(net.toHost("g.car.enter")))
     return char
 end
@@ -1471,8 +1555,8 @@ local function hookAll()
                 end
                 if suffix == "" and slot == "SLOT_FrontRightDoor" and not riding and valid(me) and not gliding(me)
                     and not valid(me:GetAttachParentActor()) and os.getenv("PT_MUTATE") ~= "nopassdoor" then
-                    sendEnter()
-                    predictEnter(me, car)
+                    local ready=sendEnter()
+                    if ready then predictEnter(ready, car) end
                 end
             end)
         end)

@@ -28,11 +28,11 @@ return function(T)
         end)
         return ok and r
     end
-    -- every BaseNewCar of this world (FindAllOf includes subclasses; PendingKill ones are left out)
+    -- Only the drivable wagon; zone maps also contain abandoned BaseNewCars.
     function L.cars()
         local r = {}
         -- a destroyed car stays IsValid (also for KismetSystemLibrary) until GC and sits at 0,0,0 (runs 20261019-195752, -201151)
-        for _, c in ipairs(FindAllOf("BaseNewCar") or {}) do if L.alive(c) and not L.destroyed(c) and T.inWorld(c) then r[#r + 1] = c end end
+        for _, c in ipairs(FindAllOf("BP_PlayerCarNew_C") or {}) do if L.alive(c) and not L.destroyed(c) and T.inWorld(c) then r[#r + 1] = c end end
         return r
     end
     -- the host's car: on the host its only car, on the guest the replicated one (a Role 3 car there is the guest's own copy)

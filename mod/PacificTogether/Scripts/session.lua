@@ -153,6 +153,11 @@ local function refreshBodies()
     local own = (valid(pc.Pawn) and pc.Pawn:IsA(StaticFindObject("/Script/PenDriverPro.BaseCharacter"))) and pc.Pawn or (cm and cm.CharacterActor)
     for _, c in ipairs(FindAllOf("BaseCharacter") or {}) do
         if inWorld(c, w) then
+            -- The host possesses the car while driving; its unpossessed character must stay relevant to guests.
+            if c:HasAuthority() and common.netMode() == 'listen' and not c.bAlwaysRelevant then
+                c.bAlwaysRelevant = true
+                c:ForceNetUpdate()
+            end
             local remote = not same(c, pc.Pawn) and not same(c, own)
             isolate(c, remote)
             -- the survivor parts (survivor.lua, the Rogue) replace the visible mannequin when they are on

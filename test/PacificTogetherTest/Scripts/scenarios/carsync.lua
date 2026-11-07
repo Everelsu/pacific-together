@@ -111,7 +111,7 @@ return function(T)
             add({run=function()T.console("open "..T.GARAGE.."?listen")end})
             add(T.onMap("RB_Garage",120))
         else
-            for _, s in ipairs(T.loadFixture("garage")) do add(s) end
+            for _, s in ipairs(T.loadFixture((os.getenv('PT_FIXTURE')or'garage'):match('[^,]+')or'garage')) do add(s) end
         end
         add({ check = "host_listen_garage", timeout = 30, cond = function() return T.netMode() == "listen" and T.listening() end })
         add({ check = "host_guest_in_garage", timeout = 240, cond = function() return S.guestChar() ~= nil end })
@@ -136,6 +136,11 @@ return function(T)
             local car = L.car()
             L.startEngine(car)
             start = car:K2_GetActorLocation()
+            local cosmetics='key'
+            for _,e in ipairs({{'BP_CarPart_Cosmetic_Bobble_Base_C','bobble'},{'BP_CarPart_Hanging_Base_C','hanging'}})do
+                if #L.attachedOf(car,e[1])>0 then cosmetics=cosmetics..','..e[2] end
+            end
+            send('t.cosmetics',cosmetics)
             send("t.drive")
             L.drive(car, 4)
             local last, startRot, still = nil, car:K2_GetActorRotation(), { t = L.now(), p = start }
@@ -267,7 +272,8 @@ return function(T)
         if met.fp and speed > 150 then
             local fl, r = met.fp:K2_GetComponentLocation(), met.fp.RelativeLocation
             met.lags[#met.lags + 1] = L.d(fl, cam)
-            met.swayMax = math.max(met.swayMax, math.sqrt(r.X ^ 2 + r.Y ^ 2 + r.Z ^ 2))
+            met.fpRest = met.fpRest or {X=r.X,Y=r.Y,Z=r.Z}
+            met.swayMax = math.max(met.swayMax, L.d(r,met.fpRest))
         end
         if not met.cam0 then met.cam0 = cl end
         -- the camera manager's location is the last frame's view: compare it with the car where it was then, too
@@ -287,7 +293,7 @@ return function(T)
         met.last, met.t = p, t
     end
 
-    add({ check = "client_in_garage", timeout = 400, cond = function() return T.netMode() == "client" and T.map() == "RB_Garage" and T.cls(T.myPawn()) == T.CHAR end })
+    add({ check = "client_in_world", timeout = 400, cond = function() return T.netMode() == "client" and T.map() ~= "RB_MainMenu" and L.car() and T.cls(T.myPawn()) == T.CHAR end })
     add({ wait = 8 })
     -- the guest's own copy of the car is gone once the host's replicated one is there
     add({ check = "guest_one_car", timeout = 60, cond = function()
@@ -299,6 +305,8 @@ return function(T)
         local c = L.car()
         return c ~= nil and cm().NewCarActor:IsValid() and cm().NewCarActor:GetFullName() == c:GetFullName()
     end })
+    add({run=function()T.intent('g.net.testready','')end})
+    add({check='guest_baseline_ready',timeout=180,cond=function()return got('t.baseline')~=nil end})
     -- through the game's door: stand next to it, run the interaction's own entry (as the highlight does)
     add({ run = function()
         local car, c = L.car(), T.myPawn()
@@ -363,18 +371,20 @@ return function(T)
     add({ check = "guest_drive_stopped", timeout = DRIVE_S + 60, cond = function() return got("t.stop") ~= nil end })
     add({ run = function() L.measuring = false; measureMotion(nil, nil, true) end })
     add({check="cosmetics_remain_on_car",timeout=1,cond=function()
+        local wanted=got('t.cosmetics');if not wanted then return false end
         local pass=true
         for key,stat in pairs(cosmeticStats)do
             log("PT|info cosmetic %s samples=%d maxDistance=%.2f",key,stat.n,stat.max)
-            if stat.n<30 or stat.max>(key=="key"and 300 or 100) then pass=false end
+            if wanted.data:find(key,1,true)and(stat.n<30 or stat.max>(key=="key"and 300 or 100)) then pass=false end
         end
         return pass
     end})
     add({check="cosmetics_wobble_in_car_frame",timeout=1,cond=function()
+        local wanted=got('t.cosmetics');if not wanted then return false end
         local pass=true
         for key,stat in pairs(cosmeticStats)do
             log("PT|info cosmetic %s swing=%.3f deg",key,stat.swing or 0)
-            if (stat.swing or 0)<0.1 then pass=false end
+            if wanted.data:find(key,1,true)and(stat.swing or 0)<0.1 then pass=false end
         end
         return pass
     end})

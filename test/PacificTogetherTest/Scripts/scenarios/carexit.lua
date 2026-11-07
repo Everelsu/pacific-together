@@ -61,7 +61,7 @@ return function(T)
         end })
         add({ run = function() sendGuest("t.walk") end })
         add({ check = "guest_walked_on_own_side", timeout = 60, cond = function() return has("t.r2") and d3(unpos(got["t.r2"]), unpos(got["t.r1"])) > 150 end })
-        add({ check = "host_sees_guest_walked", timeout = 10, cond = function() return d3(L.guestChar():K2_GetActorLocation(), out1) > 150 end })
+        add({ check = "host_sees_guest_walked", timeout = 10, cond = function() return d3(L.guestChar():K2_GetActorLocation(), out1) > 150 and L.guestChar().ALS_MovementMode==1 end })
         add({ wait = 2 })
         return steps
     end
@@ -98,6 +98,7 @@ return function(T)
         end })
     end
     add({ run = function() sendHost("t.r2", pos(T.myPawn())) end })
+    add({check='guest_walking_animation_restored',timeout=5,cond=function()return T.myPawn().ALS_MovementMode==1 and T.myPawn().FP_Camera.AttachParent:GetFName():ToString()=='CameraSocketLoc'end})
     add({ wait = 3 })
     return steps
 end
