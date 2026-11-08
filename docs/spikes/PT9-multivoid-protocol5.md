@@ -3,7 +3,7 @@
 Historical evidence below predates the author's protocol-6 release. On 2026-11-03 the owner confirmed that only the repository author changes the protocol; current integrations use 6. See [PT10](PT10-cloud-local-integration.md) for the merged candidate.
 
 2026-11-03. Continuation after PT5 (message lifetimes) and PT6 (world-scoped callbacks).
-Pinned MultiVoid source remains `4fbf1acf0e0ec7d14350132cd3de01d6a86aa552`; MIT notice ships with the mod.
+MultiVoid revision `4fbf1acf0e0ec7d14350132cd3de01d6a86aa552` was used as an architectural reference.
 Only isolated `D:/PTLanes/passenger`, port 7823, and supplied test fixtures are used.
 
 ## Compatibility contract

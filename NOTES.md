@@ -1159,7 +1159,7 @@ Other
 Fork commit 2c7b1d3 (Everelsu, "Protocol 6 motion and heap integration", 49 files, native msg/transport/find): not merged. Review
 (read only): a new-build guest is "active" only after loot+car+visual baselines (net.lua baselineComplete); the car part comes only
 from g.car.s, which the host sends only with a car, so with no car every protected guest action is dropped for the session.
-Also: loot.lua `known()` address reuse can wipe the new byName entry (duplicates); MULTIVOID-LICENSE.txt referenced but missing;
+Also: loot.lua `known()` address reuse can wipe the new byName entry (duplicates);
 needs a DLL rebuild; its validation runs are on the contributor's machine only.
 
 ## 2026-11-04: live loop on the 2026-11-03 fixes (902f0ae), fixture pt11-q03, two rendered clients

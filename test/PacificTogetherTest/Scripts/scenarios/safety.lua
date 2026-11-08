@@ -37,7 +37,11 @@ return function(T)
     local steps = {
         T.onMap("RB_MainMenu", 90),
         { wait = 5 },
-        { run = function() T.log("PT|info own game: UserNewGame(6, STORY) -> %s", tostring(T.saveMgr():UserNewGame(6, 1))) end },
+        { run = function()
+            -- The guest's temporary own game must not claim the host's test port.
+            PTNative_SetAutoListen(false)
+            T.log("PT|info own game: UserNewGame(6, STORY) -> %s", tostring(T.saveMgr():UserNewGame(6, 1)))
+        end },
         { check = "client_own_game", timeout = 240, cond = function() return not ({ RB_MainMenu = 1, none = 1 })[T.map()] end },
         { wait = 20 },
         { run = function() T.quitToMenu() end },

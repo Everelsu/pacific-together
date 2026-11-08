@@ -160,7 +160,7 @@ class PacificTogetherNative : public CppUserModBase
     PacificTogetherNative() : CppUserModBase()
     {
         ModName = STR("PacificTogether");
-        ModVersion = STR("0.0.5");
+        ModVersion = STR("0.9.0");
         ModDescription = STR("Pacific Together native layer");
         ModAuthors = STR("Pacific Together contributors");
         Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native loaded\n"));

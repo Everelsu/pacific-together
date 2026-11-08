@@ -1,7 +1,7 @@
 -- Actual damaged car parts, the garage wreck, saved vegetation and passenger hood filtering.
 return function(T)
     local L=require('scenarios.sessionlib')(T)
-    local ids=assert(loadfile('ue4ss/Mods/PacificTogether/Scripts/ids.lua'))()
+    local ids=require('scenarios.itemlib')(T)
     local got={};local function poll()while true do local k,d=PTNative_MsgPoll('t.gparts.');if not k then return end;got[k:sub(10)]=d end end
     local function has(k)poll();return got[k]~=nil end
     local function send(k,d)

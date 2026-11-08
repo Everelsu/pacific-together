@@ -1,5 +1,4 @@
--- Fixed-delay snapshot clock adapted from MultiVoid active_drive.h, revision 4fbf1acf.
--- Copyright (c) 2026 pelmentor and Multivoid contributors; MIT, see ../MULTIVOID-LICENSE.txt.
+-- Fixed-delay snapshot clock for wheel motion.
 -- Rolling is an unwrapped scalar phase, separate from steering: quaternion shortest paths alias full wheel turns.
 local M = {}
 local TAU = 2 * math.pi

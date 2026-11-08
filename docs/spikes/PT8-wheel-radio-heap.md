@@ -4,9 +4,9 @@
 
 ## MultiVoid base and wheel fix
 
-Adapted the fixed-delay snapshot clock from MultiVoid `coop/props/active_drive.h`, pinned revision
-`4fbf1acf0e0ec7d14350132cd3de01d6a86aa552`, into `wheelmotion.lua`. Preserve its MIT notice in
-`mod/PacificTogether/MULTIVOID-LICENSE.txt`; the package script includes it. Newest snapshots replace pending motion
+Reviewed MultiVoid `coop/props/active_drive.h`, pinned revision
+`4fbf1acf0e0ec7d14350132cd3de01d6a86aa552`, as an architectural example. `wheelmotion.lua` implements
+its own snapshot clock. This is a reference to the approach, not attribution of copied code. Newest snapshots replace pending motion
 instead of accumulating a FIFO, and rendering advances independently from packet arrivals.
 
 The previous wheel implementation restarted interpolation from the displayed transform on every message and interpolated

@@ -9,6 +9,7 @@ local common = require("common")
 local safety = require("safety")
 local net = require("net")
 local tint=require("itemtint")
+local itemlight=require("itemlight")
 local log = common.log
 
 local M = {}
@@ -87,7 +88,13 @@ local function localState()
     local on, kind = 0, "none"
     local ok, v = pcall(function() return h.IsOn end)
     if ok and v == true then on = 1 end
+    local lightOk, component = pcall(function() return h.BP_ToggleableLightComponent end)
+    if lightOk and valid(component) then
+        local state = {}; component:IsLightOn(state)
+        on = state.LightOn and 1 or 0
+    end
     if h:K2_GetComponentsByClass(LIGHT)[1] then kind = h:GetClass():GetFName():ToString():find("Camping", 1, true) and "point" or "spot" end
+    if valid(arch) and arch:GetFName():ToString():find("IA_Tool_Throw_Flare", 1, true) then kind = "point" end
     return string.format("%s|%d|%d|%s|%s", valid(arch) and arch:GetFName():ToString() or "?", arch.Size or 0, on, kind, held.parts)
 end
 
@@ -217,21 +224,26 @@ local function build(char, st)
     end
     m.actor = m.parts[1]
     if m.on then
-        local a = spawn(char, m.kind == "point" and "/Script/Engine.PointLight" or "/Script/Engine.SpotLight")
-        local lc = a.LightComponent
-        lc:SetMobility(2)
-        -- the potato flashlight's own values (intensity is unitless here: the level's lamps are 2..160, the torch 80000)
-        local bio = m.arch == "IA_Tool_Toggle_Flashlight_Bio"
-        lc:SetLightColor(bio and { R = 1, G = 0.165, B = 0.888, A = 1 } or { R = 1, G = 0.77, B = 0.75, A = 1 }, true)
-        if bio then
-            lc.bUseInverseSquaredFalloff = false; lc.LightFalloffExponent = 2
-            lc:SetIntensity(100); lc:SetAttenuationRadius(2000); lc:SetOuterConeAngle(75)
-        elseif m.kind == "point" then
-            lc:SetIntensity(20000); lc:SetAttenuationRadius(800)
-        else
-            lc:SetIntensity(80000); lc:SetAttenuationRadius(1350); lc:SetOuterConeAngle(36)
+        itemlight.visuals(m.actor, m.arch)
+        if not m.arch:find("IA_Tool_Throw_Flare", 1, true) then
+            local a = spawn(char, m.kind == "point" and "/Script/Engine.PointLight" or "/Script/Engine.SpotLight")
+            local lc = a.LightComponent
+            lc:SetMobility(2)
+            -- the potato flashlight's own values (intensity is unitless here: the level's lamps are 2..160, the torch 80000)
+            local bio = m.arch == "IA_Tool_Toggle_Flashlight_Bio"
+            lc:SetLightColor(bio and { R = 1, G = 0.165, B = 0.888, A = 1 } or { R = 1, G = 0.77, B = 0.75, A = 1 }, true)
+            if not itemlight.beam(lc, m.arch) then
+                if bio then
+                    lc.bUseInverseSquaredFalloff = false; lc.LightFalloffExponent = 2
+                    lc:SetIntensity(100); lc:SetAttenuationRadius(2000); lc:SetOuterConeAngle(75)
+                elseif m.kind == "point" then
+                    lc:SetIntensity(20000); lc:SetAttenuationRadius(800)
+                else
+                    lc:SetIntensity(80000); lc:SetAttenuationRadius(1350); lc:SetOuterConeAngle(36)
+                end
+            end
+            m.light = a
         end
-        m.light = a
     end
     -- a toggle press arrives just before the state it changes: the swing goes on in the rebuilt mirror
     if remote.useAt and os.clock() - remote.useAt < SWING_S then m.swingAt = remote.useAt end

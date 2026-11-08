@@ -3,7 +3,7 @@
 -- placed the guest. Now:
 --   host   tells the guest when its level-transition fade starts (junction exit, exit portal, garage gate) and when the junction
 --          route menu opens; after its own map load it keeps the game's loading screen up until the guest reports its character
---          (g.net.ready), 60 s at most, then both fade in together ("go").
+--          and initial world state, 150 s at most, then both fade in together ("go").
 --   guest  fades to black with the host, shows the game's own LoadingScreen widget from the moment its connection drops until the
 --          host says "go" (the engine shows it itself during the guest's own map load; we add it again around that).
 -- The loading screen is DrivingGameInstance.LoadingScreenUserWidget: the engine adds and removes its Slate widget directly, so
@@ -19,7 +19,7 @@ local log = common.log
 
 local M = {}
 local OFF = os.getenv("PT_MUTATE") == "notransition" -- tests only
-local MENU, Z, HOLD_MAX = "RB_MainMenu", 20000, 60
+local MENU, Z, HOLD_MAX = "RB_MainMenu", 20000, 150
 local function valid(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
 local function screen()
     local gi = common.first("DrivingGameInstance")
@@ -95,7 +95,7 @@ net.ready = function(pc)
     if OFF then return end
     if net.peerSupports(pc,"world-clock") and not clock.ready(pc) then
         clock.begin(pc);clockGuest,clockSince=common.lease(pc),os.clock()
-    elseif holdSince then release("guest ready") else net.toGuest(pc, "g.trans", "go") end
+    elseif holdSince then release("guest ready") elseif not expectGuest then net.toGuest(pc, "g.trans", "go") end
 end
 
 RegisterLoadMapPreHook(function()
@@ -111,6 +111,7 @@ end)
 -- guest ---------------------------------------------------------------------------------------------------------------------
 
 local phase, phaseAt, clientWorld, hostMap, charSince = nil, 0, nil, "", nil -- phase: "fade" (black), "load" (loading screen up), nil
+local loadSerial, releasedSerial = 0, nil
 local function fadeCamera(from, to, secs, hold)
     local pc = UEHelpers.GetPlayerController()
     local cm = valid(pc) and pc.PlayerCameraManager
@@ -144,22 +145,26 @@ net.on("g.trans", function(_, data)
         if phase == nil then fadeCamera(0, 1, 1.2, true); overlay.post("Host is travelling\226\128\166") end
         if phase ~= "load" then setPhase("fade", "host fades") end
     elseif data == "load" then setPhase("load", "host loads")
-    elseif data == "go" then setPhase(nil, "host says go")
+    elseif data == "go" then releasedSerial = loadSerial; setPhase(nil, "host says go")
     end
 end)
 
 -- ours must be out before the engine adds its own for the map load; the engine takes it down again when the map is up,
 -- while we still wait for the host to place us
-RegisterLoadMapPreHook(function() pcall(function() hideScreen(); fadeCamera(0, 0, 0, false) end) end)
+RegisterLoadMapPreHook(function()
+    loadSerial, releasedSerial, charSince, phaseAt = loadSerial + 1, nil, nil, os.clock()
+    pcall(function() hideScreen(); fadeCamera(0, 0, 0, false) end)
+end)
 RegisterLoadMapPostHook(function()
     pcall(function()
         if mapName() == MENU then setPhase(nil, "menu"); return end
         local s = package.loaded["session"]
         if OFF or common.netMode() ~= "client" or not (s and s.wanted()) then return end
         -- a moment later: the engine takes its own copy down around here, ours must not sit in the viewport beside it
+        local serial = loadSerial
         common.defer(1000, function()
             pcall(function()
-                if common.netMode() ~= "client" then return end
+                if common.netMode() ~= "client" or serial ~= loadSerial or releasedSerial == serial then return end
                 if phase == "load" then showScreen() else setPhase("load", "map loaded, waiting for the host") end
             end)
         end)
@@ -172,13 +177,17 @@ LoopInGameThreadWithDelay(100, function()
     if mode == "listen" then
         local pc=common.resolve(clockGuest)
         if pc and (clock.ready(pc) or os.clock()-clockSince>5) then
-            if holdSince then release(clock.ready(pc) and "guest clock ready" or "clock timeout",true) else net.toGuest(pc,"g.trans","go") end
+            if holdSince then release(clock.ready(pc) and "guest clock ready" or "clock timeout",true)
+            elseif not expectGuest then net.toGuest(pc,"g.trans","go") end
             clockGuest,clockSince=nil,nil
         end
         hookAll()
+        -- The baseline can arrive before K2_OnLevelReady starts the hold; do not depend on that callback's order.
+        local guest = net.guests()[1]
+        if holdSince and guest and net.lifecycle(guest) == "active" then release("guest ready") end
         if holdSince and os.clock() - holdSince > HOLD_MAX then
-            overlay.post(overlay.other() .. " did not load in time", "warn")
-            release("timeout")
+            overlay.post(overlay.other() .. " did not finish loading; resync with F9 if needed", "warn")
+            release("timeout; world synchronization incomplete", true)
         end
         return
     end
@@ -192,16 +201,18 @@ LoopInGameThreadWithDelay(100, function()
         clientWorld = nil
         setPhase("load", "connection dropped")
     end
-    if phase and os.clock() - phaseAt > 150 then setPhase(nil, "timeout") end
+    if phase and os.clock() - phaseAt > HOLD_MAX then
+        overlay.post("Loading timed out; resync with F9 if needed", "warn")
+        setPhase(nil, "timeout")
+    end
     -- the host's transition was called off (nobody in the car at the portal): no drop followed the fade
     if phase == "fade" and os.clock() - phaseAt > 15 then setPhase(nil, "no travel followed") end
-    -- no "go" within 3 s of having our own character: the host's word is what makes both fade in together, but it must not
-    -- keep a guest on the screen when it does not come (an older host, a lost message)
+    -- Older hosts have no baseline barrier; negotiated peers wait for the host's go, or the bounded timeout above.
     local p = client and UEHelpers.GetPlayerController().Pawn or nil
     local char = valid(p) and p:IsA(StaticFindObject("/Script/PenDriverPro.BaseCharacter"))
     charSince = char and (charSince or os.clock()) or nil
     if phase == "load" and charSince and os.clock() - charSince > 3
-        and (not net.hostSupports("intents") or net.lifecycle() == "active") then setPhase(nil, "own character, no go") end
+        and not net.hostSupports("intents") then setPhase(nil, "own character, no go") end
 end)
 
 function M.state() return { phase = phase, holding = holdSince ~= nil } end

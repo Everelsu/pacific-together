@@ -368,11 +368,11 @@ validItemSpec=function(spec, path)
     while rest ~= "" do
         local field, tail = rest:match("^:([^:]+)(.*)$")
         if not field then return false end
-        local key, raw = field:match("^([dfbhpct])(.*)$")
+        local key, raw = field:match("^([dfbhpctl])(.*)$")
         if not key or seen[key] then return false end
         if key=="p" or key=="c" then
             if raw~="-" and (#raw>1024 or not raw:match("^/Game/BaseArt/Palettes/[%w_/%.-]+$")) then return false end
-        elseif key=="t" then if raw~="0" and raw~="1" then return false end
+        elseif key=="t" or key=="l" then if raw~="0" and raw~="1" then return false end
         else
             if not raw:match("^[%d%.%+%-eE]+$") then return false end
             local value=tonumber(raw)

@@ -12,7 +12,9 @@ assert(type(PTNative_MsgReset) == "function", "PacificTogetherNative is outdated
 local M = {}
 local handlers = {}
 -- Extensions ride the author's PT1/PT1A contract, only after both peers opt in.
-local offered = "native-passenger,motion,item-tint,world-clock,item-clock,cosmetic-motion,car-motion,door-motion,named-storage,foliage,foliage-state,wreck-state,drop-velocity,item-state,intents,heap,heap-lid" .. (PTNative_TunnelMotionSend and ",datagrams" or "")
+local offered = "native-passenger,motion,item-tint,item-light,world-clock,item-clock,cosmetic-motion,antenna-motion,car-motion,door-motion,named-storage,foliage,foliage-state,wreck-state,drop-velocity,item-state,intents,heap,heap-lid" .. (PTNative_TunnelMotionSend and ",datagrams" or "")
+if os.getenv("PT_MUTATE")=="noitemlight" then offered=offered:gsub(",item%-light","") end
+if os.getenv("PT_MUTATE")=="noantennamotion" then offered=offered:gsub(",antenna%-motion","") end
 if os.getenv("PT_MUTATE")=="noworldclock" then offered=offered:gsub(",world%-clock","") end
 if os.getenv("PT_MUTATE")=="noheaplid" then offered=offered:gsub(",heap%-lid","") end
 if os.getenv("PT_MUTATE")=="nowreckstate" then offered=offered:gsub(",wreck%-state","") end
@@ -91,6 +93,7 @@ local function legacyItems(data)
 end
 function M.toHost(kind, data)
     local pc = localPC()
+    if (kind:find("^g%.loot%.") or kind == "g.swap.set" or kind == "g.st.shred") and not M.hostSupports("item-light") then data=(data or ""):gsub(":l[01]", "") end
     if (kind=="g.loot.b" or kind=="g.swap.set" or kind=="g.st.shred") and not M.hostSupports("item-tint") then data=legacyItems(data or "") end
     if kind:sub(1, 13) == "g.radio.file." and not M.hostSupports("music-files") then return false end
     if kind == "g.heap.intent" and not M.hostSupports("heap") then return false end
@@ -165,6 +168,7 @@ end
 -- bytes sent per kind, logged every 30 s (the guest's pawn waited minutes behind our traffic, hand play 2026-10-24)
 local byKind, byAt = {}, os.clock()
 function M.toGuest(pc, kind, data)
+    if (kind:find("^g%.loot%.") or kind == "g.st.shredback") and not M.peerSupports(pc,"item-light") then data=(data or ""):gsub(":l[01]", "") end
     if (kind=="g.loot.b" or kind=="g.loot.wreck" or kind=="g.st.shredback") and not M.peerSupports(pc,"item-tint") then data=legacyItems(data or "") end
     if not (pc:IsValid() and PTNative_MsgToGuest ~= nil) then return false end
     if kind:sub(1, 13) == "g.radio.file." and not M.peerSupports(pc, "music-files") then return false end

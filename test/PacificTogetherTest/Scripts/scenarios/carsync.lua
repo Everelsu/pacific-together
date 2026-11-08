@@ -18,6 +18,17 @@ return function(T)
     local FUEL, BAT, HP = 7.5, 12.5, 11.0
     local GONE = { "Body.DoorsRR", "Essentials.WheelFL" }
     local DRIVE_S = 24
+    local antennaVariant = os.getenv('PT_VARIANT') == 'antenna'
+    local function sampleAntenna(stat, part)
+        local body, neutral = part.AntenaeDummyActor, part.Scene_NeutralAntPos
+        if not (body:IsValid() and neutral:IsValid()) then return end
+        local p = L.toLocal(part, body:K2_GetComponentLocation())
+        stat.firstPosition = stat.firstPosition or p
+        stat.n = stat.n + 1
+        stat.simulating = (stat.simulating or 0) + (body:IsSimulatingPhysics(FName('None')) and 1 or 0)
+        stat.max = math.max(stat.max, L.d(body:K2_GetComponentLocation(), neutral:K2_GetComponentLocation()))
+        stat.motion = math.max(stat.motion or 0, L.d(p, stat.firstPosition))
+    end
     local function motionStats()
         local last, at, speed, deltas, frames = nil, nil, nil, {}, 0
         return function(p, t, report)
@@ -106,6 +117,7 @@ return function(T)
         local guestPC = function() return S.remotePCs()[1] end
         local function send(kind, data) PTNative_MsgToGuest(guestPC():GetAddress(), kind, data or "") end
         local moved, start, saved, measureMotion, stoppedAt = 0, nil, {}, motionStats(), nil
+        local antenna, antennaStat = nil, { n=0, max=0 }
         if os.getenv("PT_VARIANT")=="motion" and (os.getenv("PT_FIXTURE") or "")=="" then
             add(T.onMap("RB_MainMenu",90))
             add({run=function()T.console("open "..T.GARAGE.."?listen")end})
@@ -116,6 +128,10 @@ return function(T)
         add({ check = "host_listen_garage", timeout = 30, cond = function() return T.netMode() == "listen" and T.listening() end })
         add({ check = "host_guest_in_garage", timeout = 240, cond = function() return S.guestChar() ~= nil end })
         add({ wait = 5 })
+        if antennaVariant then add({check='host_antenna_equipped',timeout=30,cond=function()
+            antenna = L.attachedOf(L.car(), 'BP_CarPart_Cosmetic_Antenna_Base_C')[1]
+            return antenna ~= nil and antenna.AntenaeDummyActor:IsValid()
+        end}) end
         -- the guest walks to the door and uses it; the host seats it
         add({ check = "host_guest_seated", timeout = 240, cond = function()
             local g, car = S.guestChar(), L.car()
@@ -137,7 +153,8 @@ return function(T)
             L.startEngine(car)
             start = car:K2_GetActorLocation()
             local cosmetics='key'
-            for _,e in ipairs({{'BP_CarPart_Cosmetic_Bobble_Base_C','bobble'},{'BP_CarPart_Hanging_Base_C','hanging'}})do
+            for _,e in ipairs({{'BP_CarPart_Cosmetic_Bobble_Base_C','bobble'},{'BP_CarPart_Hanging_Base_C','hanging'},
+                              {'BP_CarPart_Cosmetic_Antenna_Base_C','antenna'}})do
                 if #L.attachedOf(car,e[1])>0 then cosmetics=cosmetics..','..e[2] end
             end
             send('t.cosmetics',cosmetics)
@@ -149,6 +166,7 @@ return function(T)
                 pcall(function()
                     local p = car:K2_GetActorLocation()
                     measureMotion(p, L.now())
+                    if antenna and antenna:IsValid() then sampleAntenna(antennaStat, antenna) end
                     if last then moved = moved + L.d(p, last) end
                     last = p
                     -- against a wall the car sleeps: put it back where it started (as in carride)
@@ -164,6 +182,7 @@ return function(T)
         add({ wait = DRIVE_S })
         add({ run = function()
             L.driving = false; measureMotion(nil, nil, true); send("t.stop")
+            if antennaVariant then send('t.antenna',string.format('%d,%.3f,%.3f',antennaStat.n,antennaStat.motion or 0,antennaStat.max)) end
             local car = L.car()
             car:AccelerateBrake(0); car:DriveControl(0)
             car.VehicleController.ThrottleInput = 0
@@ -185,6 +204,11 @@ return function(T)
         end })
         add({ check = "host_guest_settled", timeout = 40, cond = function() return got("t.settled.ok") ~= nil end })
         add({ check = "host_drove", timeout = 1, cond = function() log("PT|info host drove %.0f uu", moved); return moved > 3000 end })
+        if antennaVariant then add({check='host_antenna_physics_moves',timeout=1,cond=function()
+            log('PT|info antenna host samples=%d motion=%.3f maxOffset=%.3f',antennaStat.n,antennaStat.motion or 0,antennaStat.max)
+            return antennaStat.n>=30 and (antennaStat.motion or 0)>0.1 and antennaStat.max<200
+        end}) end
+        if antennaVariant then add({wait=5}); return steps end
         add({ wait = 4 })
         -- C3/C4: fuel, battery, part health through the game's own setters
         if os.getenv("PT_VARIANT")~="motion" then
@@ -334,7 +358,7 @@ return function(T)
         local me = T.myPawn()
         return me ~= nil and T.cls(me) == T.CHAR
     end })
-    local cosmeticStats={bobble={n=0,max=0},hanging={n=0,max=0},key={n=0,max=0}}
+    local cosmeticStats={bobble={n=0,max=0},hanging={n=0,max=0},key={n=0,max=0},antenna={n=0,max=0}}
     local cosmeticCache,cosmeticAt={},-1
     LoopInGameThreadWithDelay(16,function()
         if not L.measuring then return end
@@ -342,7 +366,8 @@ return function(T)
         if os.clock()-cosmeticAt>1 then
             cosmeticCache={};cosmeticAt=os.clock()
             if car.SM_Wagon_01_KeyPhysics:IsValid()then cosmeticCache[#cosmeticCache+1]={a=car,body=car.SM_Wagon_01_KeyPhysics,key="key"}end
-            for _,entry in ipairs({{'BP_CarPart_Cosmetic_Bobble_Base_C','BobbleTop','bobble'}, {'BP_CarPart_Hanging_Base_C','HangingMesh','hanging'}})do
+            for _,entry in ipairs({{'BP_CarPart_Cosmetic_Bobble_Base_C','BobbleTop','bobble'}, {'BP_CarPart_Hanging_Base_C','HangingMesh','hanging'},
+                                  {'BP_CarPart_Cosmetic_Antenna_Base_C','AntenaeDummyActor','antenna'}})do
                 for _,a in ipairs(FindAllOf(entry[1])or{})do
                     if a:IsValid()and a:GetAttachParentActor():IsValid()and a:GetAttachParentActor():GetAddress()==car:GetAddress()then
                         cosmeticCache[#cosmeticCache+1]={a=a,body=a[entry[2]],key=entry[3]}
@@ -351,12 +376,14 @@ return function(T)
             end
         end
         for _,e in ipairs(cosmeticCache)do if e.a:IsValid()and e.body:IsValid()then
+            if e.key=='antenna'then sampleAntenna(cosmeticStats.antenna,e.a) else
             local p,q=e.a:K2_GetActorLocation(),e.body:K2_GetComponentLocation()
             local d=math.sqrt((p.X-q.X)^2+(p.Y-q.Y)^2+(p.Z-q.Z)^2)
             local stat=cosmeticStats[e.key];stat.n=stat.n+1;stat.max=math.max(stat.max,d)
             local r=StaticFindObject('/Script/Engine.Default__KismetMathLibrary'):InverseTransformRotation(e.a:GetTransform(),e.body:K2_GetComponentRotation())
             stat.first=stat.first or {Pitch=r.Pitch,Yaw=r.Yaw,Roll=r.Roll};stat.swing=stat.swing or 0
             for _,axis in ipairs({'Pitch','Yaw','Roll'})do stat.swing=math.max(stat.swing,math.abs((r[axis]-stat.first[axis]+180)%360-180))end
+            end
         end end
     end)
     -- the host drives
@@ -378,7 +405,7 @@ return function(T)
         local pass=true
         for key,stat in pairs(cosmeticStats)do
             log("PT|info cosmetic %s samples=%d maxDistance=%.2f",key,stat.n,stat.max)
-            if wanted.data:find(key,1,true)and(stat.n<30 or stat.max>(key=="key"and 300 or 100)) then pass=false end
+            if wanted.data:find(key,1,true)and(stat.n<30 or stat.max>(key=="key"and 300 or key=='antenna'and 200 or 100)) then pass=false end
         end
         return pass
     end})
@@ -387,16 +414,25 @@ return function(T)
         local pass=true
         for key,stat in pairs(cosmeticStats)do
             log("PT|info cosmetic %s swing=%.3f deg",key,stat.swing or 0)
-            if wanted.data:find(key,1,true)and(stat.swing or 0)<0.1 then pass=false end
+            if wanted.data:find(key,1,true)and(key=='antenna'and(stat.motion or 0)<0.1 or key~='antenna'and(stat.swing or 0)<0.1)then pass=false end
         end
         return pass
     end})
-    add({ check = "guest_car_follows", timeout = 1, cond = function()
+    if antennaVariant then add({check='guest_antenna_follows_host_physics',timeout=10,cond=function()
+        local host=got('t.antenna');if not host then return false end
+        local n,motion,offset=host.data:match('^(%d+),([%d.]+),([%d.]+)$')
+        local stat=cosmeticStats.antenna
+        log('PT|info antenna guest samples=%d motion=%.3f maxOffset=%.3f host=%s',stat.n,stat.motion or 0,stat.max,host.data)
+        return n~=nil and tonumber(n)>=30 and tonumber(motion)>0.1 and tonumber(offset)<200
+            and stat.n>=30 and (stat.motion or 0)>0.1 and stat.max<200 and stat.max<=tonumber(offset)+20
+            and (stat.simulating or 0)==0
+    end}) end
+    if not antennaVariant then add({ check = "guest_car_follows", timeout = 1, cond = function()
         table.sort(met.tilts)
         log("PT|info guest tilt difference p95=%.1f deg samples=%d", #met.tilts > 0 and met.tilts[math.ceil(#met.tilts * 0.95)] or -1, #met.tilts)
         log("PT|info follow frames=%d dist=%.0f maxJump=%.1f stalls=%d maxRawGap=%.3fs maxSampleGap=%.3fs excludedRawJumps=%d", met.frames, met.dist, met.maxJump, met.stalls, met.rawGap or 0, met.sampleGap or 0, met.rawJumps or 0)
         return met.dist > 3000 and met.maxJump < 200 and met.stalls <= met.frames * 0.03
-    end })
+    end }) end
     if os.getenv("PT_VARIANT")=="motion" then
         add({check="guest_native_pose_writes_blocked",timeout=1,cond=function()
             local n=PTNative_MuteCount()-met.mutesAt
@@ -409,6 +445,7 @@ return function(T)
         end})
     end
     add({ check = "guest_tilt_tracks_host", timeout = 1, cond = function()
+        table.sort(met.tilts)
         return #met.tilts >= 30 and met.tilts[math.ceil(#met.tilts * 0.95)] < 25
     end })
     add({ check = "guest_camera_rides", timeout = 1, cond = function()
@@ -453,6 +490,7 @@ return function(T)
         toHost("t.settled.ok")
         return true
     end })
+    if antennaVariant then return steps end
     -- C3/C4: the host's fuel, battery and part health, on the guest's car and dashboard values
     if os.getenv("PT_VARIANT")~="motion" then
     add({ check = "guest_state_matches", timeout = 60, cond = function()

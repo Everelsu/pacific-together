@@ -76,7 +76,7 @@ return function(T)
                 local text=f:read("a");f:close();return text:find("PT|net baseline applied",1,true)~=nil
             end},
             {run=function()
-                local ids=assert(loadfile("ue4ss/Mods/PacificTogether/Scripts/ids.lua"))()
+                local ids=require("scenarios.itemlib")(T)
                 local arch=ids.archetype("/Game/Gameplay/Inventory/Items/Car/Wheels/Wheel_Spare_01/IA_Attach_Wheel_Spare")
                 local inst=StaticFindObject("/Script/PenDriverInventory.Default__InventoryBlueprintLibrary"):CreateItemInstance(T.world(),arch,0)
                 assert(lockerBox("BackYard"):AddItem(inst,true),"locker rejected wheel")

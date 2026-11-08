@@ -1,4 +1,4 @@
--- MultiVoid-style host arbiter: guest input is intent, prizes exist only on the host, mirrors run presentation only.
+-- Host arbiter: guest input is intent, prizes exist only on the host, mirrors run presentation only.
 local common, net = require("common"), require("net")
 local UE = require("UEHelpers")
 local function valid(a) return a and a:IsValid() and not a:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end

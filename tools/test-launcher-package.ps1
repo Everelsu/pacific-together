@@ -40,7 +40,7 @@ try {
     Call 'Unpack' @()
     Check ((Get-Item "$cache\install.ps1").LastWriteTimeUtc -eq $time) 'complete cache is reused'
     foreach ($entry in $zip.Entries) {
-        if ($entry.FullName.EndsWith('/')) { continue }
+        if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) { continue }
         $file = Join-Path $cache $entry.FullName
         if (-not (Test-Path -LiteralPath $file) -or (Get-Item -LiteralPath $file).Length -ne $entry.Length) { throw "payload differs: $($entry.FullName)" }
     }

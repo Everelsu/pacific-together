@@ -307,11 +307,11 @@ local healthDirty=false
 local probeOk, probeLogged = {}, {} -- hook name -> registered; -> failure logged once
 local function probe(name, fn)
     if probeOk[name] then return true end
-    local ok, err = pcall(RegisterHook, name, function()
+    local ok, err = pcall(RegisterHook, name, function(...)
         if common.netMode() ~= "listen" then return end
         probeN[name] = (probeN[name] or 0) + 1
         if probeN[name] <= 3 then log("PT|probe car hook %s n=%d", name:match("[^:/%.]+$"), probeN[name]) end
-        fn()
+        fn(...)
     end)
     if not ok and not probeLogged[name] then
         probeLogged[name] = true
@@ -370,7 +370,7 @@ local function hostTick()
     end
 end
 
--- Native wheel phase and steering travel separately, on MultiVoid's independent snapshot clock.
+-- Native wheel phase and steering travel separately, on an independent snapshot clock.
 local wheelMotion = require("wheelmotion")
 local wheelCar, wheelMeshes, wheelBodies, wheelBuffer = nil, {}, {}, {}
 local wheelLast, wheelSentAt, wheelHostKey, wheelCarLease = nil, 0, nil, nil
@@ -915,14 +915,15 @@ LoopInGameThreadWithDelay(500,function()
         cosmeticBodies[key]={body=common.lease(keyBody),car=common.lease(car),part=common.lease(car),kind='SM_Wagon_01_KeyPhysics',class=car:GetClass():GetFName():ToString()}
     end
     for _,entry in ipairs({{'BP_CarPart_Cosmetic_Bobble_Base_C','PhysicsConstraint','BobbleTop'},
-                          {'BP_CarPart_Hanging_Base_C','PhysicsConstraint_Tree','HangingMesh'}})do
+                          {'BP_CarPart_Hanging_Base_C','PhysicsConstraint_Tree','HangingMesh'},
+                          {'BP_CarPart_Cosmetic_Antenna_Base_C','PhysicsConstraint_Antenae','AntenaeDummyActor','Chassis'}})do
         for _,part in ipairs(FindAllOf(entry[1])or{})do
-            if valid(part)and same(part:GetAttachParentActor(),car)then
+            if valid(part)and same(part:GetAttachParentActor(),car)and not(entry[3]=='AntenaeDummyActor'and os.getenv('PT_MUTATE')=='noantennamotion')then
                 local key=common.identity(part)
                 if key and cosmeticBindings[key]~=common.identity(car)then
                     local constraint,body=part[entry[2]],part[entry[3]]
                     if valid(constraint)and valid(body)then
-                        if mode=="client"then constraint:SetConstrainedComponents(body,NONE,car.Chassis,NONE)end
+                        if mode=="client"then constraint:SetConstrainedComponents(body,entry[4]and FName(entry[4])or NONE,car.Chassis,NONE)end
                         cosmeticBindings[key]=common.identity(car)
                         cosmeticBodies[key]={body=common.lease(body),car=common.lease(car),part=common.lease(part),kind=entry[3],class=part:GetClass():GetFName():ToString()}
                     end
@@ -933,7 +934,7 @@ LoopInGameThreadWithDelay(500,function()
 end)
 local cosmeticMotion=require('itemmotion')
 local cosmeticBuffers,cosmeticSerial={},0
-local cosmeticStream={BobbleTop='b',HangingMesh='h',SM_Wagon_01_KeyPhysics='k'}
+local cosmeticStream={BobbleTop='b',HangingMesh='h',SM_Wagon_01_KeyPhysics='k',AntenaeDummyActor='a'}
 RegisterLoadMapPreHook(function()cosmeticBuffers,cosmeticSerial={},0 end)
 LoopInGameThreadWithDelay(50,function()
     if common.netMode()~='listen'then return end
@@ -946,14 +947,16 @@ LoopInGameThreadWithDelay(50,function()
             local r=kml():InverseTransformRotation(xf,body:K2_GetComponentRotation())
             cosmeticSerial=cosmeticSerial+1
             local data=string.format('%s|%d|%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),cosmeticSerial,entry.kind,entry.class,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll)
-            for _,pc in ipairs(guests)do if net.peerSupports(pc,'cosmetic-motion')then net.toGuest(pc,'g.motion.cosmetic.'..cosmeticStream[entry.kind],data)end end
+            local feature=entry.kind=='AntenaeDummyActor'and 'antenna-motion'or 'cosmetic-motion'
+            for _,pc in ipairs(guests)do if net.peerSupports(pc,feature)then net.toGuest(pc,'g.motion.cosmetic.'..cosmeticStream[entry.kind],data)end end
         end
     end
 end)
 local function receiveCosmetic(_,data)
-    if common.netMode()~='client'or not net.hostSupports('cosmetic-motion')or #data>512 then return end
+    if common.netMode()~='client'or #data>512 then return end
     local f={};for v in data:gmatch('[^|]+')do f[#f+1]=v end
-    if #f~=10 or f[1]~=net.worldToken()or(f[3]~='BobbleTop'and f[3]~='HangingMesh'and f[3]~='SM_Wagon_01_KeyPhysics')or not f[4]:match('^[%w_]+$')then return end
+    if #f~=10 or f[1]~=net.worldToken()or not cosmeticStream[f[3]]or not f[4]:match('^[%w_]+$')then return end
+    if not net.hostSupports(f[3]=='AntenaeDummyActor'and 'antenna-motion'or 'cosmetic-motion')then return end
     for i=5,10 do f[i]=tonumber(f[i]);if not f[i]or f[i]~=f[i]or math.abs(f[i])>500 then return end end
     local serial=tonumber(f[2]);if not serial or serial%1~=0 or serial<0 or serial>1e9 then return end
     local b=cosmeticBuffers[f[3]]
@@ -975,6 +978,8 @@ local function renderCosmetics()
                 local p=vec(a.p.X+(z.p.X-a.p.X)*u,a.p.Y+(z.p.Y-a.p.Y)*u,a.p.Z+(z.p.Z-a.p.Z)*u)
                 local r={};for _,k in ipairs({'Pitch','Yaw','Roll'})do r[k]=a.r[k]+wrap(z.r[k]-a.r[k])*u end
                 body:K2_SetWorldLocationAndRotation(kml():TransformLocation(part:GetTransform(),p),kml():TransformRotation(part:GetTransform(),r),false,{},true)
+                -- Antenna sway is a material offset computed from this dummy's world position.
+                if entry.kind=='AntenaeDummyActor'then part:UpdateAntennaPhysics()end
             end
         end
     end

@@ -19,3 +19,12 @@ assert(#select(2,state())==4 and select(1,state()).p.X==115,'invalid/stale packe
 reset();assert(select(1,state())==nil and #select(2,state())==0,'travel retained samples')
 time=20;handler(nil,packet(.1));assert(select(1,state()).source==.1,'new-world clock not reset')
 print('PASS car motion: burst retention, ordered time, stale/invalid rejection, travel reset')
+local probeSource=assert(source:match('(local probeOk, probeLogged.-)local function hostHooks'))
+local hook,received
+local probe=assert(load(probeSource..'return probe','probe','t',setmetatable({
+    common={netMode=function()return 'listen'end},probeN={},log=function()end,
+    RegisterHook=function(_,fn)hook=fn end
+},{__index=_G})))()
+local self={};assert(probe('Health:SetHealth',function(actor,value)received={actor,value}end))
+hook(self,42);assert(received[1]==self and received[2]==42,'car hook dropped its native arguments')
+print('PASS car hooks preserve native callback arguments')

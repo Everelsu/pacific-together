@@ -300,7 +300,7 @@ local function propsHost()
         lastMap, lastGuests, M.hello = map, guests, nil
     end
     if not M.ready or #queue > 40 then return end -- the guest is still working through the last scan
-    local cur = scanStep(0.004)
+    local cur = scanStep(baselineQueued and 0.004 or 0.008)
     if not cur then return end -- the sweep goes on next tick
     local add, del = {}, {}
     for key, line in pairs(cur) do
@@ -715,8 +715,9 @@ end
 
 function applyBatch()
     local t0 = os.clock() -- a time budget per tick: loading a mesh package can take long, spawns are cheap
+    local budget = net.lifecycle() == "active" and 0.008 or 0.016
     for _ = 1, 200 do
-        if os.clock() - t0 > 0.008 then return end -- 30 ms here was a visible hitch every few ticks (PT|slow visual.lua, 2026-10-22)
+        if os.clock() - t0 > budget then return end
         local line = table.remove(todo, 1)
         if not line then return end
         local f = fields(line)
@@ -808,8 +809,12 @@ local function hostTick()
         local d = doorStates()
         if d ~= "" and (d ~= lastDoors or beat % 40 == 0) then lastDoors = d; net.toGuests("g.vis.pd", d) end
     end
-    if beat % 2 == 0 then -- one small message per 500 ms: see intern()
+    local guest = net.guests()[1]
+    local initial = guest and net.lifecycle(guest) ~= "active"
+    -- Load the initial world faster through the existing reliable window; keep the smaller gameplay budget afterwards.
+    for _ = 1, initial and 4 or (beat % 2 == 0 and 1 or 0) do
         local q = table.remove(queue, 1)
+        if not q then break end
         if q == "F\n" then
             for _, pc in ipairs(net.guests()) do
                 if net.peerSupports(pc, "intents") then net.toGuest(pc, "g.vis.p", q)

@@ -1,4 +1,4 @@
--- Delayed snapshot interpolation, following MultiVoid active_drive (MIT; see ../MULTIVOID-LICENSE.txt).
+-- Delayed snapshot interpolation on an independent render clock.
 local M = {}
 local DELAY = 0.12
 

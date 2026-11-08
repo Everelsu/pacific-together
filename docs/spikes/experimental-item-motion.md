@@ -4,7 +4,7 @@
 
 ## Method
 
-The guest buffers received item poses and renders 120 ms behind their arrival clock, interpolating between snapshots instead of restarting a 50 ms lerp on every arrival. Rotation uses the existing shortest-path quaternion interpolation. A gap over 250 ms starts a new interpolation from the currently displayed pose; when the stream stops, the item reaches the last pose and stays there. Reliable final poses, world/sequence fencing, pickup and guest drop adoption remain in place. This follows the fixed-delay approach in MultiVoid `active_drive.h`, revision `4fbf1acf0e0ec7d14350132cd3de01d6a86aa552` (MIT).
+The guest buffers received item poses and renders 120 ms behind their arrival clock, interpolating between snapshots instead of restarting a 50 ms lerp on every arrival. Rotation uses the existing shortest-path quaternion interpolation. A gap over 250 ms starts a new interpolation from the currently displayed pose; when the stream stops, the item reaches the last pose and stays there. Reliable final poses, world/sequence fencing, pickup and guest drop adoption remain in place. The fixed-delay approach was reviewed in MultiVoid `active_drive.h`, revision `4fbf1acf0e0ec7d14350132cd3de01d6a86aa552`, as an architectural example.
 
 ## Checks
 

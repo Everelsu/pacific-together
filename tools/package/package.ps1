@@ -24,10 +24,11 @@ $ini = "$game\ue4ss\UE4SS-settings.ini"
 
 $dst = New-Item -ItemType Directory -Force "$game\ue4ss\Mods\PacificTogether"
 Copy-Item "$mod\enabled.txt", "$mod\Scripts" $dst -Recurse
+Copy-Item "$Repo\LICENSE" $dst
 $ndst = New-Item -ItemType Directory -Force "$game\ue4ss\Mods\PacificTogetherNative"
 Copy-Item "$native\enabled.txt", "$native\dlls" $ndst -Recurse
 Set-Content "$dst\version.txt" $name -Encoding ascii  # install.ps1 skips the copy and backup when this matches
-Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\install.cmd", "$PSScriptRoot\README.txt", "$PSScriptRoot\GUIDE.md", "$Repo\CHANGELOG.md" $stage
+Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\install.cmd", "$PSScriptRoot\README.txt", "$PSScriptRoot\GUIDE.md", "$Repo\CHANGELOG.md", "$Repo\LICENSE" $stage
 
 # the release is one exe: the staged package goes inside it as payload.zip (the app unpacks it to %LOCALAPPDATA%\PacificTogether\app)
 $payload = "$stage.payload.zip"

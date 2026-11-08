@@ -75,7 +75,10 @@ local function join(id, mapName, timeout, retry)
     local nextTry = 0
     return { check = id, timeout = timeout, cond = function() return netMode() == "client" and map() == mapName end,
              tick = function(t)
-                 if MUTATE == "skipconnect" or t < nextTry or map() ~= "RB_MainMenu" or netMode() == "client" then return end
+                 if MUTATE == "skipconnect" or t < nextTry or map() ~= "RB_MainMenu" then return end
+                 -- A menu can retain client mode after its driver is gone; it still needs an initial open.
+                 local driver = world().NetDriver
+                 if netMode() == "client" and driver:IsValid() and driver.ServerConnection:IsValid() then return end
                  nextTry = retry and t + retry or math.huge
                  console("open " .. HOST)
              end }

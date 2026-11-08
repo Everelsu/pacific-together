@@ -3,6 +3,16 @@
 What changed in Pacific Together, in plain words. Newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Builds before 1.0 are previews for the developers and friends.
 
+## [Unreleased]
+
+### Fixed
+
+- Run transitions wait for the guest's initial world state before releasing both loading screens; an early ready message no longer strands the host or reopens the guest's screen.
+- Initial zone dressing is scanned, sent and created faster while loading, keeping the existing gameplay and network flow limits afterwards.
+- Lit flares and the crude flashlight show their light and burning effects to the other player, including after being dropped and when they burn out.
+- The guest's car antenna follows the host's cosmetic physics instead of drifting away from the car.
+- Car health hooks retain their native callback arguments instead of repeatedly raising Lua errors.
+
 ## [0.9.0] - 2026-11-07
 
 Network protocol **7**; the Everelsu fork's additions are negotiated between the two games. Both players should use 0.9.0.

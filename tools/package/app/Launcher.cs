@@ -561,7 +561,7 @@ class App : Form
     {
         foreach (var e in z.Entries)
         {
-            if (e.FullName.EndsWith("/")) continue;
+            if (e.FullName.EndsWith("/") || e.FullName.EndsWith("\\")) continue;
             var file = Path.Combine(dir, e.FullName.Replace('/', Path.DirectorySeparatorChar));
             if (!File.Exists(file) || new FileInfo(file).Length != e.Length) return false;
         }

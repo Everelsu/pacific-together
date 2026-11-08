@@ -1,10 +1,10 @@
 -- Guest opens and shuts the hood; a damaged flare survives host drop, pickup and guest drop.
 return function(T)
     local L = require("scenarios.sessionlib")(T)
-    local ids = assert(loadfile("ue4ss/Mods/PacificTogether/Scripts/ids.lua"))()
+    local ids = require("scenarios.itemlib")(T)
     local health=os.getenv('PT_VARIANT')=='health'
     local path = health and '/Game/Gameplay/Inventory/Items/Car/Wheels/Wheel_Basic_01/IA_Attach_Wheel_Basic' or "/Game/Gameplay/Inventory/Items/Tools/Flare/IA_Tool_Throw_Flare"
-    local spec=path..(health and ':h37.5' or ':d123')
+    local spec=path..(health and ':h37.5' or ':d123:l0')
     local got, sent = {}, {}
     local function alive(a) return a and a:IsValid() and not a:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
     local function poll() while true do local k,d=PTNative_MsgPoll("t.itemhood.");if not k then return end;got[k]=d end end
