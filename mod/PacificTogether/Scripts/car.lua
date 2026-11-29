@@ -244,9 +244,7 @@ local doorHold = 0 -- guest: until then its own door move (sent to the host) is 
 local entryDoor -- host: the door a guest opened last { part, at }; shut once they are seated (the game's entry does it itself)
 local doorHeld -- guest: the host's last state during the hold, applied when it ends (else a shut showed only 3 s later)
 local doorRest, doorSwung = {}, {} -- guest: part address -> the mesh's shut pose on its part; parts we posed open
-local doorTargets = {}
-M.dw = { ret = {}, last = {} } -- guest: ret = part address -> a door tweening back to its shut pose; sound() below (the chunk is at the 200 local-variable limit: keep these on M)
-RegisterLoadMapPreHook(function() doorTargets, M.dw.ret = {}, {} end)
+M.dw = { ret = {}, last = {} } -- guest: ret = part address -> a door tweening back to its shut pose; sound() below
 -- guest: the game's own door sounds, played on the door's audio component (the host's physics play them on its side only)
 function M.dw.sound(part, slot, opened)
     if os.getenv("PT_MUTATE") == "nodoorvisual" then return end
@@ -436,158 +434,11 @@ local function hostTick()
     end
 end
 
--- Native wheel phase and steering travel separately, on MultiVoid's independent snapshot clock.
-local wheelMotion = require("wheelmotion")
-local wheelCar, wheelMeshes, wheelBodies, wheelBuffer = nil, {}, {}, {}
-local wheelLast, wheelSentAt, wheelHostKey, wheelCarLease = nil, 0, nil, nil
-local WHEEL_NAMES = { "FrontLeftWheel", "FrontRightWheel", "RearLeftWheel", "RearRightWheel" }
-local function wheelMeshesOf(car)
-    if not common.resolve(wheelCarLease) or not same(wheelCar, car) then
-        wheelCarLease = common.lease(car)
-        wheelCar, wheelMeshes, wheelBodies, wheelBuffer, wheelLast = car, {}, {}, {}, nil
-        for _, wrapped in ipairs(car:K2_GetComponentsByClass(StaticFindObject("/Script/Engine.SceneComponent"))) do
-            local c = wrapped:get()
-            for i, name in ipairs(WHEEL_NAMES) do
-                if c:GetFName():ToString() == name .. "_Mesh" then wheelMeshes[i] = c
-                elseif c:GetFName():ToString() == name then wheelBodies[i] = c end
-            end
-        end
-    end
-    return wheelMeshes
-end
-RegisterLoadMapPreHook(function() wheelCar, wheelMeshes, wheelBodies, wheelBuffer, wheelHostKey = nil, {}, {}, {}, nil end)
-net.on("g.motion.wheels", function(_, data)
-    if common.netMode() ~= "client" then return end
-    local car = theCar(false)
-    if not car then return end
-    wheelMeshesOf(car)
-    local key, timestamp, rows = data:match("^([%w_]+)|([^\n]+)\n(.*)$")
-    if not wheelHostKey or key ~= wheelHostKey then return end
-    timestamp = tonumber(timestamp)
-    if not timestamp or timestamp ~= timestamp or math.abs(timestamp) > 1e12 then return end
-    local snapshot = { t = timestamp, at = os.clock(), wheels = {} }
-    for line in rows:gmatch("[^\n]+") do
-        local f = {}
-        for token in (line .. ","):gmatch("([^,]*),") do
-            local v = tonumber(token)
-            if not v or v ~= v or math.abs(v) > 1e7 then return end
-            f[#f + 1] = v
-        end
-        if #f ~= 9 or not wheelMeshes[f[1]] then return end
-        snapshot.wheels[f[1]] = { p = vec(f[2], f[3], f[4]), r = { Pitch = f[5], Yaw = f[6], Roll = f[7] }, phase = f[8], omega = f[9] }
-    end
-    if not (snapshot.wheels[1] and snapshot.wheels[2] and snapshot.wheels[3] and snapshot.wheels[4]) then return end
-    wheelMotion.push(wheelBuffer, snapshot)
-end)
-LoopInGameThreadWithDelay(50, function()
-    if common.netMode() ~= "listen" then return end
-    local guests = net.guests()
-    if #guests == 0 then return end
-    local car = theCar(true)
-    if not car then return end
-    local wantBin, wantTxt = false, false
-    local allowBin = PTNative_WheelMotionSend ~= nil and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
-    for _, pc in ipairs(guests) do
-        if allowBin and net.peerSupports(pc, "wheel-motion-bin") then wantBin = true else wantTxt = true end
-    end
-    local ct, vals, lines = car:GetTransform(), {}, {}
-    for i, mesh in ipairs(wheelMeshesOf(car)) do
-        local wheel = wheelBodies[i]
-        if not (valid(mesh) and valid(wheel)) then return end
-        local p = toLocal(car, mesh:K2_GetComponentLocation())
-        local r = kml():InverseTransformRotation(ct, mesh:K2_GetComponentRotation())
-        local phase, omega = wheel:GetAngularPosition(), wheel:GetAngularVelocity()
-        local steering = kml():ComposeRotators({ Pitch = math.deg(phase), Yaw = 0, Roll = 0 }, r)
-        if wantBin then
-            local b = (i - 1) * 8
-            vals[b + 1], vals[b + 2], vals[b + 3] = p.X, p.Y, p.Z
-            vals[b + 4], vals[b + 5], vals[b + 6] = steering.Pitch, steering.Yaw, steering.Roll
-            vals[b + 7], vals[b + 8] = phase, omega
-        end
-        if wantTxt then
-            lines[#lines + 1] = string.format("%d,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.6f,%.6f", i, p.X, p.Y, p.Z, steering.Pitch, steering.Yaw, steering.Roll, phase, omega)
-        end
-    end
-    local binSent = false
-    if wantBin then
-        binSent = PTNative_WheelMotionSend(net.worldToken(), table.unpack(vals, 1, 32))
-        if not binSent and not wantTxt then
-            wantTxt = true
-            for i = 1, 4 do
-                local b = (i - 1) * 8
-                lines[i] = string.format("%d,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.6f,%.6f", i, vals[b+1], vals[b+2], vals[b+3], vals[b+4], vals[b+5], vals[b+6], vals[b+7], vals[b+8])
-            end
-        end
-    end
-    if wantTxt then
-        local rows = table.concat(lines, "\n")
-        if rows ~= wheelLast or os.clock() - wheelSentAt > 1 then
-            local data = string.format("%s|%.6f\n%s", car:GetFName():ToString(), os.clock(), rows)
-            for _, pc in ipairs(guests) do
-                if not binSent or not net.peerSupports(pc, "wheel-motion-bin") then net.toGuest(pc, "g.motion.wheels", data) end
-            end
-            wheelLast, wheelSentAt = rows, os.clock()
-        end
-    end
-end)
-LoopInGameThreadWithDelay(16, function()
-    if common.netMode() ~= "client" then return end
-    if M.physicalProxyActive() or M.ga.mine then return end
-    local car = valid(wheelCar) and wheelCar or theCar(false)
-    if not valid(car) then return end
-    wheelMeshesOf(car)
-    if PTNative_WheelMotionSample and net.hostSupports("wheel-motion-bin") then
-        local w = { PTNative_WheelMotionSample() }
-        if w[1] then
-            local ct = car:GetTransform()
-            local still = w[29]
-            local S = wheelBuffer.parked or {}
-            local tr, ro = ct.Translation, ct.Rotation
-            local carSame = S.x == tr.X and S.y == tr.Y and S.z == tr.Z and S.qx == ro.X and S.qy == ro.Y and S.qz == ro.Z and S.qw == ro.W
-            if still and carSame and S.at and os.clock() - S.at < 0.25 then return end
-            wheelBuffer.parked = { at = os.clock(), x = tr.X, y = tr.Y, z = tr.Z, qx = ro.X, qy = ro.Y, qz = ro.Z, qw = ro.W }
-            for i = 1, 4 do
-                local mesh = wheelMeshes[i]
-                if valid(mesh) then
-                    local b = (i - 1) * 7
-                    local p = vec(w[b + 1], w[b + 2], w[b + 3])
-                    local steering = { Pitch = w[b + 4], Yaw = w[b + 5], Roll = w[b + 6] }
-                    local rolling = { Pitch = -math.deg(w[b + 7]), Yaw = 0, Roll = 0 }
-                    mesh:K2_SetWorldLocation(kml():TransformLocation(ct, p), false, {}, true)
-                    mesh:K2_SetWorldRotation(kml():TransformRotation(ct, kml():ComposeRotators(rolling, steering)), false, {}, true)
-                end
-            end
-            return
-        end
-    end
-    local a, b, u, extrapolate = wheelMotion.sample(wheelBuffer, os.clock())
-    if not a then return end
-    local ct = wheelCar:GetTransform()
-    -- parked (no wheel turning, same pose as shown, car not moved): the same 24 calls every frame set what is already there; redone every 0.25 s
-    local fa, fb, spin, S = 0, 0, 0, wheelBuffer.parked or {} -- (a field: the main chunk is at the 200-locals limit)
-    for i, target in pairs(b.wheels) do
-        local f = a.wheels[i] or target
-        fa = fa + f.p.X + f.p.Y + f.p.Z + f.r.Pitch + f.r.Yaw + f.r.Roll + f.phase
-        fb = fb + target.p.X + target.p.Y + target.p.Z + target.r.Pitch + target.r.Yaw + target.r.Roll + target.phase
-        spin = spin + math.abs(target.omega) + math.abs(f.omega)
-    end
-    local tr, ro = ct.Translation, ct.Rotation
-    local still = spin == 0 and fa == fb and S.fb == fb and S.x == tr.X and S.y == tr.Y and S.z == tr.Z and S.qx == ro.X and S.qy == ro.Y and S.qz == ro.Z and S.qw == ro.W
-    if still and os.clock() - S.at < 0.25 then return end
-    if not (still and S.at) then wheelBuffer.parked = { at = os.clock(), fb = fb, x = tr.X, y = tr.Y, z = tr.Z, qx = ro.X, qy = ro.Y, qz = ro.Z, qw = ro.W }
-    else S.at = os.clock() end
-    for i, target in pairs(b.wheels) do
-        local from, mesh = a.wheels[i] or target, wheelMeshes[i]
-        if valid(mesh) then
-            local function lerp(x, y) return x + (y - x) * u end
-            local p = vec(lerp(from.p.X, target.p.X), lerp(from.p.Y, target.p.Y), lerp(from.p.Z, target.p.Z))
-            local steering = kml():RLerp(from.r, target.r, u, true)
-            local rolling = { Pitch = -math.deg(wheelMotion.phase(from, target, u, extrapolate)), Yaw = 0, Roll = 0 }
-            mesh:K2_SetWorldLocation(kml():TransformLocation(ct, p), false, {}, true)
-            mesh:K2_SetWorldRotation(kml():TransformRotation(ct, kml():ComposeRotators(rolling, steering)), false, {}, true)
-        end
-    end
-end)
+-- Native wheel phase and steering live in car_wheels.lua (binary C++ Frame Type 5 with text fallback).
+local wheels = require("car_wheels")({
+    common = common, net = net, M = M, valid = valid, same = same,
+    vec = vec, kml = kml, toLocal = toLocal, theCar = theCar,
+})
 
 -- C1: seat the guest at the mirrored seat and attach it (movement and collision off on both sides)
 -- Steam playtest #12: a seated guest body stands at seat height, its legs hang under the car. The game has no sitting pose (its own
@@ -1098,122 +949,11 @@ local function hookTick(car)
     log("PT|car follow on the car's tick: %s", tostring(tickHooked))
 end
 
--- Cosmetic constraints are created before the guest's local car is replaced by the host replica.
-local cosmeticBindings,cosmeticBodies={},{}
-RegisterLoadMapPreHook(function()cosmeticBindings,cosmeticBodies={},{} end)
-LoopInGameThreadWithDelay(500,function()
-    local mode=common.netMode();if mode~='client'and mode~='listen'then return end
-    local car=theCar(mode=='listen');if not car or not valid(car.Chassis)then return end
-    local keyBody=car.SM_Wagon_01_KeyPhysics
-    if valid(keyBody)then
-        local key=common.identity(car)..':key'
-        cosmeticBodies[key]={body=common.lease(keyBody),car=common.lease(car),part=common.lease(car),kind='SM_Wagon_01_KeyPhysics',class=car:GetClass():GetFName():ToString()}
-    end
-    for _,entry in ipairs({{'BP_CarPart_Cosmetic_Bobble_Base_C','PhysicsConstraint','BobbleTop'},
-                          {'BP_CarPart_Hanging_Base_C','PhysicsConstraint_Tree','HangingMesh'},
-                          {'BP_CarPart_Cosmetic_Antenna_Base_C','PhysicsConstraint_Antenae','AntenaeDummyActor','Chassis'}})do
-        for _,part in ipairs(FindAllOf(entry[1])or{})do
-            if valid(part)and same(part:GetAttachParentActor(),car)and not(entry[3]=='AntenaeDummyActor'and os.getenv('PT_MUTATE')=='noantennamotion')then
-                local key=common.identity(part)
-                if key and cosmeticBindings[key]~=common.identity(car)then
-                    local constraint,body=part[entry[2]],part[entry[3]]
-                    if valid(constraint)and valid(body)then
-                        if mode=="client"then constraint:SetConstrainedComponents(body,entry[4]and FName(entry[4])or NONE,car.Chassis,NONE)end
-                        cosmeticBindings[key]=common.identity(car)
-                        cosmeticBodies[key]={body=common.lease(body),car=common.lease(car),part=common.lease(part),kind=entry[3],class=part:GetClass():GetFName():ToString()}
-                    end
-                end
-            end
-        end
-    end
-end)
-local cosmeticMotion=require('itemmotion')
-local cosmeticBuffers,cosmeticSerial={},0
-local cosmeticStream={BobbleTop='b',HangingMesh='h',SM_Wagon_01_KeyPhysics='k',AntenaeDummyActor='a'}
-RegisterLoadMapPreHook(function()cosmeticBuffers,cosmeticSerial={},0 end)
-LoopInGameThreadWithDelay(50,function()
-    if common.netMode()~='listen'then return end
-    local guests=net.guests();if #guests==0 then return end
-    local allowBin = PTNative_CosmeticMotionStage ~= nil and PTNative_CosmeticMotionFlush ~= nil
-        and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
-    local wantBin, wantTxt = false, false
-    for _, pc in ipairs(guests) do
-        if allowBin and net.peerSupports(pc, "cosmetic-motion-bin") then wantBin = true
-        elseif net.peerSupports(pc, "cosmetic-motion") or net.peerSupports(pc, "antenna-motion") then wantTxt = true end
-    end
-    if not wantBin and not wantTxt then return end
-    local slots = { BobbleTop = 0, HangingMesh = 1, SM_Wagon_01_KeyPhysics = 2, AntenaeDummyActor = 3 }
-    local staged = false
-    for _,entry in pairs(cosmeticBodies)do
-        local body,part=common.resolve(entry.body),common.resolve(entry.part)
-        if body and part then
-            local xf=part:GetTransform()
-            local p=kml():InverseTransformLocation(xf,body:K2_GetComponentLocation())
-            local r=kml():InverseTransformRotation(xf,body:K2_GetComponentRotation())
-            local slot = slots[entry.kind]
-            if wantBin and slot then
-                if PTNative_CosmeticMotionStage(slot, p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll) then staged = true end
-            end
-            if wantTxt then
-                cosmeticSerial=cosmeticSerial+1
-                local data=string.format('%s|%d|%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),cosmeticSerial,entry.kind,entry.class,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll)
-                local feature=entry.kind=='AntenaeDummyActor'and 'antenna-motion'or 'cosmetic-motion'
-                for _,pc in ipairs(guests)do
-                    if not (wantBin and net.peerSupports(pc, "cosmetic-motion-bin")) and net.peerSupports(pc,feature) then
-                        net.toGuest(pc,'g.motion.cosmetic.'..cosmeticStream[entry.kind],data)
-                    end
-                end
-            end
-        end
-    end
-    if staged then PTNative_CosmeticMotionFlush(net.worldToken()) end
-end)
-local function receiveCosmetic(_,data)
-    if common.netMode()~='client'or #data>512 then return end
-    local f={};for v in data:gmatch('[^|]+')do f[#f+1]=v end
-    if #f~=10 or f[1]~=net.worldToken()or not cosmeticStream[f[3]]or not f[4]:match('^[%w_]+$')then return end
-    if not net.hostSupports(f[3]=='AntenaeDummyActor'and 'antenna-motion'or 'cosmetic-motion')then return end
-    for i=5,10 do f[i]=tonumber(f[i]);if not f[i]or f[i]~=f[i]or math.abs(f[i])>500 then return end end
-    local serial=tonumber(f[2]);if not serial or serial%1~=0 or serial<0 or serial>1e9 then return end
-    local b=cosmeticBuffers[f[3]]
-    if b and (serial<=b.serial or b.class~=f[4])then if serial<=b.serial then return end;b=nil end
-    if not b then b={class=f[4]};cosmeticBuffers[f[3]]=b end
-    b.serial,b.at=serial,os.clock()
-    local p,r=vec(f[5],f[6],f[7]),{Pitch=f[8],Yaw=f[9],Roll=f[10]}
-    local last=b[#b];cosmeticMotion.push(b,p,r,b.at,last and last.p or p,last and last.r or r)
-end
-for _,suffix in pairs(cosmeticStream)do net.on('g.motion.cosmetic.'..suffix,receiveCosmetic)end
-local function renderCosmetics()
-    local useBin = PTNative_CosmeticMotionSample ~= nil and net.hostSupports("cosmetic-motion-bin")
-    local slots = { BobbleTop = 0, HangingMesh = 1, SM_Wagon_01_KeyPhysics = 2, AntenaeDummyActor = 3 }
-    for _,entry in pairs(cosmeticBodies)do
-        local body,part=common.resolve(entry.body),common.resolve(entry.part)
-        if body and part then
-            local p, r
-            local slot = useBin and slots[entry.kind]
-            if slot then
-                local x, y, z, pi, ya, ro = PTNative_CosmeticMotionSample(slot)
-                if x then p, r = vec(x, y, z), { Pitch = pi, Yaw = ya, Roll = ro } end
-            end
-            if not p then
-                local b=cosmeticBuffers[entry.kind]
-                if b and b.class==entry.class then
-                    local a,z,u=cosmeticMotion.sample(b,os.clock())
-                    if a then
-                        p=vec(a.p.X+(z.p.X-a.p.X)*u,a.p.Y+(z.p.Y-a.p.Y)*u,a.p.Z+(z.p.Z-a.p.Z)*u)
-                        r={};for _,k in ipairs({'Pitch','Yaw','Roll'})do r[k]=a.r[k]+wrap(z.r[k]-a.r[k])*u end
-                    end
-                end
-            end
-            if p then
-                if body:IsSimulatingPhysics(NONE)then body:SetSimulatePhysics(false)end
-                body:K2_SetWorldLocationAndRotation(kml():TransformLocation(part:GetTransform(),p),kml():TransformRotation(part:GetTransform(),r),false,{},true)
-                -- Antenna sway is a material offset computed from this dummy's world position.
-                if entry.kind=='AntenaeDummyActor'then part:UpdateAntennaPhysics()end
-            end
-        end
-    end
-end
+-- Cosmetics (bobblehead, hanging ornament, ignition key) and antenna live in car_cosmetics.lua.
+local cosmetics = require("car_cosmetics")({
+    common = common, net = net, valid = valid, same = same,
+    vec = vec, kml = kml, wrap = wrap, theCar = theCar, NONE = NONE,
+})
 -- Passenger head sway: the seated guest's camera moves against the car's acceleration on a damped spring (back on
 -- throttle, forward on braking, out in turns, down over bumps). The host feels the car through its controls and physics;
 -- Retained as a regression control: this synthetic camera offset visibly shifts the cabin relative to the guest.
@@ -1379,24 +1119,11 @@ local function follow(car)
                     to = kml():VInterpTo(car:K2_GetActorLocation(), to, dt, 10)
                     rot = kml():RInterpTo(car:K2_GetActorRotation(), rot, dt, 10)
                 end
-                local cosmeticPose={}
-                if not physical and os.getenv('PT_MUTATE')~='nocosmeticcarry'then
-                    local before=car:GetTransform()
-                    for key,entry in pairs(cosmeticBodies)do
-                        local body=common.resolve(entry.body)
-                        if not body or not common.resolve(entry.car)then cosmeticBodies[key]=nil
-                        elseif same(common.resolve(entry.car),car) and not cosmeticBuffers[entry.kind]then
-                            cosmeticPose[#cosmeticPose+1]={body=body,relative=kml():MakeRelativeTransform(body:K2_GetComponentToWorld(),before)}
-                        end
-                    end
-                end
+                local cosmeticPose = (not physical and os.getenv("PT_MUTATE") ~= "nocosmeticcarry") and cosmetics.carryBefore(car) or {}
                 -- host following the guest: no teleport, so its hinged doors and the trunk's bodies swing with the car instead
                 -- of being torn off by a jump (a door broke off the host's car, owner 2026-11-12)
                 car:K2_SetActorLocationAndRotation(to, rot, false, {}, not M.ga.host)
-                local after=#cosmeticPose>0 and car:GetTransform()
-                for _,entry in ipairs(cosmeticPose)do
-                    entry.body:K2_SetWorldTransform(kml():ComposeTransforms(entry.relative,after),false,{},true)
-                end
+                cosmetics.carryAfter(car, cosmeticPose)
                 local turn = wrap(rot.Yaw - lookYaw)
                 lookYaw = rot.Yaw
                 local pc = localPC()
@@ -1411,7 +1138,7 @@ local function follow(car)
             if last and t - delay > last.tm + 0.3 then settled = true end
         end)
         if not ok then log("PT|error car follow %s", tostring(err)) end
-        local okc,errc=pcall(renderCosmetics);if not okc then log("PT|error cosmetic render %s",tostring(errc))end
+        local okc,errc=pcall(cosmetics.render);if not okc then log("PT|error cosmetic render %s",tostring(errc))end
         local oks, errs = pcall(sway, car, os.clock())
         if not oks and not sw.err then sw.err = true; log("PT|error car sway %s", tostring(errs)) end
     end
@@ -1432,10 +1159,7 @@ function M.unfollow(car, v, keepMute)
     pcall(function() car.Chassis:SetSimulatePhysics(true); car.VehicleController:SetComponentTickEnabled(true); car.VehicleController:Wake() end)
     -- the key/bobble/hanging bodies the follower posed kinematically are constrained to the chassis: a kinematic key pinned the
     -- simulating chassis in place (throttle built 1500 uu/s of velocity, the car moved 5 uu; live 2026-11-12)
-    for _, entry in pairs(cosmeticBodies) do
-        local body = common.resolve(entry.body)
-        if body and same(common.resolve(entry.car), car) then pcall(function() body:SetSimulatePhysics(true) end) end
-    end
+    cosmetics.restorePhysics(car)
     -- a thrown car's sample (4800 uu/s in the garage, carsync) is not passed on
     if v and v.X ^ 2 + v.Y ^ 2 + v.Z ^ 2 < 4500 ^ 2 then pcall(function() car.Chassis:SetPhysicsLinearVelocity(v, false, NONE) end) end
 end
@@ -1711,7 +1435,7 @@ local function applyState(data)
     end
     -- a truncated message must never look like "the host has no parts"
     if not head or n ~= count then log("PT|error car state message incomplete"); return end
-    if hostKey and hostKey ~= wheelHostKey then wheelHostKey, wheelBuffer = hostKey, {} end
+    wheels.setHostKey(hostKey)
     local changed = 0
     cont.Slots:ForEach(function(_, e)
         local slot = e:get()
@@ -2366,133 +2090,15 @@ LoopInGameThreadWithDelay(250, function()
     end
     if not ok then log("PT|error car tick %s", tostring(err)) end
 end)
--- host: while a door swings the state goes out at 20 Hz, at 4 Hz the guest saw its swing "like 3 fps" (hand playtest 2026-10-23).
--- The loop read every door's physics 20 times a second; it now works while swingUntil is ahead (set by the door hooks and by
--- a door bit change in the 4 Hz sample) and, in case a hook did not fire, once every 2 s.
-local swingFallbackAt = 0
-net.on("g.motion.doors", function(_, data)
-    if common.netMode() ~= "client" or not net.hostSupports("door-motion") then return end
-    local epoch, identity, rows = data:match("^([^\n]+)\n([^\n]+)\n(.*)$")
-    if epoch ~= net.worldToken() or identity ~= wheelHostKey then return end
-    local targets = {}
-    for row in rows:gmatch("[^\n]+") do
-        local f={};for v in row:gmatch("[^|]+") do f[#f+1]=v end
-        if #f~=7 then return end
-        for i=2,7 do local n=tonumber(f[i]);if not n or n~=n or math.abs(n)>1e7 then return end;f[i]=n end
-        targets[f[1]]={p=vec(f[2],f[3],f[4]),r={Pitch=f[5],Yaw=f[6],Roll=f[7]}}
-    end
-    local t=os.clock()
-    for slot, target in pairs(targets) do
-        local old=doorTargets[slot]
-        if not old then
-            local part = doorsOf(theCar(false) or {GetAddress=function() return 0 end}) [slot]
-            if part then common.defer(400, function() M.dw.sound(part, slot, true) end) end
-        end
-        target.fromP,target.fromR,target.at=old and old.shownP or target.p,old and old.shownR or target.r,t
-    end
-    doorTargets=targets
-end)
-LoopInGameThreadWithDelay(16,function()
-    -- guestauth: the guest's own car swings its doors on their hinges (a posed kinematic door pinned the simulating chassis)
-    if common.netMode()~="client" or os.clock()<doorHold or (M.ga.mine and os.getenv("PT_MUTATE")~="guestauthdoors") then return end
-    local car=theCar(false);if not car then return end
-    local ct=car:GetTransform()
-    local useBin = PTNative_DoorMotionSample ~= nil and net.hostSupports("door-motion-bin")
-    local dslots = { SLOT_FrontLeftDoor = 0, SLOT_FrontRightDoor = 1, SLOT_RearLeftDoor = 2, SLOT_RearRightDoor = 3, SLOT_Hood = 4, SLOT_Trunk = 5 }
-    -- doors at their targets and the car not moved since the last pass: nothing to set; redone every 0.25 s (a field of doorTargets' owner: locals limit)
-    local tr,ro,S=ct.Translation,ct.Rotation,M.doorParked or {}
-    if not useBin and S.t==doorTargets and S.x==tr.X and S.y==tr.Y and S.z==tr.Z and S.qx==ro.X and S.qy==ro.Y and S.qz==ro.Z and S.qw==ro.W and os.clock()-S.at<0.25 then return end
-    local settled=true
-    for slot,part in pairs(doorsOf(car)) do
-        local bx, by, bz, bp, byaw, br, bsettled
-        if useBin and dslots[slot] then
-            bx, by, bz, bp, byaw, br, bsettled = PTNative_DoorMotionSample(dslots[slot])
-        end
-        if bx and valid(part.MainMesh) then
-            if not bsettled then settled = false end
-            local mesh = part.MainMesh
-            mesh:SetSimulatePhysics(false)
-            mesh:K2_SetWorldLocationAndRotation(kml():TransformLocation(ct, vec(bx, by, bz)), kml():TransformRotation(ct, { Pitch = bp, Yaw = byaw, Roll = br }), false, {}, true)
-            doorSwung[part:GetAddress()] = true
-        else
-            local m=doorTargets[slot]
-            if m and valid(part.MainMesh) then
-                if os.clock()-m.at<0.075 then settled=false end
-                local u=math.min(1,(os.clock()-m.at)/0.075)
-                m.shownP=kml():VLerp(m.fromP,m.p,u);m.shownR=kml():RLerp(m.fromR,m.r,u,true)
-                local mesh=part.MainMesh
-                mesh:SetSimulatePhysics(false)
-                mesh:K2_SetWorldLocationAndRotation(kml():TransformLocation(ct,m.shownP),kml():TransformRotation(ct,m.shownR),false,{},true)
-                doorSwung[part:GetAddress()]=true
-            end
-        end
-    end
-    M.doorParked=settled and{t=doorTargets,at=os.clock(),x=tr.X,y=tr.Y,z=tr.Z,qx=ro.X,qy=ro.Y,qz=ro.Z,qw=ro.W}or nil
-end)
-LoopInGameThreadWithDelay(16, function()
-    if not next(M.dw.ret) then return end
-    for key, tw in pairs(M.dw.ret) do
-        local ok = pcall(function()
-            local u = math.min(1, (os.clock() - tw.t0) / 0.3)
-            u = u * u * (3 - 2 * u)
-            tw.m:K2_SetRelativeLocationAndRotation(kml():VLerp(tw.fl, tw.rest.loc, u), kml():RLerp(tw.fr, tw.rest.rot, u, true), false, {}, true)
-            if u >= 1 then M.dw.ret[key] = nil end
-        end)
-        if not ok then M.dw.ret[key] = nil end
-    end
-end)
-M.swingWork = 0 -- debug counter for scenarios: passes that read door physics
-LoopInGameThreadWithDelay(50, function()
-    if os.clock() >= swingUntil then
-        if os.clock() - swingFallbackAt < 2 then return end
-        swingFallbackAt = os.clock()
-    end
-    if common.netMode() ~= "listen" or #net.guests() == 0 then return end
-    local ok, err = pcall(function()
-        local car = theCar(true)
-        if not car then return end
-        M.swingWork = M.swingWork + 1
-        local guests = net.guests()
-        local allowBin = PTNative_DoorMotionStage ~= nil and PTNative_DoorMotionFlush ~= nil
-            and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
-        local wantBin, wantTxt = false, false
-        for _, pc in ipairs(guests) do
-            if allowBin and net.peerSupports(pc, "door-motion-bin") then wantBin = true
-            elseif net.peerSupports(pc, "door-motion") then wantTxt = true end
-        end
-        local dslots = { SLOT_FrontLeftDoor = 0, SLOT_FrontRightDoor = 1, SLOT_RearLeftDoor = 2, SLOT_RearRightDoor = 3, SLOT_Hood = 4, SLOT_Trunk = 5 }
-        local rows,ct={},car:GetTransform()
-        for slot,d in pairs(doorsOf(car)) do
-            local mesh=d.MainMesh
-            if valid(mesh) and mesh:IsSimulatingPhysics(FName("None")) then
-                local p=kml():InverseTransformLocation(ct,mesh:K2_GetComponentLocation())
-                local r=kml():InverseTransformRotation(ct,mesh:K2_GetComponentRotation())
-                if wantBin and dslots[slot] then
-                    PTNative_DoorMotionStage(dslots[slot], p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll)
-                end
-                if wantTxt then
-                    rows[#rows+1]=string.format("%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f",slot,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll)
-                end
-            end
-        end
-        local binSent = wantBin and PTNative_DoorMotionFlush(net.worldToken()) or false
-        if wantTxt or (wantBin and not binSent) then
-            for _,pc in ipairs(guests) do
-                if (not binSent or not net.peerSupports(pc,"door-motion-bin")) and net.peerSupports(pc,"door-motion") then
-                    net.toGuest(pc,"g.motion.doors",net.worldToken().."\n"..car:GetFName():ToString().."\n"..table.concat(rows,"\n"))
-                end
-            end
-        end
-        for _, d in pairs(doorsOf(car)) do
-            local m = valid(d) and d.MainMesh
-            if m and m:IsSimulatingPhysics(FName("None")) then
-                local a = m:GetPhysicsAngularVelocityInDegrees(FName("None"))
-                if a.X * a.X + a.Y * a.Y + a.Z * a.Z > 25 then swingFor(2); return hostTick() end
-            end
-        end
-    end)
-    if not ok then log("PT|error car door tick %s", tostring(err)) end
-end)
+-- Car doors, hood and trunk physics swing replication live in car_doors.lua.
+require("car_doors")({
+    common = common, net = net, M = M, log = log, valid = valid, vec = vec, kml = kml,
+    theCar = theCar, doorsOf = doorsOf, doorSwung = doorSwung,
+    hostKey = wheels.hostKey,
+    getDoorHold = function() return doorHold end,
+    getSwingUntil = function() return swingUntil end,
+    swingFor = swingFor, hostTick = hostTick,
+})
 
 M.exit = sendExit
 M.unstick = function() unstickWanted = true end -- guestui.lua: second key and console command
