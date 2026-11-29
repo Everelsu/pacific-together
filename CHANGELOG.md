@@ -5,8 +5,13 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ## [Unreleased]
 
+### Added
+
+- Native C++ binary car motion lane (57-byte unreliable tunnel frame type 4) with C++ Hermite interpolation, adaptive jitter-buffer delay (60–250 ms), RTT jitter tracking (`PTNative_TunnelRtt`), and adaptive 30 Hz / 20 Hz send pacing (`car-motion-bin`).
+
 ### Fixed
 
+- Unreliable motion datagrams now broadcast to all mapped peers (fixing 3–4 player lobbies where `g_key_to_fake.size() != 1` previously dropped datagrams).
 - Lit flares and the crude flashlight show their light and burning effects to the other player, including after being dropped and when they burn out.
 - The guest's car antenna follows the host's cosmetic physics instead of drifting away from the car.
 

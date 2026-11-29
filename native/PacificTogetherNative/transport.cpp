@@ -52,13 +52,16 @@ static std::deque<Packet> g_inbox, g_outbox;
 static uint32_t g_lag_ms{};
 static double g_loss_pct{};
 static std::mt19937 g_rng{std::random_device{}()};
-static struct { uint64_t out, out_bytes, in, in_bytes, dropped, unmapped, expired, link_errors, probes, pongs, rtt, rtt_avg, rtt_max, rtt_min; } g_stats{};
+static struct { uint64_t out, out_bytes, in, in_bytes, dropped, unmapped, expired, link_errors, probes, pongs, rtt, rtt_avg, rtt_max, rtt_min, rtt_prev, rtt_jitter; } g_stats{};
 struct Motion { uint64_t key, sequence; std::string data; };
 static std::map<std::string, Motion> g_motion_out, g_motion_in;
 static uint64_t g_motion_sequence{}, g_motion_sent{}, g_motion_received{}, g_motion_replaced{};
 static uint64_t g_last_probe{};
-// frames with source and destination port 0 are the tunnel's own probes: [type 1 ping | 2 pong][u64 send time ms]
-static constexpr uint8_t PROBE_PING = 1, PROBE_PONG = 2;
+// frames with source and destination port 0 are tunnel-internal:
+//   [1 ping | 2 pong][u64 send time ms]
+//   [3 text motion][u64 seq][u8 kind_len][kind][payload]
+//   [4 binary car motion][CarMotionWire payload]
+static constexpr uint8_t PROBE_PING = 1, PROBE_PONG = 2, FRAME_MOTION_TEXT = 3, FRAME_MOTION_CAR_BIN = 4;
 static constexpr uint64_t PROBE_MS = 1000;
 
 static auto ip_str(uint32_t ip) -> std::string
@@ -118,7 +121,8 @@ static auto send_probe(uint64_t key, uint8_t type, uint64_t t) -> void
 static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
 {
     if (size < 4) return;
-    const bool motion = size >= 5 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0 && data[4] == 3;
+    const bool zero_ports = data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0;
+    const bool motion = zero_ports && size >= 5 && (data[4] == FRAME_MOTION_TEXT || data[4] == FRAME_MOTION_CAR_BIN);
     if (motion && !g_key_to_fake.contains(key)) return;
     if (!g_key_to_fake.contains(key))
     {
@@ -126,10 +130,15 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
         g_key_to_fake[key] = fake, g_fake_to_key[fake] = key;
         pt_log("PT|native tunnel new peer key=%llu fake=%s", key, ip_str(fake).c_str());
     }
-    if (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0 && size >= 14 && data[4] == 3)
+    if (zero_ports && size >= 5 && data[4] == FRAME_MOTION_CAR_BIN)
+    {
+        car_motion_on_packet(key, data + 5, size - 5);
+        return;
+    }
+    if (zero_ports && size >= 14 && data[4] == FRAME_MOTION_TEXT)
     {
         const size_t length = data[13];
-        if (g_key_to_fake.size() != 1 || length == 0 || length > 32 || size < 14 + length || size > 1150) return;
+        if (g_key_to_fake.empty() || length == 0 || length > 32 || size < 14 + length || size > 1150) return;
         std::string kind(reinterpret_cast<const char*>(data + 14), length);
         if (!kind.starts_with("g.motion.") && !kind.starts_with("t.motion.")) return;
         if (!g_motion_in.contains(kind) && g_motion_in.size() >= 64) return;
@@ -154,6 +163,12 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
         if (data[4] == PROBE_PING) send_probe(key, PROBE_PONG, t);
         if (data[4] != PROBE_PONG) return;
         uint64_t rtt = GetTickCount64() - t;
+        if (g_stats.pongs)
+        {
+            uint64_t diff = rtt > g_stats.rtt_prev ? (rtt - g_stats.rtt_prev) : (g_stats.rtt_prev - rtt);
+            g_stats.rtt_jitter = (g_stats.rtt_jitter * 7 + diff) / 8;
+        }
+        g_stats.rtt_prev = rtt;
         g_stats.rtt = rtt, g_stats.rtt_max = std::max(g_stats.rtt_max, rtt), g_stats.rtt_min = g_stats.pongs ? std::min(g_stats.rtt_min, rtt) : rtt;
         g_stats.rtt_avg = g_stats.pongs++ ? (g_stats.rtt_avg * 7 + rtt) / 8 : rtt;
         return;
@@ -169,12 +184,15 @@ static auto pump() -> void
     for (auto& [kind, motion] : g_motion_out)
     {
         std::vector<uint8_t> data(10 + kind.size() + motion.data.size());
-        data[0] = 3; memcpy(data.data() + 1, &motion.sequence, sizeof(motion.sequence));
+        data[0] = FRAME_MOTION_TEXT; memcpy(data.data() + 1, &motion.sequence, sizeof(motion.sequence));
         data[9] = static_cast<uint8_t>(kind.size());
         memcpy(data.data() + 10, kind.data(), kind.size());
         memcpy(data.data() + 10 + kind.size(), motion.data.data(), motion.data.size());
-        queue_send(motion.key, 0, 0, data.data(), data.size());
-        ++g_motion_sent;
+        for (auto& [peer_key, fake] : g_key_to_fake)
+        {
+            queue_send(peer_key, 0, 0, data.data(), data.size());
+            ++g_motion_sent;
+        }
     }
     g_motion_out.clear();
     while (!g_outbox.empty() && g_outbox.front().at <= now) link_send(g_outbox.front()), g_outbox.pop_front();
@@ -311,34 +329,63 @@ static auto open_udp(int port) -> bool
 static auto stats() -> std::string
 {
     std::lock_guard lock(g_mx);
-    char b[600];
-    snprintf(b, sizeof(b), "link=%s out=%llu outBytes=%llu in=%llu inBytes=%llu dropped=%llu unmapped=%llu expired=%llu linkErrors=%llu probes=%llu pongs=%llu rtt=%llu rttAvg=%llu rttMax=%llu rttMin=%llu peers=%zu inbox=%zu delayed=%zu lag=%u loss=%.1f",
+    char b[640];
+    snprintf(b, sizeof(b), "link=%s out=%llu outBytes=%llu in=%llu inBytes=%llu dropped=%llu unmapped=%llu expired=%llu linkErrors=%llu probes=%llu pongs=%llu rtt=%llu rttAvg=%llu rttMax=%llu rttMin=%llu rttJitter=%llu peers=%zu inbox=%zu delayed=%zu lag=%u loss=%.1f",
              g_link == Link::Udp ? "udp" : g_link == Link::Steam ? "steam" : "none", g_stats.out, g_stats.out_bytes, g_stats.in, g_stats.in_bytes,
              g_stats.dropped, g_stats.unmapped, g_stats.expired, g_stats.link_errors, g_stats.probes,
-             g_stats.pongs, g_stats.rtt, g_stats.rtt_avg, g_stats.rtt_max, g_stats.rtt_min, g_key_to_fake.size(), g_inbox.size(), g_outbox.size(), g_lag_ms, g_loss_pct);
+             g_stats.pongs, g_stats.rtt, g_stats.rtt_avg, g_stats.rtt_max, g_stats.rtt_min, g_stats.rtt_jitter, g_key_to_fake.size(), g_inbox.size(), g_outbox.size(), g_lag_ms, g_loss_pct);
     return b;
+}
+
+auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payload, size_t size) -> bool
+{
+    std::lock_guard lock(g_mx);
+    if (g_link == Link::None || g_key_to_fake.empty() || !payload || size == 0 || size > 1100) return false;
+    uint8_t frame[1104];
+    frame[0] = frame_type;
+    memcpy(frame + 1, payload, size);
+    for (auto& [peer_key, fake] : g_key_to_fake)
+    {
+        queue_send(peer_key, 0, 0, frame, size + 1);
+    }
+    return true;
+}
+
+auto transport_pump_now() -> void
+{
+    if (g_link == Link::None) return;
+    std::lock_guard lock(g_mx);
+    if (g_link != Link::None) pump();
+}
+
+auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter_ms) -> void
+{
+    std::lock_guard lock(g_mx);
+    rtt_ms = g_stats.rtt;
+    rtt_avg_ms = g_stats.rtt_avg;
+    jitter_ms = g_stats.rtt_jitter;
 }
 
 auto transport_register(const Lua& lua) -> void
 {
-    // Optional datagrams on the existing two-player link; no socket, port or PT1/PT1A change.
+    // Optional datagrams on the existing tunnel link (1..N peers); no extra socket, port or PT1/PT1A change.
     lua.register_function("PTNative_TunnelMotionSend", [](const Lua& l) -> int {
         auto kind = lua_str_arg(l), data = lua_str_arg(l);
         std::lock_guard lock(g_mx);
-        const bool ok = g_link != Link::None && g_key_to_fake.size() == 1 && data.size() <= 1050 && kind.size() <= 32 &&
+        const bool ok = g_link != Link::None && !g_key_to_fake.empty() && data.size() <= 1050 && kind.size() <= 32 &&
             (kind.starts_with("g.motion.") || kind.starts_with("t.motion."));
         if (ok)
         {
             if (!g_motion_out.contains(kind) && g_motion_out.size() >= 64) { l.set_bool(false); return 1; }
             if (g_motion_out.contains(kind)) ++g_motion_replaced;
-            g_motion_out[kind] = {g_key_to_fake.begin()->first, ++g_motion_sequence, std::move(data)};
+            g_motion_out[kind] = {0, ++g_motion_sequence, std::move(data)};
         }
         l.set_bool(ok); return 1;
     });
     lua.register_function("PTNative_TunnelMotionPoll", [](const Lua& l) -> int {
         auto prefix = lua_str_arg(l);
         std::lock_guard lock(g_mx);
-        if (g_link == Link::None || g_key_to_fake.size() != 1) return 0;
+        if (g_link == Link::None || g_key_to_fake.empty()) return 0;
         pump();
         for (auto it = g_motion_in.begin(); it != g_motion_in.end(); ++it)
         {
@@ -347,6 +394,14 @@ auto transport_register(const Lua& lua) -> void
             g_motion_in.erase(it); return 3;
         }
         return 0;
+    });
+    lua.register_function("PTNative_TunnelRtt", [](const Lua& l) -> int {
+        uint64_t rtt = 0, avg = 0, jitter = 0;
+        transport_rtt_info(rtt, avg, jitter);
+        l.set_integer(static_cast<int64_t>(rtt));
+        l.set_integer(static_cast<int64_t>(avg));
+        l.set_integer(static_cast<int64_t>(jitter));
+        return 3;
     });
     lua.register_function("PTNative_TunnelMotionReset", [](const Lua&) -> int {
         std::lock_guard lock(g_mx); g_motion_in.clear(); g_motion_out.clear(); return 0;

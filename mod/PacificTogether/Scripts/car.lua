@@ -977,19 +977,53 @@ function M.ga.take(data)
     carClock=carClock and carClock+math.max(-0.0005,math.min(0.0005,(offset-carClock)*0.01)) or offset
     carMotion={source=fields[2],tm=fields[2]+carClock,t=t,
         p=vec(fields[3],fields[4],fields[5]),r={Pitch=fields[6],Yaw=fields[7],Roll=fields[8]},v=vec(fields[9],fields[10],fields[11])}
+    if PTNative_CarMotionPush then
+        PTNative_CarMotionPush(fields[2],fields[3],fields[4],fields[5],fields[6],fields[7],fields[8],fields[9],fields[10],fields[11])
+    end
     return true
 end
 function M.ga.motion() return carMotion end
-function M.ga.reset() carMotion=nil end
-LoopInGameThreadWithDelay(50,function()
+function M.ga.reset()
+    carMotion=nil
+    if PTNative_CarMotionReset then PTNative_CarMotionReset(net.worldToken() or "") end
+end
+M.binLastAt, M.txtLastAt = 0, 0
+LoopInGameThreadWithDelay(33,function()
     if common.netMode()~="listen" then return end
-    local guests=net.guests();local wanted=false
-    for _,pc in ipairs(guests)do if net.peerSupports(pc,"car-motion")then wanted=true;break end end
-    if not wanted then return end
+    local guests=net.guests();if #guests==0 then return end
+    local wantBin, wantTxt = false, false
+    local allowBin = PTNative_CarMotionSend ~= nil and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobincarmotion"
+    for _,pc in ipairs(guests) do
+        if allowBin and net.peerSupports(pc,"car-motion-bin") then wantBin=true
+        elseif net.peerSupports(pc,"car-motion") then wantTxt=true end
+    end
+    if not wantBin and not wantTxt then return end
+    local nowT = os.clock()
+    -- Adaptive pacing under high RTT/jitter: 30 Hz on clean links, back off to 20 Hz when congested.
+    local binInterval = 0.030
+    if wantBin and PTNative_TunnelRtt then
+        local _, avg, jitter = PTNative_TunnelRtt()
+        if (avg or 0) > 150 or (jitter or 0) > 40 then binInterval = 0.048 end
+    end
+    local doBin = wantBin and (nowT - M.binLastAt >= binInterval)
+    local doTxt = wantTxt and (nowT - M.txtLastAt >= 0.048)
+    if not doBin and not doTxt then return end
     local car=theCar(true);if not car then return end
     local p,r,v=car:K2_GetActorLocation(),car:K2_GetActorRotation(),car:GetVelocity()
-    local data=string.format('%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),os.clock(),p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll,v.X,v.Y,v.Z)
-    for _,pc in ipairs(guests)do if net.peerSupports(pc,"car-motion")then net.toGuest(pc,"g.motion.car",data)end end
+    local binSent = false
+    if doBin then
+        binSent = PTNative_CarMotionSend(net.worldToken(),p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll,v.X,v.Y,v.Z)
+        if binSent then M.binLastAt = nowT else doTxt = (nowT - M.txtLastAt >= 0.048) end
+    end
+    if doTxt then
+        M.txtLastAt = nowT
+        local data=string.format('%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),nowT,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll,v.X,v.Y,v.Z)
+        for _,pc in ipairs(guests) do
+            if (not binSent or not net.peerSupports(pc,"car-motion-bin")) and net.peerSupports(pc,"car-motion") then
+                net.toGuest(pc,"g.motion.car",data)
+            end
+        end
+    end
 end)
 
 -- The guest's camera is set after the actors tick; a car placed from the UE4SS loop came after it, so the view lagged the car one
@@ -1203,37 +1237,51 @@ local function follow(car)
             else
                 stoppedAt = nil
             end
-            local motion=(net.hostSupports("car-motion") or M.ga.host) and carMotion or nil
-            -- Only the negotiated visual follower owns this car's pose; raw OnRep writes bypass its buffer.
-            if motion and not physical and not poseMuted and PTNative_Mute and os.getenv('PT_MUTATE')~='nativecarpose' then
-                poseMuted=PTNative_Mute(carAddress,'OnRep_ReplicatedMovement')
-            elseif physical and poseMuted then
-                PTNative_Unmute(car:GetAddress());poseMuted=false
-            end
-            if motion and last and not last.source then buf,gaps,last={},{},nil end
-            local p = motion and motion.p or rm.Location
-            local fresh = not last or (motion and motion.source~=last.source) or (not motion and (p.X ~= last.x or p.Y ~= last.y or p.Z ~= last.z))
-            if not fresh and settled and not physical then return end
-            if fresh then
-                settled = false
-                local r, v = motion and motion.r or rm.Rotation, motion and motion.v or rm.LinearVelocity
-                local tm = motion and motion.tm or motionTime(last, t, p, v)
-                if last then
-                    table.insert(gaps, t - last.t)
-                    if #gaps > 60 then table.remove(gaps, 1) end
-                    local s = {}
-                    for i, g in ipairs(gaps) do s[i] = g end
-                    table.sort(s)
-                    target = math.max(0.1, math.min(0.25, 1.5 * s[math.ceil(#s * 0.95)] + 0.02))
-                else
-                    delay = target
+            local to, rot
+            local useNative = not physical and PTNative_CarMotionSample and (net.hostSupports("car-motion-bin") or M.ga.host)
+            if useNative then
+                local nx, ny, nz, np, nyaw, nr, nsettled = PTNative_CarMotionSample()
+                if nx then
+                    if not poseMuted and PTNative_Mute and os.getenv('PT_MUTATE')~='nativecarpose' then
+                        poseMuted=PTNative_Mute(carAddress,'OnRep_ReplicatedMovement')
+                    end
+                    if nsettled then return end
+                    to, rot = vec(nx, ny, nz), { Pitch = np, Yaw = nyaw, Roll = nr }
                 end
-                last = { t = t, tm = tm, source=motion and motion.source, x = p.X, y = p.Y, z = p.Z, vx = v.X, vy = v.Y, vz = v.Z, pitch = r.Pitch, yaw = r.Yaw, roll = r.Roll }
-                table.insert(buf, last)
-                if #buf > 64 then table.remove(buf, 1) end
             end
-            delay = delay + (target - delay) * 0.01
-            local to, rot = sample_at(buf, t - delay, "tm")
+            if not to then
+                local motion=(net.hostSupports("car-motion") or M.ga.host) and carMotion or nil
+                -- Only the negotiated visual follower owns this car's pose; raw OnRep writes bypass its buffer.
+                if motion and not physical and not poseMuted and PTNative_Mute and os.getenv('PT_MUTATE')~='nativecarpose' then
+                    poseMuted=PTNative_Mute(carAddress,'OnRep_ReplicatedMovement')
+                elseif physical and poseMuted then
+                    PTNative_Unmute(car:GetAddress());poseMuted=false
+                end
+                if motion and last and not last.source then buf,gaps,last={},{},nil end
+                local p = motion and motion.p or rm.Location
+                local fresh = not last or (motion and motion.source~=last.source) or (not motion and (p.X ~= last.x or p.Y ~= last.y or p.Z ~= last.z))
+                if not fresh and settled and not physical then return end
+                if fresh then
+                    settled = false
+                    local r, v = motion and motion.r or rm.Rotation, motion and motion.v or rm.LinearVelocity
+                    local tm = motion and motion.tm or motionTime(last, t, p, v)
+                    if last then
+                        table.insert(gaps, t - last.t)
+                        if #gaps > 60 then table.remove(gaps, 1) end
+                        local s = {}
+                        for i, g in ipairs(gaps) do s[i] = g end
+                        table.sort(s)
+                        target = math.max(0.1, math.min(0.25, 1.5 * s[math.ceil(#s * 0.95)] + 0.02))
+                    else
+                        delay = target
+                    end
+                    last = { t = t, tm = tm, source=motion and motion.source, x = p.X, y = p.Y, z = p.Z, vx = v.X, vy = v.Y, vz = v.Z, pitch = r.Pitch, yaw = r.Yaw, roll = r.Roll }
+                    table.insert(buf, last)
+                    if #buf > 64 then table.remove(buf, 1) end
+                end
+                delay = delay + (target - delay) * 0.01
+                to, rot = sample_at(buf, t - delay, "tm")
+            end
             if to then
                 if physical then
                     to = kml():VInterpTo(car:K2_GetActorLocation(), to, dt, 10)
