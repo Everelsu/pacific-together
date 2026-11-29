@@ -41,7 +41,7 @@ end
 
 -- host: apply the guest's swap to the real car ---------------------------------------------------------------------------
 
-net.on("g.swap.set", function(_, data)
+net.on("g.swap.set", function(pc, data)
     if common.netMode() ~= "listen" or not safety.active() then return end
     local name, spec = data:match("^([^\t]+)\t(.*)$")
     local s = name and slotItem(name)
@@ -62,22 +62,40 @@ net.on("g.swap.set", function(_, data)
         end
     end
     log("PT|swap applied %s %s", name, spec)
-    ov.post(ov.other() .. (spec == "-" and " removed " or " installed ") .. name:match("[^%.]+$"), "good", "swap")
+    ov.post(ov.nameOf(pc) .. (spec == "-" and " removed " or " installed ") .. name:match("[^%.]+$"), "good", "swap")
 end)
 
 -- guest: the game's own swap ----------------------------------------------------------------------------------------------
+
+-- the intent for one car slot: the guest keeps its change until the host's state shows it
+local function sendSlot(name)
+    local s = slotItem(name)
+    if not s then return end
+    local spec = s.item and ids.spec(s.item) or "-"
+    -- the intent waits for the zone baseline (net.lua held): keep our part until it is sent and the host has answered
+    held[name] = os.clock() + HOLD + ((net.lifecycle() == "active" or os.getenv("PT_MUTATE") == "swapholdshort") and 0 or 60)
+    log("PT|swap send %s %s", name, spec)
+    net.toHost("g.swap.set", name .. "\t" .. spec)
+end
 
 local function swapHook(self, _, interact, success)
     if common.netMode() ~= "client" or not safety.active() or not success:get() then return end
     local sl, nm = {}, {}
     interact:get():GetSlot(sl, nm)
-    local name = nm.TagName:ToString():gsub("^Car%.Equip%.", "")
-    local s = slotItem(name)
-    if not s then return end
-    local spec = s.item and ids.spec(s.item) or "-"
-    held[name] = os.clock() + HOLD
-    log("PT|swap send %s %s", name, spec)
-    net.toHost("g.swap.set", name .. "\t" .. spec)
+    sendSlot(nm.TagName:ToString():gsub("^Car%.Equip%.", ""))
+end
+
+-- Detailing station (cosmetics): UMG_Cosmetics_Main.EquipSlot swaps the station's slot with the car's cosmetic slot (ItemSlot:SwapSlotContents).
+-- (native: a lone callback runs BEFORE the swap, so it is the post callback.) Whichever side of that swap is a car equipment slot is sent like a part swap; the host's state message shows the cosmetic back.
+local function detailHook(self, other)
+    if common.netMode() ~= "client" or not safety.active() or os.getenv("PT_MUTATE") == "nodetailing" then return end
+    for _, o in ipairs({ self:get(), other:get() }) do
+        if type(o) == "userdata" and valid(o) then
+            local name = o.SlotName:ToString():match("^Car%.Equip%.(.+)$")
+            local s = name and slotItem(name)
+            if s and s.slot:GetAddress() == o:GetAddress() then sendSlot(name) end
+        end
+    end
 end
 
 local done = false
@@ -87,7 +105,14 @@ LoopInGameThreadWithDelay(1000, function()
         local ok2, err = pcall(swapHook, ...)
         if not ok2 then log("PT|error guestswap hook %s", tostring(err)) end
     end)
-    if ok then done = true; log("PT|guestswap hooked") end
+    if ok then
+        done = true; log("PT|guestswap hooked")
+        local okd = pcall(RegisterHook, "/Script/PenDriverInventory.ItemSlot:SwapSlotContents", function() end, function(...)
+            local ok3, err = pcall(detailHook, ...)
+            if not ok3 then log("PT|error detailing hook %s", tostring(err)) end
+        end)
+        log("PT|detailing hooked %s", tostring(okd))
+    end
 end)
 
 -- Deny the native transfer before it creates a hand item. The host rejects writes during its baseline.

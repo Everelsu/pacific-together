@@ -94,7 +94,7 @@ return function(T)
             if b:IsValid() and b:GetFName():ToString() == "PTOverlayBox" and b:GetOuter():GetOuter():IsInViewport() then
                 for i = 2, b:GetChildrenCount() - 1 do
                     local t = b:GetChildAt(i)
-                    if t:GetVisibility() ~= 1 then r[#r + 1] = t:GetText():ToString() end
+                    if t:GetVisibility() ~= 1 and t:IsA(StaticFindObject("/Script/UMG.TextBlock")) then r[#r + 1] = t:GetText():ToString() end
                 end
             end
         end
@@ -148,7 +148,8 @@ return function(T)
     add({ check = "guest_fade_on_seating", timeout = 10, cond = function() log("PT|info guestui fades %d -> %d", fadesBefore, fades); return fades > fadesBefore end })
     add({ run = function() sendHost("t.seatok") end })
     add({ check = "guest_told_exit", timeout = 120, cond = function() return has("t.exit") end })
-    add({ run = function() fadesBefore = fades; sendHost("g.car.exit") end })
+    -- g.car.exit is a protected kind: since the intent queue (protocol 7) it only counts as an intent
+    add({ run = function() fadesBefore = fades; T.intent("g.car.exit", "") end })
     add({ check = "guest_left_seat", timeout = 30, cond = function() return not attached(T.myPawn()) end })
     add({ check = "guest_fade_on_leaving", timeout = 10, cond = function() return fades > fadesBefore end })
     add({ run = function() sendHost("t.exitok") end })

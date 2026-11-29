@@ -71,6 +71,13 @@ return function(T)
         end })
         add({ check = "host_part_repaired_by_guest", timeout = to(240), cond = function() local h = hpOf(HP_SLOT); log("PT|info host hp=%.1f", h); return h >= 39 end })
         add({ check = "host_battery_charged_by_guest", timeout = to(120), cond = function() local b = batOf(BAT_SLOT); log("PT|info host battery=%.1f", b); return b >= 25 end })
+        -- the jumper on the charge port (playtest 2026-11-15): the host's flat battery rises through ChargeAllBatteries
+        add({ run = function()
+            local b = comp(manif(BAT_SLOT), "BP_BatteryComponent.BP_BatteryComponent_C")
+            b["Set Battery"](b, 2.0)
+            PTNative_MsgToGuest(L.remotePCs()[1]:GetAddress(), "t.go2", "")
+        end })
+        add({ check = "host_battery_charged_via_port", timeout = to(120), cond = function() local b = batOf(BAT_SLOT); log("PT|info host battery via port=%.1f", b); return b >= 25 end })
         add({ check = "host_car_fuelled_by_guest", timeout = to(120), cond = function()
             local f = cm().AggregateFuelCurrent
             log("PT|info host fuel %.2f -> %.2f", base.fuel, f)
@@ -106,7 +113,15 @@ return function(T)
         end
         error("tool not in the backpack: " .. want)
     end
-    local function tool(cls) for _, x in ipairs(FindAllOf(cls) or {}) do if x:IsValid() then return x end end end
+    -- the held tool: the earlier ones (replaced by hold()) linger in FindAllOf until the GC runs, and a call on such a stale one never
+    -- reached the hook the mod sets (guestact port check, flaky since 2026-11-17); the live one is the last that is not pending kill
+    local function tool(cls)
+        local r
+        for _, x in ipairs(FindAllOf(cls) or {}) do
+            if x:IsValid() and not x:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) then r = x end
+        end
+        return r
+    end
     local function sendDone() PTNative_MsgToHost(T.localPC():GetAddress(), "t.done", "1") end
     local steps = { T.onMap("RB_MainMenu", 90) }
     local function add(s) steps[#steps + 1] = s end
@@ -143,6 +158,19 @@ return function(T)
         local t = tool("BP_Tool_Target_Consumable_ChargeBattery_Base_C")
         t.TargetedActor = manif(BAT_SLOT)
         t:ChargeBattery()
+    end })
+    add({ check = "guest_told_port", timeout = 120, cond = function() return has("t.go2") ~= nil end })
+    add({ run = function() hold(CHARGER) end })
+    add({ check = "guest_holds_charger2", timeout = 20, cond = function() return tool("BP_Tool_Target_Consumable_ChargeBattery_Base_C") ~= nil end })
+    add({ wait = 3 })
+    add({ check = "guest_battery_flat_again", timeout = 30, cond = function() return batOf(BAT_SLOT) <= 3 end }) -- a full battery takes no charge
+    add({ run = function()
+        local t = tool("BP_Tool_Target_Consumable_ChargeBattery_Base_C")
+        t.TargetedActor = manif("Internal.ChargePort")
+        log("PT|info guest port target=%s bat=%.1f", T.name(t.TargetedActor), batOf(BAT_SLOT))
+        for _, x in ipairs(t.TargetedActor:K2_GetComponentsByClass(StaticFindObject(COMP .. "BP_BatteryComponent.BP_BatteryComponent_C"))) do log("PT|info guest port comp %s", T.name(x:get())) end
+        t:ChargeBattery()
+        log("PT|info guest port charged bat=%.1f", batOf(BAT_SLOT))
     end })
     -- C5 refuel: a fuel can into the gas cap
     add({ run = function() hold(CAN) end })

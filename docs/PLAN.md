@@ -8,7 +8,7 @@ Current player-facing behavior: [../README.md](../README.md). Results and remain
 
 | # | Decision |
 |---|---|
-| D1 | **2 players**: host + one guest. 3-4 players is a later phase, not designed against but not built for. |
+| D1 | **2-4 players**: host + up to three guests (owner 2026-11-14; was 2). Guests talk only to the host, which relays each guest's own state (`net.share`); no guest-to-guest links. Seats: driver, passenger, rear seat behind the driver (the ARC body keeps the other rear seat); a fourth player rides outside. |
 | D2 | **Host's save only.** The guest plays in the host's world. Nothing the mod does may write to the guest's own saves. |
 | D3 | **Steam invite / join** is the target way to connect. Direct IP stays for tests and VPN users. |
 | D4 | **v1.0 = full run loop**: garage -> junctions -> gateway -> garage together, with shared car state and loot. Story plays as far as the host's save allows. |
@@ -19,7 +19,7 @@ Current player-facing behavior: [../README.md](../README.md). Results and remain
 | D9 | Team: ikeepcalm (owner) and Djecka. Two Steam accounts, both with the game and the DLC. |
 | D10 | Public repo https://github.com/ikeepcalm/pacific-together, MIT license. |
 | D11 | **Only the host drives in v1.0.** Guest driving is v1.1 (C8). |
-| D12 | **Passenger seat** for the guest; the ARC now sits behind the front seats (C7). |
+| D12 | **Passenger seat** for the guest; the ARC screen unit sits between the front seats and its body (anchor slot) on the rear seat behind the guest (C7). |
 | D13 | **Shared ARC actions**: either player can summon a gateway and use ARC energy; route planning stays host-only (D22). |
 | D14 | **Steam sessions** open a friends-only lobby while a save is loaded, unless a direct-IP join is configured (S1, S2). |
 | D15 | **Host crash or disconnect**: the guest's backpack rolls back to the host's last save, same as the host's own progress. |

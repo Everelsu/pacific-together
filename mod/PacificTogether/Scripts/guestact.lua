@@ -72,7 +72,7 @@ local function partComps(slot)
     return m, m and car.propComps(m)
 end
 
-net.on("g.act.heal", function(_, data)
+net.on("g.act.heal", function(pc, data)
     if not hostCar() then return end
     local f = split(data)
     local m, c = partComps(f[1])
@@ -80,11 +80,11 @@ net.on("g.act.heal", function(_, data)
     if c and c.h and amount and amount > 0 and amount < 1000 then
         c.h:HealDamage(amount, false, {}, {}, {})
         log("PT|act heal %s %.2f", f[1], amount)
-        ov.post(ov.other() .. " repaired " .. f[1]:match("[^%.]+$"), "good", "act.heal")
+        ov.post(ov.nameOf(pc) .. " repaired " .. f[1]:match("[^%.]+$"), "good", "act.heal")
     end
 end)
 
-net.on("g.act.fuel", function(_, data)
+net.on("g.act.fuel", function(pc, data)
     if not hostCar() then return end
     local f = split(data)
     local cm = car.carManager()
@@ -95,13 +95,13 @@ net.on("g.act.fuel", function(_, data)
         if c:GetClass():GetFName():ToString() == f[2] then
             if amount > 0 then c["Give Fuel"](c, amount, {}, {}) else c["Take Fuel"](c, -amount, {}, {}) end
             log("PT|act fuel %s %.2f", f[1], amount)
-            ov.post(ov.other() .. (amount > 0 and " refuelled " or " siphoned fuel from ") .. f[1]:match("[^%.]+$"), "good", "act.fuel")
+            ov.post(ov.nameOf(pc) .. (amount > 0 and " refuelled " or " siphoned fuel from ") .. f[1]:match("[^%.]+$"), "good", "act.fuel")
             return
         end
     end
 end)
 
-net.on("g.act.bat", function(_, data)
+net.on("g.act.bat", function(pc, data)
     if not hostCar() then return end
     local f = split(data)
     local m, c = partComps(f[1])
@@ -113,12 +113,19 @@ net.on("g.act.bat", function(_, data)
         c.b["Set Battery"](c.b, math.min(t[1].BATTERY + amount, t[2]["Battery Capacity"] or math.huge))
         pcall(function() car.carManager():UpdateAggregateBattery() end)
         log("PT|act battery %s %.2f", f[1], amount)
-        ov.post(ov.other() .. " charged " .. f[1]:match("[^%.]+$"), "good", "act.bat")
+        ov.post(ov.nameOf(pc) .. " charged " .. f[1]:match("[^%.]+$"), "good", "act.bat")
+    elseif m and amount and amount > 0 and amount < 1000 and f[1]:find("ChargePort", 1, true) and os.getenv("PT_MUTATE") ~= "nojumper" then
+        -- the charge port owns no battery: the game's ModifyBattery charges every battery through the car manager
+        car.carManager():ChargeAllBatteries(amount, {}, {})
+        log("PT|act battery %s %.2f (all batteries)", f[1], amount)
+        ov.post(ov.nameOf(pc) .. " charged the car", "good", "act.bat")
+    else
+        log("PT|act battery refused %s %s (no battery part)", tostring(f[1]), tostring(f[2]))
     end
 end)
 
 -- the gateway: the ARC screen's own gate (charged, able to choose) is checked here because the guest's UI is not trusted
-net.on("g.act.gate", function(_, data)
+net.on("g.act.gate", function(pc, data)
     if not hostCar() then return end
     local screen, sm
     for _, o in ipairs(FindAllOf("BP_Carpart_Internal_GobblerScreen_C") or {}) do if valid(o) then screen = o break end end
@@ -129,18 +136,38 @@ net.on("g.act.gate", function(_, data)
     if not p then log("PT|act gate: no portal at %s", data) return end
     sm["Select Exit Portal Actor"](sm, p)
     log("PT|act gate selected %s (%s)", data, p:GetFName():ToString())
-    ov.post(ov.other() .. " summoned the gateway", "good")
+    ov.post(ov.nameOf(pc) .. " summoned the gateway", "good")
 end)
 
-net.on("g.act.anchor", function(_, data)
+local anchorAt = {} -- guest controller address -> os.clock() of its last deposit
+net.on("g.act.anchor", function(pc, data)
     if not hostCar() then return end
+    -- the item goes into the bank (permanent energy): only anchor items, one deposit per guest per 2 s
+    if type(data) ~= "string" or #data > 300 or not data:find("^/Game/Gameplay/Inventory/Items/Resources/Anchor/[%w_/]+%.IA_Resource_Anchor[%w_]*$") then
+        log("PT|act anchor refused %s", tostring(data):sub(1, 120)); return
+    end
+    local who = pc and pc:GetAddress() or 0
+    if os.clock() - (anchorAt[who] or -10) < 2 then log("PT|act anchor refused (too soon)"); return end
+    anchorAt[who] = os.clock()
     local gob
     for _, o in ipairs(FindAllOf("BP_Carpart_Internal_Gobbler_C") or {}) do if valid(o) then gob = o break end end
     local arch = StaticFindObject(data)
     if not (gob and valid(arch)) then log("PT|act anchor: no gobbler or archetype %s", data); return end
-    gob:AddingAnchorCompleteLogic(arch:CreateInstance(UEHelpers.GetWorldContextObject(), 0))
-    log("PT|act anchor %s", data)
-    ov.post(ov.other() .. " deposited an anchor", "good")
+    local okInst, inst = pcall(function() return arch:CreateInstance(UEHelpers.GetWorldContextObject(), 0) end)
+    if not (okInst and inst) then log("PT|act anchor: no instance of %s", data); return end
+    -- the game's own deposit: the anchor item goes into the ARC's anchor inventory (OnSlotItemAdded gobbles it: charge once), where the
+    -- post-run deposit banks it as garage energy. The charge call alone left no item to bank (0 energy after a run, 2026-11-15).
+    local banked = false
+    if os.getenv("PT_MUTATE") ~= "noanchorbank" then
+        banked = pcall(function()
+            local o = {}
+            FindFirstOf("BP_InventoryManager_C"):GetAnchorInventories(o)
+            if not o.GobblerInventory:AddItem(inst, true) then error("full") end
+        end)
+    end
+    if not banked then gob:AddingAnchorCompleteLogic(inst) end
+    log("PT|act anchor %s banked=%s", data, tostring(banked))
+    ov.post(ov.nameOf(pc) .. " deposited an anchor", "good")
 end)
 
 -- ARC energy: the host's charge (Gobbler item properties) and the screen's "charged" flag are mirrored once a second, so the guest's
@@ -250,6 +277,8 @@ local function flushHeals()
     for key, e in pairs(healPend) do
         if e.slot then
             log("PT|act send heal %s %.3f (tool)", e.slot, e.amount)
+            -- the intent waits for the zone baseline (net.lua held): until the host has applied it, its state would undo the repair here
+            if os.getenv("PT_MUTATE") ~= "healholdoff" then car.healHold[e.slot] = os.clock() + 4 + (net.lifecycle() == "active" and 0 or 60) end
             net.toHost("g.act.heal", e.slot .. "	" .. e.amount)
         else
             log("PT|act send heal wreck %s %.3f", e.id, e.amount)
@@ -271,7 +300,21 @@ local function healHook(self)
     if guest() then confirm("heal", self:get().TargetedActor) end
 end
 local function batHook(self)
-    if guest() then confirm("bat", self:get().TargetedActor) end
+    if not guest() then return end
+    local t = self:get()
+    local actor = t.TargetedActor
+    -- the jumper on the charge port: on the guest the charge never reaches a battery component (no chargeNote, guestact port
+    -- check failed 2026-11-17), so the jumper's own charge amount goes to the host's g.act.bat (ChargeAllBatteries there)
+    -- by the actor's class: the guest's slot lookup (car.equipped) missed the port now and then
+    if os.getenv("PT_MUTATE") ~= "noportask" and valid(actor) and actor:GetClass():GetFName():ToString():find("ChargePort", 1, true) then
+        local o = {}
+        local ok = pcall(function() t.BP_BatteryChargerComponent:GetChargeAmount(o) end)
+        local amount = tonumber(o.Amount) or 0
+        log("PT|act send bat Internal.ChargePort %.3f (port, read=%s)", amount, tostring(ok))
+        if amount > 0.005 then net.toHost("g.act.bat", "Internal.ChargePort\t" .. amount) end
+        return
+    end
+    confirm("bat", actor)
 end
 
 local function fuelHook(self, src, dst, _, moved)
@@ -318,14 +361,14 @@ local function grabHook(self)
     log("PT|act grab intent %s", name)
     net.toHost("g.act.grab", name)
 end
-net.on("g.act.grab", function(_, data)
+net.on("g.act.grab", function(pc, data)
     if not hostCar() then return end
     for _, o in ipairs(FindAllOf("BP_Resource_Narrative_Q01_RadioBitsGrabbable_C") or {}) do
         if valid(o) and o:GetFName():ToString() == data then
             local first = not o.SuccessfullyGrabbed -- both grab hooks may send: one toast
             if first then pcall(o.ShortGrabComplete, o, {}) end
             log("PT|act grab %s grabbed=%s", data, tostring(o.SuccessfullyGrabbed))
-            if first then ov.post(ov.other() .. " picked up a story item", "good") end
+            if first then ov.post(ov.nameOf(pc) .. " picked up a story item", "good") end
             return
         end
     end

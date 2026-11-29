@@ -3,7 +3,7 @@
 -- placed the guest. Now:
 --   host   tells the guest when its level-transition fade starts (junction exit, exit portal, garage gate) and when the junction
 --          route menu opens; after its own map load it keeps the game's loading screen up until the guest reports its character
---          and initial world state, 150 s at most, then both fade in together ("go").
+--          (g.net.ready), 60 s at most, then both fade in together ("go").
 --   guest  fades to black with the host, shows the game's own LoadingScreen widget from the moment its connection drops until the
 --          host says "go" (the engine shows it itself during the guest's own map load; we add it again around that).
 -- The loading screen is DrivingGameInstance.LoadingScreenUserWidget: the engine adds and removes its Slate widget directly, so
@@ -19,7 +19,8 @@ local log = common.log
 
 local M = {}
 local OFF = os.getenv("PT_MUTATE") == "notransition" -- tests only
-local MENU, Z, HOLD_MAX = "RB_MainMenu", 20000, 150
+local NOMAP = os.getenv("PT_MUTATE") == "noroutemap" -- tests only: the guest does not open the route map
+local MENU, Z, HOLD_MAX = "RB_MainMenu", 20000, 60
 local function valid(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
 local function screen()
     local gi = common.first("DrivingGameInstance")
@@ -33,17 +34,39 @@ end
 
 -- host ----------------------------------------------------------------------------------------------------------------------
 
-local expectGuest, holdSince = false, nil
-local clockGuest,clockSince
+local expectGuest, holdSince, routeAt = false, nil, nil
 local clock=require("worldclock")
+local clocks = {} -- guest controller address -> { lease, since, done }: its world-clock handshake (3-4 players: one per guest)
+local function startClock(pc)
+    if clocks[pc:GetAddress()] then return end
+    clock.begin(pc); clocks[pc:GetAddress()] = { lease = common.lease(pc), since = os.clock() }
+end
+-- the hold ends once every guest has its character and its clock (or its clock timed out); starts a missing guest's clock
+local function allReady()
+    local list = net.guests()
+    if #list == 0 then return false end -- after the load the guests reconnect: none yet is not "all ready" (dayclock 2026-11-14)
+    for _, g in ipairs(list) do
+        -- its character is there ("baseline": loot and visual copies still coming): since the intent queue (0.9.0) net.ready waits
+        -- for the whole baseline, and the host held its loading screen ~30 s at every zone change (transition 2026-11-14)
+        local life = net.lifecycle(g)
+        if life ~= "baseline" and life ~= "active" then return false end -- a stalled guest holds everyone until HOLD_MAX
+        -- its capabilities first: before they arrive clock.ready() answers "no clock, nothing to wait for" (dayclock 2026-11-14);
+        -- every guest of this mod version has the world clock
+        if not net.peerSupports(g, 'world-clock') then return false end
+        local c = clocks[g:GetAddress()]
+        if not clock.ready(g) and not (c and c.done) then startClock(g); return false end
+    end
+    return true
+end
+local function others() return #net.guests() > 1 and "the others" or overlay.other() end
 local function release(why,force)
     if not holdSince then return end
-    local pc=net.guests()[1]
-    if pc and net.peerSupports(pc,'world-clock') and not clock.ready(pc) and not force then
-        if not common.resolve(clockGuest) then clock.begin(pc);clockGuest,clockSince=common.lease(pc),os.clock() end
-        return
+    if not force and not allReady() then return end
+    local clocked, synced = false, true
+    for _, g in ipairs(net.guests()) do
+        if net.peerSupports(g, 'world-clock') then clocked, synced = true, synced and clock.ready(g) end
     end
-    if pc and net.peerSupports(pc,'world-clock') then why=why..(clock.ready(pc) and ' (guest clock ready)' or ' (clock timeout)') end
+    if clocked then why = why .. (synced and ' (guest clock ready)' or ' (clock timeout)') end
     local ls = screen()
     if ls then ls.FadeGoal = 0.0; ls.FadeDirection = false end
     log("PT|trans host release after %.1f s: %s", os.clock() - holdSince, why)
@@ -74,7 +97,11 @@ end
 local function hookAll()
     hook("/Game/Gameplay/LevelTransitions/BP_LevelTransition_EnterExit.BP_LevelTransition_EnterExit_C:Fadeout__UpdateFunc", onFirst(function() tell("fade") end))
     hook("/Game/Gameplay/LevelTransitions/BP_LevelTransition_ExitPortal.BP_LevelTransition_ExitPortal_C:Final Transition Fade In Timeline__UpdateFunc", onFirst(function() tell("fade") end))
-    hook("/Game/Systems/Managers/BP_ProgressionManager.BP_ProgressionManager_C:Open Map UI", function() tell("route") end)
+    hook("/Game/Systems/Managers/BP_ProgressionManager.BP_ProgressionManager_C:Open Map UI", function() routeAt = os.clock(); tell("route") end)
+    -- the route menu closes (travel confirmed, or backed out); Open Map UI itself closes a menu first, hence the 0.5 s
+    hook("/Game/Systems/Managers/BP_InventoryManager.BP_InventoryManager_C:RequestPlayerMenuClose", function()
+        if routeAt and os.clock() - routeAt > 0.5 then routeAt = nil; tell("routeend") end
+    end)
     -- runs after the Blueprint body: FadeGoal is 0 now, the fade has not ticked yet
     hook("/Game/UI/System/LoadingScreen.LoadingScreen_C:K2_OnLevelReady", function(self)
         if OFF or not expectGuest or common.netMode() ~= "listen" then return end
@@ -83,9 +110,10 @@ local function hookAll()
         ls.FadeDirection = true
         ls.StatusBox:SetRenderOpacity(1.0)
         ls.CurrentStatusSwitcher:SetActiveWidgetIndex(0)
-        ls.CurrentStateText:SetText(FText("WAITING FOR " .. overlay.other():upper() .. "..."))
+        ls.CurrentStateText:SetText(FText("WAITING FOR " .. others():upper() .. "..."))
+        pcall(function() ls.StatusBorder.Slot:SetAutoSize(true) end) -- a fixed 500 uu box: a long name ran off the right edge
         holdSince = os.clock()
-        overlay.post("Waiting for " .. overlay.other() .. " to load\226\128\166")
+        overlay.post("Waiting for " .. others() .. " to load\226\128\166")
         log("PT|trans host hold")
     end)
 end
@@ -93,13 +121,13 @@ end
 -- the guest's character is there (net.lua): let go, or tell a guest that joined mid-map to show the world
 net.ready = function(pc)
     if OFF then return end
-    if net.peerSupports(pc,"world-clock") and not clock.ready(pc) then
-        clock.begin(pc);clockGuest,clockSince=common.lease(pc),os.clock()
-    elseif holdSince then release("guest ready") elseif not expectGuest then net.toGuest(pc, "g.trans", "go") end
+    if not clock.ready(pc) then
+        startClock(pc)
+    elseif holdSince then release("guest ready") else net.toGuest(pc, "g.trans", "go") end
 end
 
 RegisterLoadMapPreHook(function()
-    clockGuest,clockSince=nil,nil
+    clocks = {}
     pcall(function()
         if common.netMode() == "listen" and #net.guests() > 0 then
             expectGuest = true
@@ -111,7 +139,6 @@ end)
 -- guest ---------------------------------------------------------------------------------------------------------------------
 
 local phase, phaseAt, clientWorld, hostMap, charSince = nil, 0, nil, "", nil -- phase: "fade" (black), "load" (loading screen up), nil
-local loadSerial, releasedSerial = 0, nil
 local function fadeCamera(from, to, secs, hold)
     local pc = UEHelpers.GetPlayerController()
     local cm = valid(pc) and pc.PlayerCameraManager
@@ -124,10 +151,27 @@ local function showScreen()
     ls.CurrentStatusSwitcher:SetActiveWidgetIndex(0)
     ls.StatusBox:SetRenderOpacity(1.0)
     ls.CurrentStateText:SetText(FText(mapName() == MENU and "TRAVELING..." or "WAITING FOR HOST..."))
+    pcall(function() ls.StatusBorder.Slot:SetAutoSize(true) end) -- grows to the left (right-aligned), not off the screen
 end
 local function hideScreen()
     local ls = screen()
     if ls and ls:IsInViewport() then ls:RemoveFromParent() end
+end
+-- the host's route menu: the game's own player menu on its drive page, opened with empty parameters (AllowRouteSelection false =
+-- read-only) over the route state the guest already has. shortcut: the host's hovered leg is not mirrored
+local routeOpen = false
+local function closeRoute()
+    if not routeOpen then return end
+    routeOpen = false
+    local im = common.first("BP_InventoryManager_C")
+    if valid(im) then pcall(function() im:RequestPlayerMenuClose() end) end
+end
+local function openRoute()
+    if NOMAP or routeOpen then return end
+    local im = common.first("BP_InventoryManager_C")
+    if not valid(im) then return end
+    routeOpen = pcall(function() im:OpenPlayerMenu(FName("drive"), {}) end)
+    log("PT|trans guest route map %s", tostring(routeOpen))
 end
 local function setPhase(p, why)
     if phase == p then return end
@@ -140,31 +184,29 @@ end
 
 net.on("g.trans", function(_, data)
     if OFF or common.netMode() ~= "client" then return end
-    if data == "route" then overlay.post("Host is choosing a route")
+    if data == "route" then overlay.post("Host is choosing a route"); openRoute()
+    elseif data == "routeend" then closeRoute()
     elseif data == "fade" then
+        closeRoute()
         if phase == nil then fadeCamera(0, 1, 1.2, true); overlay.post("Host is travelling\226\128\166") end
         if phase ~= "load" then setPhase("fade", "host fades") end
-    elseif data == "load" then setPhase("load", "host loads")
-    elseif data == "go" then releasedSerial = loadSerial; setPhase(nil, "host says go")
+    elseif data == "load" then closeRoute(); setPhase("load", "host loads")
+    elseif data == "go" then setPhase(nil, "host says go")
     end
 end)
 
 -- ours must be out before the engine adds its own for the map load; the engine takes it down again when the map is up,
 -- while we still wait for the host to place us
-RegisterLoadMapPreHook(function()
-    loadSerial, releasedSerial, charSince, phaseAt = loadSerial + 1, nil, nil, os.clock()
-    pcall(function() hideScreen(); fadeCamera(0, 0, 0, false) end)
-end)
+RegisterLoadMapPreHook(function() pcall(function() hideScreen(); fadeCamera(0, 0, 0, false) end) end)
 RegisterLoadMapPostHook(function()
     pcall(function()
         if mapName() == MENU then setPhase(nil, "menu"); return end
         local s = package.loaded["session"]
         if OFF or common.netMode() ~= "client" or not (s and s.wanted()) then return end
         -- a moment later: the engine takes its own copy down around here, ours must not sit in the viewport beside it
-        local serial = loadSerial
         common.defer(1000, function()
             pcall(function()
-                if common.netMode() ~= "client" or serial ~= loadSerial or releasedSerial == serial then return end
+                if common.netMode() ~= "client" then return end
                 if phase == "load" then showScreen() else setPhase("load", "map loaded, waiting for the host") end
             end)
         end)
@@ -175,19 +217,19 @@ LoopInGameThreadWithDelay(100, function()
     if OFF then return end
     local mode = common.netMode()
     if mode == "listen" then
-        local pc=common.resolve(clockGuest)
-        if pc and (clock.ready(pc) or os.clock()-clockSince>5) then
-            if holdSince then release(clock.ready(pc) and "guest clock ready" or "clock timeout",true)
-            elseif not expectGuest then net.toGuest(pc,"g.trans","go") end
-            clockGuest,clockSince=nil,nil
+        for a, c in pairs(clocks) do
+            local pc = common.resolve(c.lease)
+            if not pc then clocks[a] = nil
+            elseif not c.done and (clock.ready(pc) or os.clock() - c.since > 5) then
+                c.done = true
+                if holdSince then release(clock.ready(pc) and "guest clock ready" or "clock timeout") else net.toGuest(pc,"g.trans","go") end
+            end
         end
         hookAll()
-        -- The baseline can arrive before K2_OnLevelReady starts the hold; do not depend on that callback's order.
-        local guest = net.guests()[1]
-        if holdSince and guest and net.lifecycle(guest) == "active" then release("guest ready") end
+        if holdSince then release("guests here") end -- lets go once allReady() holds (or starts their clocks)
         if holdSince and os.clock() - holdSince > HOLD_MAX then
-            overlay.post(overlay.other() .. " did not finish loading; resync with F9 if needed", "warn")
-            release("timeout; world synchronization incomplete", true)
+            overlay.post(others() .. " did not load in time", "warn")
+            release("timeout", true)
         end
         return
     end
@@ -201,18 +243,16 @@ LoopInGameThreadWithDelay(100, function()
         clientWorld = nil
         setPhase("load", "connection dropped")
     end
-    if phase and os.clock() - phaseAt > HOLD_MAX then
-        overlay.post("Loading timed out; resync with F9 if needed", "warn")
-        setPhase(nil, "timeout")
-    end
+    if phase and os.clock() - phaseAt > 150 then setPhase(nil, "timeout") end
     -- the host's transition was called off (nobody in the car at the portal): no drop followed the fade
     if phase == "fade" and os.clock() - phaseAt > 15 then setPhase(nil, "no travel followed") end
-    -- Older hosts have no baseline barrier; negotiated peers wait for the host's go, or the bounded timeout above.
+    -- no "go" within 3 s of having our own character: the host's word is what makes both fade in together, but it must not
+    -- keep a guest on the screen when it does not come (an older host, a lost message)
     local p = client and UEHelpers.GetPlayerController().Pawn or nil
     local char = valid(p) and p:IsA(StaticFindObject("/Script/PenDriverPro.BaseCharacter"))
     charSince = char and (charSince or os.clock()) or nil
     if phase == "load" and charSince and os.clock() - charSince > 3
-        and not net.hostSupports("intents") then setPhase(nil, "own character, no go") end
+        and (not net.hostSupports("intents") or net.lifecycle() == "active") then setPhase(nil, "own character, no go") end
 end)
 
 function M.state() return { phase = phase, holding = holdSince ~= nil } end

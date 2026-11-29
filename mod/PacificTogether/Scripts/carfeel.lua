@@ -124,12 +124,25 @@ end
 -- guest is seated by car.lua, so its car audio stayed "outside, doors shut" and muffled the radio and engine (playtests
 -- 2026-11-01 and 2026-11-03). Only the audio events run here, not the game's enter or exit.
 local cabinRetryAt = 0 -- after an error (a pawn or controller gone during a load), try again 10 s later
+local function seatedIn(pawn) local seat = pawn:GetAttachParentActor(); return valid(gcar) and valid(seat) and seat:GetAddress() == gcar:GetAddress() end
+-- the game's in-car share (set only by its own entry timeline): BP_CarManager.WillCarProtectPlayer needs it > 0.33, so a
+-- sealed car did not shield the seated guest from radiation (playtest 2026-11-08); storm, black hole and stealer read it too.
+-- Every 100 ms on its own, not behind the cabin audio's checks and 10 s error pause: a shield must not outlast the seat.
+local function guestInCar()
+    if os.getenv("PT_MUTATE") == "noincar" then return end
+    local pawn = UEHelpers.GetPlayerController().Pawn
+    if not valid(pawn) then return end
+    local pct = seatedIn(pawn) and 1 or 0
+    if pawn.PercentInCar ~= pct then
+        pawn.PercentInCar = pct
+        log("PT|feel in-car percent %d", pct)
+    end
+end
 local function guestCabin()
     if not valid(gaudio) then return end
     local pawn = UEHelpers.GetPlayerController().Pawn
     if not valid(pawn) then return end
-    local seat = pawn:GetAttachParentActor()
-    local inside = valid(seat) and seat:GetAddress() == gcar:GetAddress()
+    local inside = seatedIn(pawn)
     if gaudio.PlayerInsideCar == inside then return end
     if inside then gaudio:OnPlayerStartEnterCar(false) else gaudio:OnPlayerStartExitCar(false) end
     log("PT|feel cabin audio inside=%s", tostring(inside))
@@ -139,6 +152,7 @@ local function refreshGuest()
     gcar = carCar()
     gaudio = gcar and ownedBy("AC_CarAudio_C", gcar) or nil
     gsp = gcar and ownedBy("BP_CarPart_Internal_Speedometer_C", gcar) or nil
+    pcall(guestInCar)
     if os.clock() < cabinRetryAt then return end
     local ok, err = pcall(guestCabin)
     if not ok then cabinRetryAt = os.clock() + 10 log("PT|error feel cabin %s (again in 10 s)", tostring(err)) end
@@ -186,12 +200,58 @@ LoopInGameThreadWithDelay(16, function()
     if feel and valid(gcar) and fresh() then
         pcall(function()
             local car = package.loaded.car
-            if not (car and car.physicalProxyActive and car.physicalProxyActive()) then gcar.VehicleController.ThrottleInput = feel.load end
+            if not (car and ((car.physicalProxyActive and car.physicalProxyActive()) or (car.ga and car.ga.mine))) then gcar.VehicleController.ThrottleInput = feel.load end
             if valid(gaudio) and math.abs(gaudio.ThrottleAccumCurrent - feel.acc) > 0.3 then gaudio.ThrottleAccumCurrent = feel.acc end
         end)
     end
 end)
 LoopInGameThreadWithDelay(200, function()
     if mode() == "standalone" or mode() == "none" then feel, hornApplied = nil, nil end
+end)
+
+-- Car electrical feedback (BP_FeedbackManager CarElectrical, the game's electrical-fault flicker of headlights and dash): the
+-- guest's own copy held ~0.37 while the host's car read 0, so the guest's lights and dash flickered all the time, parked too
+-- (owner 2026-11-09, "like the ignition could not finish"; capping the guest's to 0 stopped it). What feeds the guest's value
+-- was not found (no ambient source in its map, no burst calls). The guest now shows the host's: its feedback max is set to the
+-- host's value and the host's value is added as a source, so the highest source clamped to the max is exactly the host's.
+--   g.feel.elec  host -> guests  "<current ambient>"
+local ELEC = 0 -- the feedback type index of CarElectrical
+local function elecAmbient(fm)
+    local v
+    pcall(function()
+        local s = fm.CarElectrical
+        s:ForEachProperty(function(p) local n = p:GetFName():ToString(); if n:find("^CurrentAmbient") then v = s[n] end end)
+    end)
+    return v
+end
+local elecSent, elecSentAt, elecSet = -1, 0, false
+LoopInGameThreadWithDelay(100, function()
+    if mode() ~= "listen" or #net.guests() == 0 then return end
+    local fm = first("BP_FeedbackManager_C")
+    local v = fm and elecAmbient(fm)
+    if not v then return end
+    v = math.floor(v * 50 + 0.5) / 50
+    if v ~= elecSent or os.clock() - elecSentAt > 2 then
+        elecSent, elecSentAt = v, os.clock()
+        net.toGuests("g.feel.elec", string.format("%.2f", v))
+    end
+end)
+net.on("g.feel.elec", function(_, data)
+    if mode() ~= "client" or os.getenv("PT_MUTATE") == "noelecmirror" then return end
+    local v, fm = tonumber(data), first("BP_FeedbackManager_C")
+    if not (v and v >= 0 and v <= 1 and fm) then return end
+    pcall(function()
+        fm:SetCarFeedbackMax(ELEC, v)
+        fm["Add Car Feedback Ambient Source"](fm, ELEC, v, FName("PTHost"))
+    end)
+    if not elecSet then elecSet = true; log("PT|carfeel electrical feedback follows the host (%.2f)", v) end
+end)
+-- the managers live in the game instance: every map change gives back the game's own maximum (1); in a session the host's next
+-- message (within 2 s) sets it again, back in single player it stays the game's
+RegisterLoadMapPreHook(function()
+    if not elecSet then return end
+    elecSet = false
+    local fm = first("BP_FeedbackManager_C")
+    if fm then pcall(function() fm:SetCarFeedbackMax(ELEC, 1.0); fm:RemoveCarFeedbackAmbientSource(ELEC, FName("PTHost")) end) end
 end)
 return M

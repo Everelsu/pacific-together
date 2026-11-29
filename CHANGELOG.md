@@ -7,11 +7,268 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ### Fixed
 
-- Run transitions wait for the guest's initial world state before releasing both loading screens; an early ready message no longer strands the host or reopens the guest's screen.
-- Initial zone dressing is scanned, sent and created faster while loading, keeping the existing gameplay and network flow limits afterwards.
 - Lit flares and the crude flashlight show their light and burning effects to the other player, including after being dropped and when they burn out.
 - The guest's car antenna follows the host's cosmetic physics instead of drifting away from the car.
-- Car health hooks retain their native callback arguments instead of repeatedly raising Lua errors.
+
+## [0.9.7] - 2026-11-20 (preview, not yet hand-tested)
+
+Network protocol **10**: everyone needs 0.9.7 (a 0.9.6 player cannot join).
+
+### Fixed
+
+- **Missing loot for the guest on a laggy connection:** on a slow or lossy link the guest could miss whole containers (backpacks,
+  crates) the host has, for the rest of the zone. The guest's loot list no longer drops lines while it is still working through them.
+- **Guest death noticed late:** a guest killed right after arriving in a zone could wait up to 80 s for the death screen and
+  respawn. It now comes within a few seconds. A guest who is merely low on health is not treated as dead.
+- **Blacksmith:** it slams for both players (it only stalls inside a safe area, as in single player).
+- **Abductor:** besides the car it also hunts loose items and throws them, as in single player.
+- **Nudge pad:** a guest who walks onto one is launched in an arc toward a nearby anomaly, like the host, not straight up.
+- **Bollards:** a spawned Bollard faces the same way on the guest's screen.
+- **Pickpocket:** it reaches for a guest from as far as it reaches for the host (1500 instead of 1200).
+- A host crash when an anomaly the Blacksmith spawned vanished mid-update is guarded against (not proven by a test).
+- A guest error on zone loads that could leave stale visual copies behind is guarded against.
+
+### Known issues
+
+- The Interloper (DLC) is not tested: it cannot be spawned in the test world.
+- A guest leaving the car while the host drives fast sometimes does not land beside the car (also in 0.9.6).
+- In a test that spawns every anomaly at once, the guest crashed in 1 of 3 runs (seen before 0.9.7 too; cause unknown).
+
+## [0.9.6] - 2026-11-18 (preview, not yet hand-tested)
+
+Network protocol **9**, as in 0.9.5; everyone needs 0.9.6 (the mod version must match).
+
+### Fixed
+
+- **Anomalies frozen in co-op:** in a hosted game many anomalies never got past their first step, for the host too. Affected:
+  Can Opener, Blacksmith, Titan's Bone, Bubblegum Buddy, Ticking Tumbler, Bollards, Pufferfish, Abductor. They now behave as in
+  single player.
+- **Abductor:** it hunts the car and drags it, and the guest sees the grabber, its cable and the car move with it instead of a
+  grabber sitting on the ground.
+- **Can Opener:** the saw runs its track and cuts for both players; the guest sees the blade move.
+- **Tourists:** a guest's kick explodes a Tourist (the host's game applies the kick). A thrown item reaches the host in flight.
+- **Bunnies:** the guest's bunnies stay where the host's are, and a bunny leaps at and bites a guest near it.
+- **Moving parts for the guest:** Titan's Bone spears, Bollards, Bubblegum Buddy, the Ticking Tumbler and the Minuteman show their
+  movement on the guest; Lightning Squall strikes and meteors appear for the guest when they hit, not a second later.
+- **Double damage:** a host standing in an acid or electric cloud together with the guest no longer gets the guest's copy of
+  the hits on top of its own.
+- **Detailing:** a cosmetic the guest fits at the Detailing station goes on the shared car.
+- **Tinker:** a hint the guest buys is paid once from the host's anchor energy and shows for both.
+- A guest crash seen in long test runs while containers stream in is guarded (not proven).
+
+### Known issues
+
+- The Blacksmith rises but never slams (for host and guest).
+- The Abductor drags the car along the ground; it does not go after loose items.
+- Spawned Bollards can face a different way on the guest's screen.
+- The Minuteman pops up for the guest instead of rising, and vanishes instead of sinking.
+- A thrown item did not explode a Tourist in tests, for the host either.
+- Long automated runs found no crash today, but the earlier guest loot crash is only guarded, not proven fixed.
+
+## [0.9.5] - 2026-11-17 (preview, not yet hand-tested)
+
+Network protocol **9**, as in 0.9.4; everyone needs 0.9.5 (the mod version must match).
+
+### Fixed
+
+- **Trunk after a junction:** the guest's trunk keeps its cells and items after travel and after a Tier 2/3 trunk upgrade
+  (no more empty grid until a rejoin, no items spilling).
+- **Energy after a run:** an anchor the guest feeds into the ARC is now banked as garage energy when the run ends.
+- **Duplicated loot:** taking an item right after opening a container no longer leaves a copy for both players.
+- **World stations for the guest:** the Lucky Junk Heap (friendly dumpster) works for the guest and both see the prizes; the
+  repair (Health) shelter and acid puddles show for the guest.
+- **Jumper on the charge port:** a guest charging the car through the charge port charges the host's batteries.
+- **Leaving the car after a junction:** the guest can get out about a second after the car arrives instead of waiting up to
+  half a minute.
+- **Repairs and part swaps** a guest makes right after joining are no longer undone by the host's car state.
+- **Tutorial:** the guest opening the route planner or looking at mechanic mode ticks the host's objective.
+- **Anomalies when you split up:** a guest far from the host now gets bunnies, bounce pads and nudge pads like the host does
+  (Spark Towers, grabbers and part stealers already did).
+- **Smoother sessions:** less Lua work every frame for both players (foliage, loot, hazards, parked car); the guest's logged
+  Lua time dropped about a fifth in tests.
+- Two crash-like errors seen in long test runs while new areas stream in are now avoided (not proven on real hardware).
+
+### Changed
+
+- Release builds leave out the test-only native functions.
+
+### Known issues
+
+- Long automated runs still crash now and then on the guest while a new area streams in (loot tick); the crash marker now names
+  the exact step, please send the crash folder.
+- The guest's charge-port jumper works only some of the time in tests.
+
+## [0.9.4.1] - 2026-11-16
+
+Network protocol **9**, as in 0.9.4; everyone needs 0.9.4.1 (the mod version must match).
+
+### Fixed
+
+- **ARC screen from the driver's seat:** the screen between the seats is turned toward the driver, so opening it shows the whole
+  screen instead of the back of the driver's seat covering most of it.
+
+## [0.9.4] - 2026-11-16
+
+Guest experience: shared radio, maps, guest driving, doors. Network protocol **9**: everyone needs 0.9.4; a 0.9.3.x player cannot join.
+
+### Added
+
+- **Map in the corner:** while you sit in the car in a zone, the ARC screen's map shows in the bottom-right corner (view only),
+  so the driver still sees it with a passenger in the seat. Your partner's waypoint pin shows on it in their colour.
+- **Route map for the guest:** when the host drives into a junction and picks the next route, the guest sees the same route
+  map (read-only); it closes when the host confirms.
+
+### Fixed
+
+- **Radio:** the host's custom songs no longer restart or skip every few seconds after a guest joins. The guest now plays the
+  host's custom song from the host's position (kept within about a second), and a guest with their own custom music folder no
+  longer hops through their own songs while the host plays a built-in track.
+- **Guest driving:** driving into a junction with the guest at the wheel now starts the transition (the game used to park the
+  car). Getting out of a moving car puts the guest beside the car where it is now, not back where E was pressed; above about
+  5 m/s E waits until the car slows. One E press no longer gets out and straight back in. Pressing start while the engine is
+  starting finishes the start instead of sticking.
+- **Battery jumper:** a guest using the jumper on the car's charge port now charges the batteries.
+- **Doors:** car doors and the hood close with a swing and the game's own sounds on the guest; the garage doors play their
+  start/stop sounds.
+- **Scrapping:** a guest scrapping a part sees its health drop hit by hit instead of 100 % until it breaks.
+- Host log: car part health hooks no longer raise thousands of errors per session.
+
+### Known issues
+
+- The trunk can have no grid for the guest after a zone change until they rejoin.
+- The corner map slightly overlaps the bottom of the status text at 1080p.
+- Not tested yet by hand: the guest route map's look and Esc on it, the radio over a real VPN, guest at the wheel through a
+  junction with the host as passenger.
+
+## [0.9.3.2] - 2026-11-14
+
+Host performance and a song transfer bar. Network protocol **8**, as in 0.9.3.1; everyone needs 0.9.3.2 (the mod version must match).
+
+### Added
+
+- Custom radio songs: while one travels to a player, a small bar in the bottom right shows "Receiving song: <name>" (the host
+  sees "Sending song: <name>" with the slowest player's progress).
+
+### Changed
+
+- Less host stutter: the loot checks that held a host's frame for 23-35 ms at a time now do at most 4 ms per tick and continue
+  on the next one; the car, the player list and the game's feedback system are looked up far less often.
+- The performance log (`PT|perf`, once a minute) lists every part of the mod that took more than 10 ms, not only the top 8, and
+  names any step of the zone props mirror that takes over 8 ms.
+
+## [0.9.3.1] - 2026-11-14
+
+Preview for 3-4 player testing. Network protocol **8**: everyone needs 0.9.3.1; a 0.9.3 player cannot join.
+
+### Added
+
+- 3-4 players: the Steam lobby takes a host and up to three guests. Every guest sees every other player, their held tool,
+  their health under the name tag and their map marker (the host passes each guest's own state on to the others). Heal
+  (H) patches up the player you look at. The third player rides on the rear seat behind the driver (next to the ARC body);
+  a fourth stays outside and gets "The car is full". The host's loading screen waits for every guest. Feed lines name the
+  player who did it.
+- Performance mode is automatic by default: when your FPS stays under 25 for 30 seconds it switches on by itself, and switches
+  off again (for 10 minutes) if it did not help. F9 5 cycles automatic, on, off; your own choice always wins. (A player who
+  toggled it in an earlier build has that choice saved: press F9 5 until it shows "auto".)
+- F9 8 (host): co-op weather on/off. Off gives the game's own weather at midday, to compare FPS with the darker co-op weather.
+
+### Changed
+
+- The mod's text matches the game's HUD: the same cream as the health box and key prompts, no teal or green, a lighter shadow.
+  Name tags too. The heal hint is a key box like the game's own prompts ("H" in an outlined box, then "Patch up <name>").
+- The "Pacific Together <version>" label only shows in the main menu, for 10 s after a load and with the F9 menu open; the
+  session status line stays.
+- A guest who joins later sees the other players' map markers at once.
+
+### Fixed
+
+- The loading screen's "WAITING FOR HOST..." ran off the right edge of the screen; the box now grows to the left.
+- The host's loading screen after a zone change waited about 30 s for the guest since 0.9.1; it now lets go once every guest's
+  character is in and its clock synced (about 1-4 s).
+- Loot with more than one guest: a dropped item could be taken over by the wrong guest, a guest joining while another got
+  the full item list only got its tail, and loot stopped flowing to the others when the first guest left.
+
+## [0.9.3] - 2026-11-12
+
+Convenience build for the evening session. Network protocol **7**, as in 0.9.2. Both players need 0.9.3; a different
+mod version refuses the join.
+
+### Added
+
+- Guest driving, guest-side (experimental, **off by default**): the guest turns it on with F9, then 7. When the guest
+  sits at the wheel in a zone, the guest's own game then runs the car's physics, so the car answers the keys at once with
+  no ping delay, and the host's car follows. Leaving the wheel, the host taking it, or a dropped connection hands the car
+  back to the host. In the garage the host still runs the car. **While it is on, the host must not sit in the passenger
+  seat: the car gets launched** (not fixed yet). Crash damage and anomaly pushes do not reach the car while the guest drives
+  this way. Doors open and shut normally (an early build tore them off).
+- Own map marker for each player: both of you can place a waypoint and see both. Host blue, guest green, on the map pins
+  and the partner-position icons.
+- Heal hint: "[H] Patch up <name>" under the crosshair, only while you look at your partner within reach and the heal is ready.
+- FPS in the log: `PT|perf fps` once a minute with the number of players, to track slowdowns while hosting.
+
+### Changed
+
+- Middle-click ping: the game's own objective marker (stays on screen at the edge, name, item and distance) and a tall
+  beam of light at the spot, blue for the host's ping and green for the guest's.
+
+### Fixed
+
+- Breakables the host's car hits now break for the guest at once: signs, barrels, cones, fences, barricades, benches and
+  floating rocks (they used to break 5-11 s late without flying). Trees and shrubs fall over on the guest instead of vanishing.
+
+## [0.9.2] - 2026-11-11
+
+Guest driving test build. Network protocol **7**, as in 0.9.1. Both players should use 0.9.2.
+
+### Added
+
+- Guest driving: whoever sits at the wheel drives. The guest gets in by the driver's door (when the host is not driving)
+  and drives with W/S/A/D, Space for the handbrake; E on the key and the shifter as before. The host can ride as passenger
+  with E on the passenger door, and E on that door again (or E at nothing) gets out. If the host gets in by the driver's
+  door, they take the wheel and the guest moves to the passenger seat. The host's game still runs the car, so the guest
+  driver feels their ping. Keyboard only for now.
+
+- A seated guest can use the headlights, wipers and horn with their usual keys.
+- A second download without the launcher, for Nexus Mods: install it with `install.cmd`. Antivirus scanners on
+  VirusTotal flagged the launcher as `MSILHeracles` (10 of 61, a heuristic guess); the mod without it scans clean.
+- ARC Doc (the Doctor ARC's car ability) now heals a guest sitting in the car too, at the ability's own rate (10 HP/s),
+  and the car battery pays the ability's own price for it (0.4 battery per HP the guest gains).
+
+### Fixed
+
+- Guest driving: the car now speeds up, steers smoothly and reverses on S as when the host drives (the host's own idle
+  controls cancelled the guest's throttle every frame, and the steering skipped the game's smoothing). The steering wheel
+  turns for the guest, keys react sooner, and the driver's door shuts behind a guest who gets in by it.
+- The guest's headlights and dashboard no longer flicker as if the car could not start: they follow the host's car.
+- A sealed car now shields a seated guest from radiation as it does the host (the game only counted the host as inside).
+- The guest now sees Salamander nest eggs and the other grab clusters the zone spawns (they existed on the host only).
+  Each player can harvest a cluster once for now.
+- Less stutter on the host near many wrecks (wreck paint and trunk state were re-read every half second), and on the
+  guest when radiation zones update.
+- Buildings such as the science trailers look the same for the guest as for the host: the guest's copy rolled its own
+  foundation, so the stairs could be missing or different, and walking into the trailer pulled the guest back.
+- A crash report now names the part of the mod that was running, to find the rare crash after returning to the garage.
+- The ARC no longer sits inside the guest in the passenger seat: its screen unit is between the front seats and its body
+  (where anchors go) on the rear seat behind the guest. The game puts both on the passenger seat.
+- In the garage the guest can now use attachments the host installed on racks (side tanks, roof and seat storage): they had
+  no outline for the guest until the next zone.
+
+## [0.9.1] - 2026-11-08
+
+Quick fix. Network protocol **7**, as in 0.9.0. Both players should use 0.9.1.
+
+### Changed
+
+- The download is now a zip: extract it and open `PacificTogether.exe` inside. The 0.9.0 single exe carried the whole mod
+  inside itself, and Microsoft Defender flagged it as `Trojan:Win32/Wacatac.C!ml` (a machine-learning guess, not a real
+  trojan). The new launcher is a small program without anything packed inside it.
+- A joining guest's loading screen waits at most 30 s for the host's world props (it waited 55-80 s); the remaining props
+  appear during play, nearest first.
+
+### Fixed
+
+- The launcher no longer fails to open when its unpacked files were left incomplete.
+- A guest who dies while sitting in the car is revived in their own seat instead of the driver's seat.
 
 ## [0.9.0] - 2026-11-07
 

@@ -71,7 +71,7 @@ net.on("g.st.shred", function(pc, data)
     end
     kick = n > 0
     log("PT|st shred %d items put in the host's shredder", n)
-    if n > 0 then ov.post(ov.other() .. " is using the part shredder", "good", "st.shred") end
+    if n > 0 then ov.post(ov.nameOf(pc) .. " is using the part shredder", "good", "st.shred") end
 end)
 
 -- guest: what the host's shredder refused goes back into the backpack
@@ -103,7 +103,7 @@ end
 
 local buying = false -- guest: inside the game's own PurchaseNode, whose cost recipe must not run here
 
-net.on("g.st.buy", function(_, data)
+net.on("g.st.buy", function(pc, data)
     if not host() then return end
     local node = StaticFindObject(data)
     local im = FindFirstOf("BP_InventoryManager_C")
@@ -116,7 +116,7 @@ net.on("g.st.buy", function(_, data)
     if ok then
         local bench = first("BP_Garage_InventingBench_C")
         if bench then pcall(function() bench:OnNodePurchased(node) end) end -- the printed blueprint / upgrade kit
-        ov.post(ov.other() .. " researched " .. data:match("[^:]+$"), "good", "st.buy")
+        ov.post(ov.nameOf(pc) .. " researched " .. data:match("[^:]+$"), "good", "st.buy")
     end
 end)
 
@@ -174,7 +174,7 @@ end)
 
 -- Garage upgrades -----------------------------------------------------------------------------------------------------------
 
-net.on("g.st.up", function(_, data)
+net.on("g.st.up", function(pc, data)
     if not host() then return end
     local name, cls = data:match("^([^\t]+)\t(.+)$")
     local s
@@ -186,7 +186,7 @@ net.on("g.st.up", function(_, data)
     for _, h in ipairs(garage.installedOn(s)) do if h == cls then return end end -- already there: a level default the guest built too
     s:InstallSpecificUpgrade(c, false)
     log("PT|st up installed %s on %s", cls:match("[^.]+$"), name)
-    ov.post(ov.other() .. " built " .. cls:match("[^.]+$"):gsub("^UP_Garage_", ""), "good", "st.up")
+    ov.post(ov.nameOf(pc) .. " built " .. cls:match("[^.]+$"):gsub("^UP_Garage_", ""), "good", "st.up")
 end)
 
 local function upHook(self, cls)
@@ -206,7 +206,7 @@ end
 -- g.st.q lines "cond<TAB>beh<TAB>diagnosed<TAB>ingredient" (class paths); the guest builds the same ones with the game's own
 -- BFL_StatusEffectQuirkUtils.BuildAndApplyQuirk (re-rolled until the cure ingredient matches, SetQuirkRank picks it at random) and drops the rest.
 -- A cure the guest does in its own UI (CureCarQuirk, paid from its backpack and the synced garage) is sent as g.st.cure cond|beh; the host does the
--- rest of the cure (bounty XP, graveyard, remove, stats) WITHOUT paying again. Hints (anchor juice) are not synced.
+-- rest of the cure (bounty XP, graveyard, remove, stats) WITHOUT paying again. Hints: see below.
 -- shortcut: identity is condition+behavior (two identical quirks on a car are treated as one); hints and the logbook are not mirrored.
 local function qmgr() local m = FindFirstOf("BP_StatusEffectManager_C"); return valid(m) and m or nil end
 local function qKey(q) return q.QuirkCondition:GetClass():GetFullName():match("^%S+ (.+)$") .. "|" .. q.QuirkBehavior:GetClass():GetFullName():match("^%S+ (.+)$") end
@@ -294,6 +294,99 @@ local function guestQuirks()
     end
 end
 
+-- Tinker hints: the diagnose screen's reveal (RevealHint) sets the known categories on the quirk's condition and behavior elements, pays
+-- CurrencyAdjust(CA_AnchorJuice_Stable, -GetHintCost()) and calls IncrementHintsBought. On the guest the payment hit its own copy of the
+-- currency table (the host's value came back 10 s later: free) and the reveal stayed local. IncrementHintsBought's hook (the last step) sends
+-- the guest's known flags up (g.st.hint); the host adds them, pays the cost ONCE from its own currency and counts the hint; the host's flags and
+-- hint count come down with g.st.hints (the guest ORs them in and takes the count, so both sides quote the same cost).
+--   g.st.hint  key<TAB>flags<LF>...   flags: "c:P1,T0;b:P2" (c/b condition/behavior, P part, T type, category number)
+--   g.st.hints count<LF>key<TAB>flags...
+local NOHINT = os.getenv("PT_MUTATE") == "nohints"
+local function flagsOf(q)
+    local r = {}
+    for _, e in ipairs({ { "c", q.QuirkCondition }, { "b", q.QuirkBehavior } }) do
+        local t = {}
+        for _, m in ipairs({ { "P", "PartKnownCategories" }, { "T", "TypeKnownCategories" } }) do
+            e[2][m[2]]:ForEach(function(k, v) if v:get() then t[#t + 1] = m[1] .. tostring(k:get()) end end)
+        end
+        table.sort(t)
+        r[#r + 1] = e[1] .. ":" .. table.concat(t, ",")
+    end
+    return table.concat(r, ";")
+end
+local function applyFlags(q, flags)
+    for who, list in flags:gmatch("(%a):([^;]*)") do
+        local e = who == "c" and q.QuirkCondition or q.QuirkBehavior
+        for kind, cat in list:gmatch("(%a)(%d+)") do
+            local c = tonumber(cat)
+            local known = false
+            local o = {}
+            if kind == "P" then e:IsPartKnown(c, o) else e:IsTypeKnown(c, o) end
+            known = o.Known
+            if not known then
+                if kind == "P" then e:SetPartKnown(true, c) else e:SetTypeKnown(true, c) end
+            end
+        end
+    end
+end
+local function hintLines(sm)
+    local L = {}
+    for _, q in ipairs(quirks(sm)) do L[#L + 1] = qKey(q) .. "\t" .. flagsOf(q) end
+    table.sort(L)
+    return L
+end
+local function mergeHints(data) -- key<TAB>flags lines into this side's quirks (known flags only ever turn on)
+    local sm = qmgr()
+    if not sm then return end
+    local by = {}
+    for line in data:gmatch("[^\n]+") do
+        local k, f = line:match("^([^\t]+)\t(.*)$")
+        if k then by[k] = f end
+    end
+    for _, q in ipairs(quirks(sm)) do
+        local f = by[qKey(q)]
+        if f then applyFlags(q, f) end
+    end
+end
+
+local function hintHook()
+    if not guest() or NOHINT then return end
+    local sm = qmgr()
+    if not sm then return end
+    log("PT|st hint intent")
+    net.toHost("g.st.hint", table.concat(hintLines(sm), "\n"))
+end
+net.on("g.st.hint", function(pc, data)
+    if not host() or NOHINT then return end
+    local sm, im = qmgr(), FindFirstOf("BP_InventoryManager_C")
+    if not (sm and valid(im)) then return end
+    mergeHints(data)
+    local o = {}
+    sm:GetHintCost(o)
+    local cost = o.Anchors or 0
+    local ca
+    im.CurrencyTable:ForEach(function(k) if valid(k:get()) and k:get():GetFullName():find("CA_AnchorJuice_Stable", 1, true) then ca = k:get() end end)
+    if valid(ca) and cost > 0 then im:CurrencyAdjust(ca, -cost) end
+    sm:IncrementHintsBought()
+    log("PT|st hint paid on the host: cost %s, hints bought %s", tostring(cost), tostring(sm.ConsecutiveHintsBought))
+    ov.post(ov.nameOf(pc) .. " bought a tinker hint", "info", "st.hint")
+end)
+local lastH, lastHAt = nil, 0
+local function hostHints()
+    local sm = qmgr()
+    if not sm or NOHINT then return end
+    local data = tostring(sm.ConsecutiveHintsBought) .. "\n" .. table.concat(hintLines(sm), "\n")
+    if data ~= lastH or os.clock() - lastHAt > 6 then lastH, lastHAt = data, os.clock(); net.toGuests("g.st.hints", data) end
+end
+net.on("g.st.hints", function(_, data)
+    if not guest() or NOHINT then return end
+    local sm = qmgr()
+    local n, rest = data:match("^(%d+)\n?(.*)$")
+    if not (sm and n) then return end
+    sm.ConsecutiveHintsBought = tonumber(n)
+    mergeHints(rest)
+end)
+
 local function cureHook(self, quirk, removed)
     if not guest() or not removed:get() then return end
     local k = byAddr[quirk:get():GetAddress()]
@@ -303,7 +396,7 @@ local function cureHook(self, quirk, removed)
     net.toHost("g.st.cure", k)
 end
 
-net.on("g.st.cure", function(_, data)
+net.on("g.st.cure", function(pc, data)
     if not host() then return end
     local sm, im = qmgr(), FindFirstOf("BP_InventoryManager_C")
     if not (sm and valid(im)) then return end
@@ -320,7 +413,7 @@ net.on("g.st.cure", function(_, data)
             local qm = FindFirstOf("BP_QuestManager_C")
             if valid(qm) then pcall(function() qm:OnCuredQuirk() end) end
             log("PT|st cure %s: removed on the host", data:match("[^|]+$"))
-            ov.post(ov.other() .. " cured a car quirk", "good", "st.cure")
+            ov.post(ov.nameOf(pc) .. " cured a car quirk", "good", "st.cure")
             return
         end
     end
@@ -335,6 +428,7 @@ local HOOKS = {
     { "/Script/PenDriverInventory.InventoryRecipe:ExecuteRecipe", execPre },
     { "/Game/Systems/Managers/BP_StatusEffectManager.BP_StatusEffectManager_C:CureCarQuirk", nil, cureHook },
     { "/Game/Gameplay/CarGarage/BP_GarageInstallation_Spawner.BP_GarageInstallation_Spawner_C:InstallSpecificUpgrade", nil, upHook },
+    { "/Game/Systems/Managers/BP_StatusEffectManager.BP_StatusEffectManager_C:IncrementHintsBought", nil, hintHook },
 }
 local done = {}
 local mutedBench
@@ -403,10 +497,91 @@ LoopInGameThreadWithDelay(500, function()
     elseif host() then
         local okc, errc = pcall(hostCurrencies)
         if not okc then log("PT|error stations currencies %s", tostring(errc)) end
+        pcall(hostHints)
         local okq, errq = pcall(hostQuirks)
         if not okq then log("PT|error stations host quirks %s", tostring(errq)) end
         local ok, err = pcall(hostShredder)
         if not ok then log("PT|error stations host %s", tostring(err)) end
+    end
+end)
+
+-- World junk heap (BP_WorldStation_FriendlyDumpster, the "friendly dumpster"): a level-placed prize station on each side, in no sync list.
+-- The host's heap is the truth: the guest's use (E on its highlight) is an intent, the host runs the heap's own interact event and its
+-- ItemDispenser puts the prizes out as world items (loot.lua shows them to the guest). The guest's copy has the interact event muted
+-- (PTNative_Mute) so it never rolls prizes of its own; the host's allow/uses come down once a second. Matched by position (150 uu).
+--   g.st.dump  x,y,z            guest -> host: use the heap there
+--   g.st.dumpst x,y,z|allow|uses...  host -> guests
+-- shortcut: no lid/charge animation on the guest (the prizes appear); the 0.5 s hold is skipped. Mutation nodumpster: off.
+local DUMP, NODUMP = "BP_WorldStation_FriendlyDumpster_C", os.getenv("PT_MUTATE") == "nodumpster"
+local DUMP_USE = "BndEvt__Highlight_K2Node_ComponentBoundEvent_0_OnHighlightInteract__DelegateSignature"
+local function dumpKey(d) local l = d:K2_GetActorLocation(); return string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) end
+local function dumpAt(key)
+    local x, y, z = key:match("^(%-?%d+),(%-?%d+),(%-?%d+)$")
+    if not x then return end
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    for _, d in ipairs(FindAllOf(DUMP) or {}) do
+        if real(d) then
+            local l = d:K2_GetActorLocation()
+            if (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2 < 150 ^ 2 then return d end
+        end
+    end
+end
+function M.dumpUse(d) -- guest: also the scenario's entry point
+    if NODUMP or not guest() or not valid(d) then return end
+    log("PT|st dump intent %s", dumpKey(d))
+    net.toHost("g.st.dump", dumpKey(d))
+end
+net.on("g.st.dump", function(pc, key)
+    log("PT|st dump intent received %s", tostring(key))
+    if not host() or NODUMP or type(key) ~= "string" or #key > 60 then return end
+    local d = dumpAt(key)
+    if not (d and d.AllowHighlightInteraction) then log("PT|st dump refused at %s (heap %s)", key, tostring(d and d.AllowHighlightInteraction)); return end
+    -- the guest must stand at the heap (no body = no use)
+    local ch = valid(pc) and pc.Pawn
+    if not valid(ch) then return end
+    local p, q = ch:K2_GetActorLocation(), d:K2_GetActorLocation()
+    if (p.X - q.X) ^ 2 + (p.Y - q.Y) ^ 2 + (p.Z - q.Z) ^ 2 > 600 ^ 2 then return end
+    d[DUMP_USE](d, d.Highlight, nil)
+    log("PT|st dump used at %s (uses %s)", key, tostring(d.Uses))
+    ov.post(ov.nameOf(pc) .. " opened a junk heap", "info", "st.dump")
+end)
+net.on("g.st.dumpst", function(_, data)
+    if not guest() or NODUMP then return end
+    for line in data:gmatch("[^\n]+") do
+        local key, allow, uses = line:match("^([^|]+)|([01])|(%d+)$")
+        local d = key and dumpAt(key)
+        if d then d.AllowHighlightInteraction = allow == "1"; d.Uses = tonumber(uses) end
+    end
+end)
+local dumpSentAt = 0 -- E debounce
+local dumpMuted = {}
+RegisterLoadMapPreHook(function() dumpMuted = {} end)
+common.onKey("E", function()
+    if NODUMP or not guest() then return end
+    local hm = common.first("BP_HighlightManager_C")
+    local cur = hm and hm.CurrentHighlight
+    if not valid(cur) then return end
+    local d = cur:GetOwner()
+    if valid(d) and d:GetClass():GetFName():ToString() == DUMP and d.AllowHighlightInteraction and os.clock() - dumpSentAt > 1 then
+        dumpSentAt = os.clock()
+        M.dumpUse(d)
+    end
+end)
+LoopInGameThreadWithDelay(1000, function()
+    if NODUMP or not safety.active() then return end
+    if guest() and PTNative_Mute then
+        for _, d in ipairs(FindAllOf(DUMP) or {}) do
+            if real(d) and not dumpMuted[d:GetAddress()] then
+                PTNative_Mute(d:GetAddress(), DUMP_USE)
+                dumpMuted[d:GetAddress()] = true
+            end
+        end
+    elseif host() and #net.guests() > 0 then
+        local L = {}
+        for _, d in ipairs(FindAllOf(DUMP) or {}) do
+            if real(d) then L[#L + 1] = dumpKey(d) .. "|" .. (d.AllowHighlightInteraction and "1" or "0") .. "|" .. (tonumber(d.Uses) or 0) end
+        end
+        if #L > 0 then net.toGuests("g.st.dumpst", table.concat(L, "\n")) end
     end
 end)
 

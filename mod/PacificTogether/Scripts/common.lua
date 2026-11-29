@@ -1,8 +1,8 @@
 local UEHelpers = require("UEHelpers")
 
 local M = {
-    MOD_VERSION = "0.9.0",
-    PROTOCOL_VERSION = 7, -- 7: map icons (g.map.icons), currencies (g.st.cur), map north; 6: loot drop adoption ("K"), keypad and anchor-take messages; 5: msg.cpp chunks are confirmed ("PT1A|"); a 4 peer never confirms and a 5 sender would stall
+    MOD_VERSION = "0.9.7",
+    PROTOCOL_VERSION = 10, -- 10: g.anomvis root rotation (pitch,yaw,roll before the parts), g.anom3.bounce smart flag; 9: g.car.placed (guest exit spot), route/routeend (guest route map), radio pos; 8: 3-4 players (net.share: "<PlayerId>|" on per-player state, targeted heal, g.car.full); 7: map icons (g.map.icons), currencies (g.st.cur), map north; 6: loot drop adoption ("K"), keypad and anchor-take messages; 5: msg.cpp chunks are confirmed ("PT1A|"); a 4 peer never confirms and a 5 sender would stall
 }
 
 -- Each run also keeps its own copy of our lines (run-01.log .. run-10.log in the mod folder, runs.txt = the last one used): UE4SS.log
@@ -25,6 +25,13 @@ function M.log(fmt, ...)
     local s = string.format(fmt, ...)
     print("[PacificTogether] " .. s .. "\n")
     if runLog then runLog:write(os.date("[%H:%M:%S] "), s, "\n"); runLog:flush() end
+end
+
+-- the crash marker names the last Lua loop or net message started: a Lua read of a freed object leaves only UE4SS frames in the
+-- dump (guest crash on the garage return, friend session 2026-11-08)
+M.crashBase = ""
+function M.crumb(where)
+    if PTNative_SetCrashInfo then PTNative_SetCrashInfo(M.crashBase .. "\r\nLast Lua started: " .. where) end
 end
 
 function M.replicateActor(o)
@@ -110,7 +117,8 @@ FindAllOf, FindFirstOf = counted("FindAllOf", FindAllOf), counted("FindFirstOf",
 local SINGLE = { DrivingGameInstance = true, BP_ResourceManager_C = true, BP_InventoryManager_C = true, BP_MainCharacterManager_C = true,
     BP_CarManager_C = true, BP_StatusEffectManager_C = true, BP_ProgressionManager_C = true, BP_QuestManager_C = true,
     BP_DialogueManager_C = true, MessageSystem = true, InventorySystem = true, BP_SaveGameManager_C = true, BP_MusicManager_C = true,
-    BP_ToDManager_C = true, BP_StormManager_C = true }
+    BP_ToDManager_C = true, BP_StormManager_C = true,
+    BP_FeedbackManager_C = true, BP_HighlightManager_C = true } -- carfeel.lua: ~500 lookups a minute on a rendered host (PT|perf 2026-11-12)
 local singles = {}
 local rawFirst = FindFirstOf
 function FindFirstOf(class)
@@ -189,6 +197,8 @@ function M.findPortal(key)
     return best
 end
 
+-- not cached: a 50 ms cache (perf2, 2026-11-17) broke a guest who played solo and then joined (safety: connection timeout,
+-- 30/30 again with the cache off); three engine calls per ask are cheap enough
 function M.netMode()
     local ksl, wco = UEHelpers.GetKismetSystemLibrary(), UEHelpers.GetWorldContextObject()
     if not wco or not wco:IsValid() then return "none" end

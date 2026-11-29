@@ -1257,3 +1257,498 @@ Later (fork regressions fixed):
   PlayerEntering/LeavingCar) flips `Holster While Focused` mid-focus. Guess: an enter/leave event or the guest-join `moveArc`
   slot shift interrupts the unfocus. F9 3 now unfocuses any still-focused screen and restores highlights/holster/HUD, and logs
   `PT|rescue focus cleared: ...` naming what was stuck. Next: live repro to find the trigger.
+
+## 2026-11-08: 0.9.1 quick fix (friend session, owner = guest)
+
+Logs: `local/playtest-2026-11-08` (owner's launcher log zip; run-04 is this session, host Steam lobby at line 69).
+- Defender: `Get-MpThreatDetection` shows `Trojan:Win32/Wacatac.C!ml` on the downloaded 0.9.0 exe; a local `MpCmdRun -Scan`
+  of `dist/PacificTogether-0.9.0-dev-3e5abe1.exe` reproduces it, the payload-free launcher scans clean. Guess: the ML model
+  scores an unsigned exe that unpacks DLLs (UE4SS dwmapi proxy) and runs hidden PowerShell. Release is now a zip; signing is
+  the real fix if the zip gets flagged too.
+- Slow zone load: run-04:747-1054 Forest_14 80 s, the last 55 s with the guest's character present, ending at visual
+  `copies=1289 queued=0` (run-04:1055). Both sides limit: host sends one 2.5 KB message per 500 ms, guest build queue
+  peaked at 353. 0.9.1 caps the visual part of the baseline at 30 s after the map change (`visual.lua` guestTick).
+- Seated death: guest died in the passenger seat (run-04:4642, 6574), no seat exit; host `g.health.respawn` teleported the
+  still-attached pawn -> driver's seat. Fix: an attached guest is revived where it sits (`health.lua`). Not hand-tested.
+- Stairs missing on the guest in a zone: cause NOT found. No stair lines, `failed=0`. Guesses: (a) late visual copy,
+  (b) `smaLine` skips `Mobility == 2` static meshes, so movable stair meshes are never copied. Next: live pair, compare
+  StaticMeshActors with "Stair" in the mesh path on both sides and the host's Mobility.
+
+## 2026-11-08 evening: friend session on 0.9.1, 2+ h to the mid zone (owner = guest)
+
+Logs: `local/pt16/` (friend = host, clock 1 h behind; owner = guest). Session runs: friend run-05/run-08, owner run-05/run-07.
+Guest minidump copied next to its crash marker. No `PT|error` lines in any session run.
+
+Observations
+- Guest crash at 22:12:04 (guest clock), ~10 s after the zone -> garage load (Q05 mid wall return). Access violation
+  0xffffffffffffffff; `tools/dmpstack.py` + UE4SS.pdb: Lua `obj.Property` read -> `UObjectBase::IsA` in
+  `auto_construct_object` (an object property whose pointer is freed), inside a Lua loop (blackbox depth 0). Last game calls:
+  visual prop copies (road signs, roadside T-pole) spawned into RB_Garage. Same class as the 2026-10-24 rejoin crash; which
+  loop is unknown (stack-only dump). The "NULL class" spawn warnings in that frame are the game's own (100+ per log).
+- No Salamander nest eggs on the guest at the mid zone junction. Eggs are `BP_Spawn_Resource_Grab_Multi_MacrophageCluster_*`
+  that `BP_Template_StrippedCar_SalamanderNest` spawns at random sockets once the spawn manager completes; their chain is
+  `..._Grab_Multi_Base_C -> BP_Spawn_Resource_GrabBase_C`, not `BP_Spawn_ResourceBase_C` (loot kind R). Host 415 spawn passes,
+  guest 0, so nothing made them on the guest. Coal/grav/biolum clusters share the base (not checked in play).
+- Host FPS: loop `loot.lua:1375` (wreck rows) 200 s over 58 min, 3636 ticks over 30 ms (about one hitch a second): paint,
+  socket and trunk state read for every body and part every 500 ms although sends are deduplicated.
+- Guest `net g.rad.vols` slow 124 times (max 303 ms): entries x volumes `K2_GetActorLocation` reads.
+- Desync guard put the guest back 3 times in 15 s inside a science trailer (host 21:36-37): guest z 809, host's copy of the
+  guest ~700. Cause found headless (game MCP, coop-zone, trailer at 6601,-1768): the building frame rolls its foundation per
+  side - host `SM_OutpostFoundation_02`, guest copy `SM_OutpostFoundation_02C` + two `SM_StormChest_DirtPile` (same component
+  transform). The foundation carries the steps: the guest's stairs differ or are missing (also the open "stairs missing"
+  item from 0.9.1; the Mobility guess was wrong, all prefab meshes near the trailer were copied). Live check: SetMobility(2) +
+  SetStaticMesh on the guest's foundation to the host's mesh worked (ok=true, same spot).
+- Owner report: props the car hits (fences, small trees, floating boulders) do not fall on the guest; the guest still takes
+  the crash damage. Not investigated: map-placed destructibles/foliage hit on the host are not mirrored (visual copies cover
+  run-time spawned `BP_Destruct_` only).
+- Owner report: host upgraded the trunk (cupboards -> Tier 2, bigger grid). Right after, the guest could not use the trunk;
+  in the zone the guest saw the old layout, and closing it spilled the items. Logs: guest `car part installed
+  Internal.InventoryStorageTierTwo .../IA_Trunk_Storage_Tier2` (21:18:39) - `car.lua` applyState only swaps the part item in
+  its slot; the guest's `I:Inventory_Trunk` grid was not rebuilt, while the host's layouts use the new cells (`@14.12.0`,
+  `@16.10.0`). Closing the trunk in the zone: `loot guest drop ... told the host` x7 (21:26:44). Guess: the game swaps the
+  trunk container layout on its own install path (garage upgrade) that the part-slot swap skips. Next: live pair, host
+  installs Tier 2, compare `Inventory_Trunk` Layout/size on both sides and find the call that resizes it.
+
+Fixes (for 0.9.2; lootcar 24/24 `20261108-230548`, radiation 22/22 `20261108-230639`, fixture zone; not played in a session yet)
+- Crash breadcrumb: the crash marker now says which Lua loop (`file:line`) or net message started last (`common.crumb`
+  through `PTNative_SetCrashInfo`, no native change). The next crash of this kind names its loop.
+- Eggs: `BP_Spawn_Resource_Grab_Multi_` added to the visual prop list (host's run-time clusters copied to the guest).
+  shortcut: harvests are not mirrored, each side can take a cluster once.
+- Host wreck loop: paint/socket/trunk rows behind the same near/first/round-robin gate as the contents row.
+- Guest radiation volumes: each location read once per message.
+- Buildings: the host's `BP_BuildingFrame_` lines carry their visible meshes (`sm=a|b`); the guest sets the missing ones on
+  the closest-named spare component and hides the rest (`PT|visual building ... meshes as the host's`). Scenario visual has
+  `guest_buildings_same_meshes`. visual 28/29 (`20261108-232218`, zone): buildings 10/10, the fix changed 2-4 trailers a run;
+  the only failure `guest_door_follows_host` (door follows in 4 s, limit 3 s) failed the same in the 3 visual runs before.
+  shortcut: dirt piles the guest's roll destroyed stay missing (not compared). No mutation run for the new check.
+
+## 2026-11-09: ARC on the passenger seat, rack attachments without outline on the guest (live, fixture pt16-doctor)
+
+Fixture `local/fixtures/pt16-doctor`: the friend's slot 2 save from 2026-11-08 21:11 (`local/pt16/friend/saves/odsave2.sav`),
+RB_Garage, full ARC (`Internal.Gobbler`) and a side rack with a small fuel tank. Slot 1 of that folder (fixture `pt16-docarc`) has the
+Doctor ARC `Internal.DoctorGobbler` (the upgrade with the ARC Doc ability, not an early-story ARC) (its body sits in `NODE_AddSlotSceneComponent-1`, not `SLOT_Internal_Gobbler`).
+
+Observed (game MCP, actor collision bounds in car-local cm; guest seated at 46,46,-12):
+- Unmoved, both ARC parts sit on the passenger seat: body centre 56,43 (74x80 cm), screen unit 76-85,28-34 (36x48 cm).
+- With the old fixed -70 X shift: body -14,43 and screen 15,34,32, still in the guest's back and torso (host screenshot:
+  the screen unit beside the guest's head). Same on the guest's copies.
+- In the garage the guest got no outline on the side rack's fuel tank; the host did. The slot actor
+  (`BP_CarPart_Interactive_C` on `SLOT_Attach_Side_FR`) has its `Box` collision 1 on the host, 0 on the guest. Calling
+  `UpdateInteractEnabled`, `UpdateSlotHighlightData`, `OnSlotItemAdded` or re-installing the part on the guest left it 0.
+  Forcing it to 1 gave the guest the outline, and it stayed. The trunk storage and ARC slot boxes were also 1 on the host
+  and 0 on the guest. Owner: in a run the outline worked. Guess (not proven): the rack upgrade's install logic sets the
+  boxes, and on the guest it only runs when the car is rebuilt on a map load.
+
+Fixes (car.lua):
+- ARC parts are placed by their measured bounds (`ARC_AT`): screen unit between the front seats (25,0), body on the rear seat
+  behind the guest (-45,43). Re-checked every 5 s, so either ARC version and a part swapped mid-session land there. Live:
+  both sides moved (`PT|car arc slot moved ... from 56,43 to -45,43`); the seated guest sees the screen beside them, map
+  readable and highlighted. Not seen: the driver's view (the in-car camera ignores scripted look).
+- The host's car state has a `B` line (slot boxes switched on); the guest sets its slot boxes to match (`PT|car slot box`).
+  Older builds ignore the line. Live: guest outline on the side fuel tank in the garage. Mutation `noslotbox`; no scenario
+  check (the built-in fixtures have no rack attachment).
+- Tests: arckey 25/25 (`20261109-103810-arckey`, fixture garage: driver key trace clear, guest highlights the ARC);
+  mutation `arcold` 23/25 (both checks fail). No other scenario run.
+
+ARC Doc for the seated guest (owner request, same day; fixture `pt16-docarc`):
+- Observed: the Doctor ARC's part carries a `BP_AbilityProviderComponent` with `CachedAbilityClass` = `AP_Tether_Basic`
+  (the ability behind "ARC Doc" despite its name; props `Healing`, `AmountToHeal`), `OverrideCostPerTick` 4.0.
+  `TUNE_TetherHealthPerSecond` 10.0, `TUNE_BatteryHealthScale` 0.4. Vanilla heals only the activating player (the host; a
+  seated guest has no ability menu).
+- Fix (heal.lua): while the host's provider is active, the host sends `g.doc <HP/s>` every 0.5 s; a seated guest heals itself
+  at that rate and reports gained HP (`g.doc.hp`, about 1/s, protected kind); the host drains `HP x 0.4` with the car manager's
+  `Drain All Batteries`, capped at what the rate allows. Mutation `nodocshare`.
+- Live (owner activated ARC Doc on the host): guest 50 -> 97.8 HP over two activations, host charged for 47.6 HP
+  (`PT|heal doc guest +...`), about 10 HP/s. No scenario check: activating the ability from a test script is not known.
+
+## 2026-11-09 afternoon: guest driving (stiff, no reverse, wheel still), seated car keys (live, coop-zone)
+
+Observed (host-side hooks on BP_PlayerCarNew, game MCP; decompiled local/atlas/bp/BP_PlayerCarNew.txt, BP_Controller_PlayerCar.txt):
+- car.lua's host loop wrote vc.ThrottleInput/BrakeInput/SteerInput every frame besides calling the car's events: steering lost
+  the game's smoothing and S held the brake (no reverse). With only AccelerateBrake/SteerLeftRight/Handbrake, UserSteerInput
+  eases 0.05 -> 0.91 like a player's.
+- Throttle still died: every BP_Controller_PlayerCar tick ("Input Car Throttle Brake", host's and guest's controller on the
+  host) calls AccelerateBrake(host CarThrottle - CarBrake) = 0 with the host on foot, about twice a frame (232 of 336
+  DriveControl calls were 0 while the guest held W). ThrottleSpeedDown 12 vs Up 1: ThrottleCurrent stayed ~0.01. In reverse
+  mode ThrottleTarget -1, ThrottleCurrent 0.00.
+- SteeringWheelRotationTarget is only set by SteerLeftRight: the guest's copy never steered, its wheel stood still.
+- Guest flicker of headlights/dash ("ignition stuck"): the guest's BP_FeedbackManager CarElectrical CurrentAmbient ~0.37
+  (host 0.00), no ambient source in its map, no Car Burst Feedback calls in 3 s; capping the guest's max to 0 stopped it
+  (owner). Source unknown. Dash Health/Maintenance warnings are the car's real state (same entries on the host).
+
+Fixes:
+- car.lua: host applies only the car's input events; a post-hook on the controller's "Input Car Throttle Brake" re-applies the
+  guest's axis after each reset (mutation nothrottlehook); zeros keep going while the guest sits at the wheel so throttle and
+  steering ease back; host sends SteeringWheelRotationTarget (g.car.wheel, mutation nowheelmirror); guest keys polled every
+  frame; driver's-door entry shuts that door too; seated guest's lights/wipers/horn through g.car.ctl (game's action mappings).
+- carfeel.lua: g.feel.elec, the guest's car electrical feedback = the host's (max + PTHost source; mutation noelecmirror).
+- car.lua's main chunk is at Lua's 200-locals limit: a new top-level local broke the module on both sides (guest stuck
+  loading); new state goes into tables or do-blocks.
+- Live after the fixes (scripted guest intents): forward 380 uu/s in 3 s with ThrottleCurrent 0.93, turned ~50 deg, S braked
+  then reversed to -450 uu/s. Owner: wheel turns, no flicker, lights/wipers/horn work, delay better but "rather alien to
+  control, not really immersive". Remaining: follow delay 100-250 ms + ping (host physics), guest uses the character camera,
+  not the car's driving camera. Guest-side prediction or the car camera are the next options (not started).
+- Tests: new scenario guestdrive (coop-zone) 34/34 (`20261109-114139-guestdrive`); mutation nothrottlehook 31/34 (forward, turn, reverse fail);
+  guestctl 52/52 (`20261109-114555-guestctl`). Door-shut after driver's-door entry checked by guestdrive; flicker mirror only by the owner's eye.
+
+## 2026-11-15: friend session on 0.9.3.2-dev-65086d1, ~1 h (owner = guest), log reading only, no fixes
+
+Logs: local/playtest-20261115-friend/ (a = friend/host, b = owner/guest; guest clock = host + 1h00m). Detailed reports there:
+findings-net-perf.md, findings-driving-jumper.md, findings-world-radio-energy.md. Guest PT lines of the direct-start runs are in
+b/ue4ss/run-04/05.log (the full UE4SS.log of direct starts is not archived; only the launcher archives it). Owner reports and leads:
+
+1. Guest ping 361 ms in Discord, other games too. PT layer host->guest avg 17-20 KB/s, bursts to 59 KB/s at zone entry (g.loot.b);
+   tunnel = Steam Messages unreliable, defaults. Cannot saturate Wi-Fi; lead = owner's link (Wi-Fi/Radmin VPN). Test clients had stopped
+   21:33 (loopback). Unknown: no RTT/UE-replication/guest->host bytes logged (PTNative_TunnelStats only used by tests).
+2. "More FPS without the launcher": confounded. Launcher passes no args/priority; same adapter (RTX 5060, hybrid) in every run. Guest FPS
+   is 103-127 solo and 55-65 joined in both paths; direct runs had 3 min solo, launcher runs joined within 20 s.
+3. Guest driving: host-authoritative at host 15-22 FPS + follower 0.1-0.25 s, no prediction, guest-auth off. Junction with a guest
+   driving: BP_LevelTransition_EnterExit counts CarChassis only when BP_CarManager.PlayerCarState == 1; nothing sets it while a guest
+   drives (high confidence). Exit teleport: glide over the moving car then snap to the absolute exit-time spot, no speed gate
+   (car.lua ~570-604, ~1273-1307). The 233 m move + death in 3 s (host 20:58:15) unexplained, nothing logged. "Starting engine"
+   stuck: car.lua:709 toggles the intermediate ignition state to 0 (guess). One E press sends exit + enter intents together.
+4. Battery jumper: guest sends `act send bat Internal.ChargePort`; car.lua:161 propComps skips ChargePort -> host g.act.bat
+   (guestact.lua:104) drops it silently; host state restores the guest's local rise in ~1 s. Fix direction: cm:ChargeAllBatteries.
+5. 0 energy after the Visions run (~11k Klim): setpiece exits (BP_LevelTransition_ExitPortal/Custom -> TravelToGarage) show no
+   DepositPostRunItems; the mod never calls it. Unproven where a normal return deposits. Ask the friend whether the host had it.
+6. Radio: host burst 20:50:56-20:53:35 (track every 2-3 s right after the join): custom-song resync (r=1, host OpenUrl) ends the host's
+   song -> next track -> resync again; cr flips each cycle. Every custom song also restarts 1 s in; guest hops through custom songs
+   before a built-in one (SkipTrack playlist trick).
+7. Host FPS 14-16 in expedition (8.6-31): performance.txt = on (manual, auto never ran). Host Lua 14.5-19.4 s/min joined (~30%),
+   top world.lua:455, loot.lua:988/1278, foliage.lua:94/206, car.lua:450, anomalies3.lua:65, radiation.lua:106, progression.lua:130.
+   Zero Lua would still be ~21 FPS. Guest foliage.lua:115 up to 9.8 s/min.
+8. Unsynced: friendly dumpster = BP_WorldStation_FriendlyDumpster_C (no code covers WorldStation); repair machine likely a
+   BP_Boon_Frame_Shelter_* (not in BOONS); acid thrower BP_Hazard_AcidLobb_C: damage forwarded, glob BP_Hazard_AcidGlob_C only via
+   periodic sweep and the thrower's tick off on the guest; coral reef class unknown (needs a live find).
+9. ARC map hidden for the host: car.lua:41 ARC_AT screen X=25 is behind the front seats (X=46.2); old X=85 hid the starter key.
+10. Partner map pins invisible both ways: every g.map.wp arrives (host logs each guest waypoint within 1 s), so the draw fails
+    (showPartnerPin on BP_GobblerMapBounds, mapmark.lua:136-151); mapmark scenario only checks IsIconVisible, not the rendered map.
+11. Guest trunk with no cells until rejoin: after the transition into the battery farm (guest 22:19:30) no Tier2 part install and no
+    `got new container I:Inventory_Trunk` on the guest; the host sent the trunk at 21:19:20, before the guest's map loaded. Rejoin re-ran both.
+    Lead: part-state/container not resent across travel (65086d1 trunk-tier swap untested across transitions).
+12. Crashes (guest): crafting button (AV 0x100, ended run-04) and settings menu (AV 0x280, ended run-05; seen before in pt8).
+    "Last Lua" car.lua:1218/1324 are 1 ms riding loops, not suspects.
+13. Side bug (verified): car.lua:347 probe() calls fn() without args, the BP_HealthComponent probes (car.lua:368-373) index nil self:
+    12,870 errors in one host log; part-health dirty flag never set from them. Also guest feed `%d item{s} put into dumpster` unformatted.
+
+## 2026-11-17 unattended (owner away ~10 h; from 8efa25e / 0.9.4.1, lanes on Sonnet, lead on the main pair)
+
+Lead notes with every result folder: local/resume/pt21-wave2.md; lane progress: local/progress.log; lane spikes in docs/spikes
+(stations, carexit, trunkenergy, tutorial, anomwake, anomwake2, nudgepad, craftcrash, guestwait, removedmesh, perf2 in its merge).
+No hand testing happened: nothing rendered, felt or heard is proven. Commit messages carry the pass counts and mutations.
+
+### Fixed (scenario + failing mutation unless noted)
+- Guest trunk with no cells after a transition, and the Tier 2 spill: rebuilt + refilled from the host's last state (trunktravel 20/20,
+  notrunkfix 18/20).
+- 0 energy after a run: the game banks anchors itself on TravelToGarage(2); the guest's deposit never put an anchor item into the host's
+  anchor inventory. Now it does; the host validates the intent (anchor paths, 2 s per guest) (exitdeposit 24/24, noanchorbank 22/24).
+- Loot dupe (W1): the host echoed a guest's container state back to it; a take right after opening was undone on the guest and never
+  sent, so both kept the item (playpath p2 failed 5/6 runs since 2026-11-01; echoapply mutation, racy).
+- World stations: Lucky Junk Heap (friendly dumpster) is a guest intent run by the host; Health shelter boon; acid glob replicated on
+  begin play; quiet-feed log formatted (worldstations 26/26, 4 mutations).
+- Guest charge-port jumper sends its charge amount (port found by class). guestact port check still flaky (3/7 passes): hand check.
+- Guest leaves the car ~1 s after a junction instead of after the whole zone baseline (30-88 s headless) (zoneexit, carintentwait).
+- Tutorial: route planner / mechanic-mode steps done by the guest reach the host (storytask, nostorytask).
+- Anomalies near a guest far from the host: bunny range hook, bounce pad, nudge pad (anomwake 22/22, anomwake2 25/25); Spark Tower,
+  PlayerRange hazards, part stealer, spike strip/bush already worked (now regression checks).
+- Perf: guest foliage scan cache (4 ms per job measured), loot 100 ms loop early exit, host hazard positions idle cadence, host foliage
+  poll, HighlightManager singleton, guest wheel/door loops parked skip, item-motion gate. perfzone: guest logged Lua
+  48-49 s -> ~37-39 s per 4 min, host 32-33 -> 25-29 s (headless, loaded PC, noisy; measured with a netMode cache that was
+  later removed, a49c16b, so a little less now). Real FPS not measured.
+- 1.0 gates: T08 (package builds main.dll with PT_PUBLIC, rejects test natives), T09 (nametag nofade 22/24), F1 lag/loss (TASKS row),
+  L9 soak (below).
+- Stale or racy checks fixed: carsync (host takes the wheel first; cosmetics the fixture lacks), visual door + removed mesh twin,
+  zoneexit (real exit intent, passenger door), carfeel (as carsync), anomalies3 bunny peak race, exitdeposit slow guest, playpath bot
+  standing spot. radioshared's D:/PTLanes path was already gone.
+
+### Soak (L9), 11:52-13:53
+39 runs (runloop/playpath/lootsync/sessiontravel rotation) on C:\PTLanes\soak: 34 pass, 2 crashes, 3 playpath bot flakes (fixed in
+the scenario). Both crashes: AV reading 0x100000001 in UE4SS prepare_to_handle -> FFieldClassVariant::GetFName while a Lua loop walked
+FindAllOf results 10 s after a zone load (host loot backlog scan, soak 20261117-115440; guest foliage presence loop, 20261117-122320).
+Guess: objects of a streaming sublevel still async-loading. Hardening d29730e (loot scan + foliage skip AsyncLoading/Unreachable) is
+unproven; a clean soak on the candidate is still owed. Note: the soak pair's Mods junction points at the main checkout, so the soak ran
+the live tree (3f3d015 -> d29730e), not a pinned commit (tools/soak.ps1 -Data does not pin; the pair's junctions decide).
+
+### Full suite (run-suite.ps1, 3 shards on 3 pairs, 13:36-15:15, live main d29730e+)
+72/81 passed (local/test-results/suite-20261117-*-{1,2,3}of3.txt). Failures and targeted reruns:
+- anomalies2 guest_pulled_by_grabber (2/2): caused by perf2's 50 ms netMode cache; cache removed (a49c16b), 27/27 again.
+- guestact: the flaky port-jumper check; rerun 36/36.
+- Pre-existing, also failing on 8efa25e (bisect pair, junctions repointed): guestswap guest_slot_empty_and_stays_so, keyedges (scenario
+  error common.lua:54 GetAddress on nil), playerhealth (host reads guest % from the name tag; quiet tag since 2026-10-30; 23/26 since
+  2026-11-01), guestparts guest_door_stays_repaired.
+- Known flaky: damagefeedback reused_payload (21/22 also 2026-11-07; 22/22 once at 8efa25e), safety (guest's own solo game keeps
+  listening on the same test port, the join then times out; 19/30 also on 2026-11-12), itemphysics (garage fixture has no loose wheel).
+
+### Not reproduced / open
+- Guest settings-menu crash: Graphics page + 25 tab switches on a rendered guest in the garage, no crash. Crafting crash: craftcrash
+  scenario (crafting UI path before/after a guest death) 21/21. Both need the owner's hands; keep the crash folders.
+- guestparts guest_door_stays_repaired fails on 8efa25e too (pre-existing since a 0.9.x change); guestparts is flaky under load
+  (a different extra check each run).
+- Garage-return crash: runloop's zone->garage returns pass (also lagged); hit props covered by foliage/carbreak; trailer stairs = hand check.
+- g.car.ctl / g.car.drive still wait for the zone baseline; NudgePad's aim toward an anomaly not mirrored (guest gets a plain up impulse).
+
+Final smoke on the candidate (0.9.5 version bump on a49c16b): session 40/40, travel 23/23, body 20/20, sessionrejoin 36/36,
+zonejoin 14/14 (safety: the race above).
+
+### Owner hand checks (next session)
+Trunk after Tier 2 + a gateway/setpiece exit; guest feeds an anchor -> energy after the run; guest jumper on the charge port; guest uses a
+Lucky Junk Heap, Health shelter, sees acid puddles; guest leaves the car right after a junction; guest opens the route planner during the
+tutorial; split up >5000 uu and walk the guest into a Spark Tower / bunny / bounce pad / nudge pad; parked car: guest wheels/doors still
+right after the host drives off; FPS A/B with PT|perf fps lines.
+
+## 2026-11-17 oldchecks lane (suite checks failing on main and 8efa25e)
+Mod bugs (real, timing) vs checks (wrong). Root cause of two: a guest intent waits for the zone baseline (net.lua `held`, ~30 s after a
+join), meanwhile the host's car state message overwrote the guest's own change (hold was 4 s).
+- guestparts guest_door_stays_repaired: MOD. Guest repair sent at +4 s of baseline wait, host state undid it. car.healHold (guestact.lua
+  sets it on send, held 4 s, 64 s while net.lifecycle() is not active; car.slotHeld in applyState). Mutation healholdoff: check fails (72/73,
+  20261117-1550xx); with fix 72/73 (flaky no_ghosts only) then 73/73.
+- guestswap guest_slot_empty_and_stays_so: MOD, same race for a part swap (guestswap HOLD +60 s while baseline is not complete). Race needs
+  a swap in the first ~30 s of a join and a host state message in the gap; not reproduced on the oldchecks pair, so the mutation
+  swapholdshort does NOT fail the scenario (timing luck); fix by reasoning from 20261117-152339-soak-guestswap logs.
+- playerhealth: CHECK. Quiet name tag shows health only when hurt, so otherPct() reads no percent line as 100. Also the guest's lethal
+  hit came 3 s after the arrival transition, inside health.lua's 8 s no-death grace (then the game regenerates): scenario waits for the
+  transition to end + 10 s.
+- keyedges: CHECK. The isolated env lacked PTNative_ObjectIdentity=false and pc:GetFullName (common.identity calls GetAddress).
+- itemphysics: CHECK. Spawns the spare wheel archetype when the fixture holds no loose wheel.
+- safety: HARNESS. run-test.ps1 gave host and guest the same -port; the guest's auto-listen main menu took the host's port. Guest
+  processes now listen on Port+500 (+1, +2 for client3/4). safety 30/30 x3, session 40/40, sessionrejoin 36/36.
+
+### Second round 15:30-17:32 (owner's "complete run" ask), candidate b5f4dc8 then main
+- Suite again, b5f4dc8 pinned (worktree C:\PTLanesinal-src, pair junctions repointed): shard 1 37/41, shard 2 ran 22 (18 skipped: fixture junction
+  missing for the first seconds) and the 18 were rerun on main: 18/20. All remaining failures were then rerun on merged main 39c7c9c+:
+  guestswap 33/33, safety 30/30, guestparts 73/73, itemphysics 20/20, playerhealth 27/27 (lane oldchecks fixes: guest heal/swap holds,
+  harness client port +500, three wrong checks). Still flaky: guestact (charge-port jumper; hand check), damagefeedback (since 2026-11-07),
+  mapmark (fails 4/4 after the nudgepad merge 25726da, passes before it; with a guard that hooks the nudge pad only once its class is
+  loaded 1 pass 1 fail: open), playpath under load (bot / menu-open detection, ~1 in 3 soak runs).
+- Lag/loss 150 ms / 2% on the final code (39c7c9c): session 46/46, runloop 55/55, playpath 45/45, lootsync 40/40, carsync 53/53.
+- Soak 2 (15:31-17:32, 34 runs): 9 failed. Crashes: guest loot tick x2 (AV 0x40 / 0x200000040 in auto_construct_object, runs 5 and 9, 7 s
+  after a zone arrival / during host travel; tick phases now leave a breadcrumb, b2c7766) and guest foliage presence loop x1 (run 14,
+  same class as soak 1; the guest now ignores an unchanged presence message, 487df45). Runs 15-34 (live main with both changes) had no
+  crash. Others: playpath x4 (bot), lootsync 39/40 lootables once, runloop weather mismatch once (both under 4-pair load).
+- Not achieved: a clean soak; the guest loot-tick crash cause; mutations for the guestswap hold and the crash hardening.
+
+## 2026-11-18 unattended (owner away; from e06653c / 0.9.5, lanes on Sonnet, lead on pair1/pair2)
+Goal: every anomaly the same for guest and host (W6), close the 0.9.5 open items, ship 0.9.6-dev. Table: docs/spikes/W6-anomalies.md.
+Names: the wiki's 63 anomalies were matched to classes through the game's own logbook titles (Fandom 402, Steam guide 429). Earlier spikes
+saying Abductor/Can Opener/Pickpocket are "not in this build" were wrong (PhysicsGrabber, SawBlade, PartStealer). W6 "Bunnies" are the
+Leeches; the mod's older "bunny" code is the Pufferfish (LootCreature).
+
+### Merged lanes (scenario + failing mutation; result folders in local/test-results, details in each spike)
+- anomhit: guest kick on a Tourist -> host applies the kick (g.anomhit). anomhit 21/21, noanomhit fails host_tourist_exploded. Real kick
+  path = PlayerKick/ObjectKicked; tools do nothing to a Tourist (host either).
+- anommove + anomcarry: Can Opener mount/blade and Abductor core/magnet/arm mirrored; guest copies keyed by home position (the grabber's
+  root travels); host drives the Abductor's car hunt. anommove 22/22 (noanommove -4), anomcarry 20/20 (anomrootkey, noanommove fail).
+  The Abductor drags the car on the ground (not lifted) in tests. anomthrow 18/18: a guest throw reaches the host in flight (nodropvel fails);
+  no thrown item exploded a Tourist for host or guest.
+- smhost (root cause, biggest find): in a listen session every hazard's Logic Driver component is "configured for networking", its instance
+  ticks but never takes a transition. Can Opener, Blacksmith, Titan's Bone, Bubblegum Buddy, Ticking Tumbler, Bollards, Pufferfish (and the
+  Abductor) were frozen FOR THE HOST TOO in every co-op session. Host-only fix: component bReplicates=false + fresh instance. smhost 24/24,
+  nosmhost fails 7. Guess: the garage doors (PT1-garage) have the same cause.
+- anomvis: moving components of those hazards mirrored to the guest (generic, 10 Hz on change, ~2.7 KB/s). Titan's Bone and Bollard follow
+  checks flaky (spawned bollard random yaw does not stick on the guest; spear copy short-lived); Tumbler/Bubblegum/Pufferfish roots replicate
+  by themselves (weak checks). Blacksmith stays in Pre-Drop on the host (open).
+- anomtail: Bunnies follow the host (copy tick off) and bite a near guest (host-driven, 15, 10 s cooldown); lightning strike replicated at
+  begin play. anomrest: Minuteman visible on the guest (cylinder up), meteors (FallingPillarChunk) replicated at begin play.
+- anomtable (lead): one copy/hurt check per long-tail class, 65/65 on the lane pairs. Mutations: noworldsync fails every copy row
+  (20261118-093418, -095701, -111644-pair2), noanomtail the bunny bites + lightning, noanomrest minuteman + meteor. Glowgrabber/Harvestman
+  replicate natively (no mod mutation can fail them).
+- hosthurt: the guest no longer forwards hazard damage (acid, electric, radiation, fall) on the host's body: both in one cloud, the host
+  got echoes. The anomtable failure that started it was the scenario (a dead guest respawns beside the host's car). hostdrain fails it.
+  Physical_Piercing hazards (saw, spikes) on the host's body in the guest's world are still forwarded (possible double; hand check).
+- detailing (G2): a Detailing car-slot swap goes to the host via g.swap.set; a Tinker hint is paid once from the host's currency.
+  detailing 31/31, nodetailing/nohints fail 4 each.
+- open095: loot-tick crash hardening (ids.layout strict skips a settling container; cause NOT proven), mapmark / guestact / damagefeedback
+  were check races (3 passes each).
+- smscen: anomalies2/3 adapted to un-frozen hazards (see below).
+
+### 0.9.5 open items
+- Guest loot-tick crash: hardened (ids.layout strict, lane open095), root cause NOT proven. No crash in today's 17-run soak or in the
+  suite (runloop 4/4 in the lane). Repro if it returns: runloop under load; the crash marker names the loot tick phase.
+- mapmark: fixed (scenario race: host moved the guest before its near check), 25/25 x3; the nudge pad hook was not involved.
+- guestact port jumper: fixed (the check called a replaced charger), 36/36 x3; the mod was right.
+- damagefeedback: fixed (check accepted one of two hits), 22/22 x3; the mod was right.
+- Clean soak: NOT reached to 30 runs. Stopped at the owner's return after 17 runs (13:27-14:30, pair2, main 2e4e125, 0.9.6-dev, 3-pair
+  load): 0 crashes; 2 failures, runloop z2_same_world weather mismatch once (known) and playpath bot menu check once (known).
+  local/test-results/soak-20261118-132715.txt.
+
+### Full suite (run-suite.ps1, 2 shards, 12:50-14:28, live main from 1bec6b8 to 2e4e125)
+- Shard 1: 41/45, failed playerhealth, anomalies2, worldzone, anomhit. Shard 2: 43/44, failed anomalies3.
+- anomalies2/anomalies3: the scenarios assumed frozen hazards (host stood next to an un-frozen leech / Tumbler; Pufferfish moved off);
+  lane smscen moved the host far away: anomalies2 24/24, anomalies3 26/26 (merged 873013a).
+- anomhit: flaky on merged main (2 of 2 failed; the guest bot's kick misses the Tourist copy: reach ~175 of 200, pawn drift). smscen
+  cycles the aim point; its first rerun still failed when stopped. The mod path passed 21/21 in two lanes. Needs a real-kick hand check.
+- playerhealth: health.lua did not detect the guest's death at 1% (guest regenerated): the slow death detection hosthurt also saw
+  (up to 80 s). Not investigated; rerun was stopped with the owner's return.
+- worldzone: guest_generator_present failed once; rerun was stopped. Unknown whether flaky.
+- Not run: lag/loss 150/2 on the anomaly scenarios (stopped before it). Today's new scenarios not in the suite run: anomvis (flaky,
+  lane results only).
+- Noted crash (mutation only): anomtable -Mutate noworldsync 20261118-093418, the host failed the run, went to the garage and crashed
+  (AV, marker last Lua perf.lua:185). Not seen on normal code.
+
+### Open (next)
+Blacksmith stops in Pre-Drop on the host; Abductor item hunts (state 5) not driven; Bollard random yaw on the guest; Interloper
+(real-run check); Physical_Piercing hazard echo on the host's body; meteor radiation hurting a far host in tests; slow guest death
+detection; anomvis smoothing (10 Hz steps); D23 crash-upload proof needs the owner's UAC prompt (skipped); garage doors probably share
+the smhost cause (garage.lua drives them, untouched).
+
+### Owner hand checks (rendered pass: effects, sound, real input)
+Host a run, guest joins; split up where noted. Each line: what to do, what both screens should show.
+1. **Abductor**: park near one and let it find the car while the guest watches from outside. Grabber flies over, hooks the car,
+   drags it; cable and magnet stay attached on the guest's screen; sound on both. Also: does it ever lift the car off the ground?
+2. **Can Opener**: walk the guest next to a level-placed saw (host far). Blade slides its track and spins with sparks/sound on
+   the guest; touching it hurts the guest only. The host's own saw moves too (it was frozen in co-op before).
+3. **Tourist**: guest kicks a Tourist with the real kick key -> it explodes on both screens. Then throw a heavy item at one
+   from the guest, and compare with the host throwing the same item (tests found no explosion from throws for either).
+4. **Frozen-anomaly fix (host)**: as host, with and without a guest, walk up to a Blacksmith, Titan's Bone, Ticking Tumbler,
+   Bubblegum Buddy, Bollards, Pufferfish: they rise, swing, roll, chase as in single player. Blacksmith stayed in Pre-Drop in a
+   spawned test; check a level-placed one. Sick Mickey / Wriggling Wreck: do they erupt/crawl at all?
+5. **Guest sees them move**: same anomalies from the guest's side: Titan's Bone spears and Bollards rise for the guest; the
+   Tumbler rolls; the Minuteman pops up (it pops rather than rises and vanishes instead of sinking).
+6. **Bunnies**: guest walks up to Bolt/Burp/Boom Bunnies far from the host: they leap and bite (15), copies sit where the host's
+   are; no bite through walls expected to be checked (bite has no line-of-sight test).
+7. **Squalls**: Lightning Squall strikes and Meteorite Squall meteors land at the same moment on both screens; does the meteor
+   radiation hurt a guest standing next to the crater (the host took ~35 in a test with the guest far away)?
+8. **Clouds together**: both players stand in one acid/electric cloud: the host loses health at the same rate as alone, no
+   "hit you" feed lines. Let the guest die once: it respawns beside the host's car.
+9. **Detailing**: as guest, fit a hood ornament at the Detailing station: on the host's car within ~2 s and on the guest's car.
+10. **Tinker**: guest buys a hint with a quirk showing: host anchor energy drops once by the cost; hint visible on both.
+11. **Loot after arrival**: right after a zone arrival or garage return, the guest empties a container: the host sees it emptied.
+12. **Interloper (DLC)**: in a real DLC zone, does the guest see the Interloper where the host does (could not be spawned in tests).
+
+## 2026-11-20: review of NiceTryJony's co-op mod (issue #2), ideas only
+
+Sources (local, git-ignored): `local/research/nicetryjony/repo` (clone of github.com/NiceTryJony/PacificDrive_Co-Op-mode at
+31afef8, 2026-11-18, C++/ENet, **no LICENSE file**), `local/research/nicetryjony/attach/` (radio notes + Lua from the issue,
+offered as "use anything you like; a mention is appreciated"). The author asked for ideas-only or ask-first: reimplement, credit him.
+
+### Observations
+- Zone from the host's save (`CppMod/dllmain.cpp` ZoneSave/ZoneLoad): the host calls `UBaseSaveGameManager::SaveGame` once the
+  spawn pass is quiet (`SpawnHistory::IsSpawnSystemRunning`), sends the ~2.6 MB file; the guest copies it into a free real save slot
+  1..9 (`coop/slot.txt`), `DeleteGame` on that slot (the game caches read slots), merges its own inventory in (`SaveInventory`, ID
+  remap), then `UserLoadGame`. Each PC runs its own single-player world; the guest gets loot and stationary hazards natively.
+- His README: "Anomalies and random zone events matching for both" is still Planned; known issue "zone isn't 100% identical (a few
+  leeches, some plants)". Live loot still has its own sync (`Sync/LootSync.cpp`, `WorldItemSync.cpp`).
+- Radio: he disables the random start offset with a bytecode patch of `RandomSeekMusic`/`RandomizeStartTime`; blocks DJ lines with
+  `NextNaturalInterstitialCounter`/`NextManualInterstitialCounter` 99999 and `NextInterstitialTimer` 1e6 every tick; a double
+  `RadioPlaylist` swap within ~2.5 s crashed him (restored a copy of the already swapped list, freed made tracks).
+
+### Derived
+- Adopting the save load as-is is blocked: it writes and deletes a guest save slot (D2, S7) and `UserLoadGame` is a standalone map
+  load, which a listen-server client cannot do without leaving the session. We already replicate `BP_Base_Hazard`.
+- The open question for us is narrower: can a *connected* guest rebuild the non-replicated pieces (lootables, world items,
+  Leech/BombRock) from the host's save bytes in memory? Our current zone-entry cost is small (g.loot.b bursts ~59 KB/s; join hitches
+  are big garage containers and car/prog first sends), so the payoff would be fidelity/robustness, not bandwidth.
+- Radio: we are ahead on custom files (native `PTNative_MediaSeek` position sync, made-track playlist restored from
+  `DefaultRadioPlaylist`, so his double-swap crash does not apply). Gap: stock (Wwise) tracks cannot seek, so their random start
+  offset still drifts; nothing in `native/` or `mod/` touches `RandomSeekMusic`/`RandomizeStartTime`. We set only the two counters
+  to 999 on the guest, not `NextInterstitialTimer`.
+
+### Unknowns
+- Whether the game has a per-object restore (SpawnHistory or save-system actor restore) callable on a client world.
+- Whether lootable save GUID names exist on a freshly generated zone (before its first save) or only after a restore.
+- 2026-11-20: the owner dropped these ideas (no code taken); work continues on our own 1.0 list.
+
+## 2026-11-20 unattended (owner away; from 113365d / 0.9.6, lanes on Sonnet, lead on pair1/pair2), candidate 0.9.7 protocol 10
+
+### Merged (scenario + failing mutation; details in each spike)
+- guestdeath (669f466): a guest hit to the minimum is latched as lethal (the game regenerates 1.0 -> 1.1 ... so `<= 1.01` after the 8 s
+  arrival grace missed it; up to 80 s). Death now within ~8 s of the arrival release; a living guest at 2-5 % that never touched the
+  minimum is not dead. playerhealth 28/28 x2, mutation slowdeath 26/28, new guest_low_health_not_dead. Baselines before the fix:
+  playerhealth 27/27, 27/27, 25/27 (11-18 failure reproduced). worldzone 26/26 x3, the 11-18 generator flake did not reproduce.
+  Gap: a guest healed by an item from the minimum to 2-5 % inside the grace is still treated as dead. docs/spikes/guestdeath.md.
+- anomfin (ac85ca9): Blacksmith was no co-op bug (a hazard's ground spline fails inside a safety zone; the zone fixture's start area is
+  one); anomvis slams outside it (host Drop/Hit, guest sees spears; mutation nosmhost). Abductor item hunts: smhost no longer skips
+  the grabber, its own machine hunts loose items (anomcarry host_grabber_hunts_item, nosmhost); anommove's car driver stands aside.
+  Bollard yaw: anomvis rows now carry the root rotation (guest_bollard_yaw_matches, nobollardyaw). Host AV crash in anomvis sampling a
+  dead BombRock/Mimic fixed. Grabber lag checks were too tight (check fixes only). docs/spikes/anomfin.md.
+- anomfin2 (1c45e15): anomvis guest_hurt_by_spear - a fresh Titan's Bone hits by itself ~1 s after spawn; baseline now before the spawn.
+- nudgepad (3cfa793): the pad's smart launch toward an anomaly for a far guest (host redoes the game's tag/cone search, the game's arc
+  solver; UE4SS zeroes the helper's tag struct from Lua). anomwake2 guest_nudged_toward_anomaly, mutation nosmartlaunch.
+  docs/spikes/nudgepad-smart.md.
+- anomfin3 (9ef4701): anomwake guest_item_stolen was stealer placement (core hangs 1000-1700 uu from its spawn); scenario places the
+  core. Lead: pickpocket reach for a guest 1200 -> 1500 uu (the game's value for the host), 4f61606; anomwake 22/22, anomalies3 27/27.
+- Lead: protocol 10 (g.anomvis rotation, g.anom3.bounce smart flag), version 0.9.7, anomvis added to the suite, runloop same_world
+  reads the guest's latest report (stale weather snapshot, f6ce01b; runloop 49/49 after).
+- Interloper: not spawnable in the fixture (DLC plugin class not loaded); hand check.
+
+### Gates on the candidate (mod 65ad6a8 = b7edde0 mod; later commits listed above)
+- Full suite (2 shards, pair1/pair2, 11:37-13:20): 82/90. Reruns: pausemenu 23/23 (first run: guest exited during UE4SS init, no
+  mod code ran), runloop 49/49 (check fixed), stations 50/50, anomwake 22/22 x3 (placement fix), anomthrow 18/18 x3 (lane pair).
+  Still failing: guestparts (a different check each run: no_ghosts, host_door_scrapped_by_guest; known flaky under load),
+  guestexitmove 1 of 3 passed (guest never stands still after leaving the moving car; the bot's door press finds no allowed door;
+  30/30 in every earlier suite; not investigated), anomwake2 (smart-launch check, see below).
+  local/test-results/suite-20261120-113733-1of2.txt, suite-20261120-113734-2of2.txt, rerun files suite-20261120-1249*..1357*.
+- Lag/loss 150 ms / 2 %, core: session 46/46, runloop 55/55, lootsync 40/40, playpath 45/45, carsync 53/53 (lead-lagcand-core.log).
+- Lag/loss, anomaly scenarios: anomcarry 28/28, anommove 28/28, smhost 30/30, playerhealth 34/34; anomvis 30/32 and 29/32 (a different
+  "follows" check each run: bubblegum/tumbler, pufferfish; once host_blacksmith_slams with the machine idle 60 s), anomalies2 33/34
+  (guest_pulled_by_grabber: guest hurt, speed 0; also failed under lag on 113365d this morning), anomwake2 31/32 (smart launch).
+  Baseline on 113365d before the merges: 9 anomaly scenarios, only grabber x2 and bollard failed (fixed or widened since).
+- Lead after the suite: nudgepad2 lane (scenario robustness) found the guest's smart launch is deflected two frames after it is applied,
+  on the guest and the host's copy at once: (820,-61,814) -> (87,-285,783), with AddImpulse, a direct Velocity set, LaunchCharacter, and
+  pad collision off on both sides. The host's own character on the same pad keeps (668,339,632) for 2 s, so it is the guest's networked
+  movement, not the pad. Cause open (guess: the test forces Velocity instead of real input and the host's move replay disagrees).
+  The merged smart launch stays (worst case ~ the plain bounce: vertical 783 kept); anomwake2 `guest_nudged_toward_anomaly` is info
+  only (191e640), W6 Shaker row "partly". nudgepad-smart.md has the runs. anomwake2 25/25 after (one 24/25 guest_launched_by_bouncepad).
+- Soak (L9) on 04f0a8c, pair1 alone, 14:28-16:30: 46 runs (runloop/playpath/lootsync/sessiontravel), **0 crashes**, 3 failed runs:
+  playpath x2 (p2_host_container_lost_item + guest_menu_open_after_interact, the known bot menu-detection flake, ~1 in 3 soak runs since
+  11-17) and lootsync x1 (host_guest_sees_lootables / guest_lootables_match_host, seen once on 11-17). Not a clean soak by the
+  definition; the guest loot-tick and foliage crashes of the 11-17 soaks did not occur. local/test-results/soak-20261120-142816.txt
+  (results 20261120-151604-pair1-playpath, -160948-pair1-lootsync, -163029-pair1-playpath).
+  Note: the soak's own line reads "N/M passed" for failed runs too; only the final count and summary.txt show the failure.
+
+### Open (next)
+guestexitmove (guest never settles after leaving the moving car, 1 of 3), playpath bot menu detection, lootsync lootables once per ~45
+runs, guestparts under load, anomvis "follows" checks under lag (a different hazard each run) and the Blacksmith idle once under lag,
+anomalies2 guest_pulled_by_grabber under lag (guest hurt, speed 0; pre-existing), nudge pad smart launch deflection for the guest,
+guest healed from the minimum to 2-5 % inside the arrival grace counted as dead. Nothing pushed; no release built (owner decides).
+
+### Owner hand checks (rendered, real input)
+1. **Full-run playtest (T06)** on 0.9.7: garage -> junctions -> gateway -> garage, death/failure, leave/rejoin; keep both UE4SS logs.
+2. **Firewalled crash-upload proof (D23/Q9)**: `tools/q9-firewall.ps1` + `crashfw` on a test copy; needs your UAC prompt.
+3. **Two-account Steam join** on the 0.9.7 build (both players need 0.9.7: protocol 10).
+4. **DLC**: Interloper in a real DLC zone (walks away and self-destroys on the host? stale copy on the guest?); which base/DLC combos load.
+5. Guest dies right after arriving in a zone (hazard at the spawn): black screen and respawn within ~8 s. A guest left at 2-3 % is not dead.
+6. Guest **walks** onto a nudge pad toward a landmine/floating rock 1000-2500 uu ahead: arced toward it like the host, or straight up?
+7. Blacksmith outside the start area: slam spears/bollards on both screens. Abductor finds a loose item; the guest sees it carried.
+   A spawned/event bollard looks rotated the same for the guest.
+8. Pickpocket reaches a guest at up to ~1500 uu (was 1200).
+9. Guest leaves the car while the host drives (~700 uu/s): lands beside the car and stays put (guestexitmove).
+10. Earlier list still open: Abductor/Can Opener/Tourist kick from NOTES "2026-11-18 unattended".
+
+### Verification after the review (16:35-16:55)
+- Gates were not all on one commit: suite + lag/loss on mod 65ad6a8, soak on 04f0a8c. `git diff --stat 65ad6a8 HEAD -- mod native`:
+  only anomalies3.lua (pickpocket reach 1200 -> 1500); validated anomwake 22/22, anomalies3 26/27 (guest_sees_bunny) then 27/27.
+- Death latch vs the arrival drop to the minimum: 229 result folders after the merge; `PT|health guest died` only in backpacksync and
+  craftcrash, which kill the guest on purpose. No false death on any zone arrival (incl. the 46 soak runs, sessiontravel, zoneexit,
+  transition). Hand check 5 also covers it: a normal arrival must not black-screen.
+- guestexitmove is pre-existing, not from today: alone on 04f0a8c 28/30, 30/30, 30/30; on 113365d (0.9.6, pair2 junctions repointed
+  to a 113365d worktree, then back to main) 30/30, 28/30, 30/30.
+- anomvis "follows" under lag is not caused by today's rotation sync: with `-Mutate nobollardyaw` under lag 31/32 (only the yaw check)
+  and 29/32 (bubblegum + bollard follows + yaw). Lag-sensitive follow checks, pre-existing class.
+- Soak lootsync failure: guest 39 lootables vs host 40 for the whole check (same one-container miss as 11-17). A real, rare loot desync.
+- anomvis host crash fix (dead BombRock/Mimic sampling): hardened, no failing test (unproven).
+- Nudge pad: the lead said it would switch the smart launch off if unresolved, then kept it on: the guest's launch still keeps its
+  vertical part in the traces, so the guess is that the worst case is about the plain bounce. Unproven; owner's call (hand check 6).
+- Lane test roots C:\PTLanes\anomfin, nudgepad, guestdeath have Mods junctions to deleted worktrees: repoint or re-setup before reuse.
+
+### Evening (16:50-22:05): goal not met, follow-up lanes
+- nudge3 (9d1c485): the guest's smart launch was NOT deflected by the mod. The test guest stood beside a `BP_CarPart_Interactive` box
+  and slid along it (velocity projected onto its -73 deg face; Pawn sweep hits it, a Visibility trace does not). Scenario: open-ground
+  spot, Tesla by largest X, gating check restored. anomwake2 26/26 x6, mutation nosmartlaunch 25/26 x2. W6 Shaker row synced again.
+  The "partly"/info-only notes above are superseded.
+- soakflake (25ab231 + lead fix 1fc7442): playpath was the bot (stale inventory widget held the trunk; the crate needs its highlight
+  held ~1 s). playpath 8/8, lootsync 5/5, session 40/40. visual.lua dropAll: destroy now in a pcall; the lane's edit had replaced the
+  table reset instead of the destroy line, the lead restored it (1fc7442). Lootsync diagnostics added (hostonly/guestonly rows).
+- lootloss (d632855): the loot list loss is a Lua bug in loot.lua's inbox: `#` of a table with a consumed (nil) front is no border,
+  so under lag queued lines (often the tail with F) were thrown away; with F applied the guest purged and never asked again (36/40
+  under the tunnel, 39/40 once per ~45 soak runs). Explicit tail counter; progression.lua's work queue had the same pattern (fixed).
+  Tunnel lootsync 5/5, plain 3/3, session 40/40, mutation inboxholes fails 4/5. Lead: rxA diagnostic reset per map.
+- Gates on 1fc7442 (superseded by d632855): suite 86/90 first pass; reruns arcui 18/18 (first: guest exited in UE4SS init),
+  guestjunction 26/26 x2 (first 24/26); open: guestexitmove (pre-existing, also on 0.9.6), anomtable 1 guest crash in 3 runs (native
+  AV, unsymbolized, last Lua perf.lua:185 = the per-frame loop; same marker in 11-18 anomtable crashes; reruns 65/65, 64/65
+  meteor_copy). Core lag/loss on 1fc7442: 4/5 (lootsync 38/40 = the lootloss bug, fixed after).
+- Candidate d632855: suite started 21:55 and stopped at the owner's return after 9 scenarios: 8 pass, lootsync2 32/33
+  (host_part_state_after_guest_change: guest applied the gas cap fuel change, the host never saw it in 30 s; 33/33 in all 5 earlier
+  suites, so possibly the inbox change: rerun lootsync2 x3 first). NOT run on d632855: rest of the suite, lag/loss, the 2 h soak.
+- So gate 3 is still open: no single commit has the full suite + lag/loss + a clean soak. Next session: lootsync2 x3, then the
+  gates on one commit.

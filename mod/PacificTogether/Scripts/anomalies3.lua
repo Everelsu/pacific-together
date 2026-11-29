@@ -10,7 +10,7 @@ local safety = require("safety")
 local ov = require("overlay")
 local log = common.log
 
-local M = { enabled = os.getenv("PT_MUTATE") ~= "noanom3", fix = os.getenv("PT_MUTATE") ~= "noanomtesla", debug = os.getenv("PT_ANOM_DEBUG") ~= nil, pushed = 0, applied = 0 } -- the test mutation switches the module off
+local M = { enabled = os.getenv("PT_MUTATE") ~= "noanom3", fix = os.getenv("PT_MUTATE") ~= "noanomtesla" and os.getenv("PT_MUTATE") ~= "noanomwake2", debug = os.getenv("PT_ANOM_DEBUG") ~= nil, pushed = 0, applied = 0 } -- the test mutation switches the module off
 local function try(what, fn, ...)
     local ok, err = pcall(fn, ...)
     if not ok then log("PT|error anomalies3 %s %s", what, tostring(err)) end
@@ -122,6 +122,31 @@ LoopInGameThreadWithDelay(2000, function()
     end)
 end)
 
+-- The bunny (Loot Creature) has its own check, BP_Boon_LootCreature:IsPlayerInRange: flat distance from the host's camera (and the car) to
+-- the creature against Distance. Same fix: a guest that is closer counts as the player (docs/spikes/anomwake.md).
+local BRANGE = "/Game/Gameplay/Boons/ChubbyBunny/BP_Boon_LootCreature.BP_Boon_LootCreature_C:IsPlayerInRange"
+local bRangeHooked = false
+LoopInGameThreadWithDelay(2000, function()
+    if bRangeHooked then return end
+    bRangeHooked = pcall(RegisterHook, BRANGE, function(self, dist, _, _, inRange, pDist)
+        if not (M.enabled and M.fix and safety.active() and not safety.guest()) then return end
+        try("bunny range", function()
+            local at, best = self:get().Cube:K2_GetComponentLocation(), nil
+            for _, pc in ipairs(net.guests()) do
+                local p = pc:IsValid() and pc.Pawn or nil
+                if p and p:IsValid() then
+                    local l = p:K2_GetActorLocation()
+                    local d = math.sqrt((l.X - at.X) ^ 2 + (l.Y - at.Y) ^ 2)
+                    if not best or d < best then best = d end
+                end
+            end
+            if best and best <= dist:get() and not inRange:get() then
+                inRange:set(true); pDist:set(best); M.branged = (M.branged or 0) + 1
+            end
+        end)
+    end)
+end)
+
 -- ---------------------------------------------------------------- Spark Tower effects show on the guest
 
 -- The guest's copy of a Tesla does not tick (world.lua), so its beams, flashes and sounds never ran there. A hook on the game's own calls
@@ -185,7 +210,7 @@ end)
 -- item of the player's inventory (Spawn Item In World at the reach spot, GrabCarPart(item, true)). For a guest on foot within reach (the game's
 -- 1500 uu) the host asks the guest: it hurts itself 3 and gives up a random backpack item, the host spawns that item at the guest's reach spot
 -- (SpawnItemActor, the game's own drop call) and the stealer takes it (GrabCarPart) unless it is holding something already.
-local REACH, COOL = 1200, 25
+local REACH, COOL = 1500, 25 -- the game reaches for the host at 1500 uu (1200 left guests at 1200-1500 untouched)
 local stealCool = {} -- stealer name -> os.clock() when it may act again
 M.stolen = 0
 local function xform(l) return { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = l.X, Y = l.Y, Z = l.Z }, Scale3D = { X = 1, Y = 1, Z = 1 } } end
@@ -305,6 +330,124 @@ net.on("g.anom3.push", function(_, data)
         me.CharacterMovement:AddImpulse({ X = d.X / len * v, Y = d.Y / len * v, Z = d.Z / len * v + 200 }, true)
         M.applied = M.applied + 1
         log("PT|anom3 bunny push applied")
+    end)
+end)
+
+-- ---------------------------------------------------------------- bounce pad launches a guest (docs/spikes/anomwake2.md)
+
+-- The pad's begin-overlap fires on the host for the guest's pawn there, but only the host's own character gets "Impulse Player" (the branch tests
+-- the owner against BP_MainCharacterManager's CharacterActor; anything else must be physics-simulating). So a guest was never launched. The host
+-- hooks the begin-overlap, and for a guest pawn tells the guest to do the launch itself: zero its vertical velocity, add the pad's up impulse.
+local PAD = "/Game/Gameplay/Hazards/BouncePad/BP_Hazard_BouncePad.BP_Hazard_BouncePad_C:BndEvt__Box_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature"
+-- NudgePad (docs/spikes/nudgepad.md): its begin-overlap and repeating Bounce timer both call BounceCmp(PrimCmp), which likewise launches only the
+-- host's character. Same treatment, hooked on BounceCmp (the owner of the component is the pawn).
+-- The pad's smart launch (docs/spikes/nudgepad-smart.md): for the host's character the game arcs it toward an ActorTags.Hazard.Anomaly actor 250-2500 uu
+-- away within 45 degrees of its last velocity. The game's own helper cannot be fed the tag container from Lua (the whole struct arrives zeroed), so the
+-- search is redone here with the game's own tag lookup and arc solver (GameplayStatics:SuggestProjectileVelocity_CustomArc).
+-- shortcut: no line-of-sight check, no target-velocity lead (the game adds 2x velocity of a physics-simulating target), no Lob-tag exclusion beyond the tag test.
+local NUDGE = "/Game/Gameplay/Hazards/NudgePad/BP_Hazard_NudgePad.BP_Hazard_NudgePad_C:BounceCmp"
+local padHooked, nudgeHooked, padCool = false, false, {}
+M.bounced = 0
+M.smart = 0
+local ANOMALY, LOB = "ActorTags.Hazard.Anomaly", "ActorTags.Hazard.HazardProperty.Lob"
+local tagLib = StaticFindObject("/Script/PenDriverPro.Default__BlueprintActorTagFunctionLibrary")
+local function hasTag(world, a, name)
+    local s = {}
+    tagLib:GetActorTags(world, a, s)
+    for _, t in pairs(s) do if t:get().TagName:ToString() == name then return true end end
+    return false
+end
+-- the arc launch velocity toward a random qualifying anomaly, or nil (the plain impulse then stands, as in the game)
+local function smartVector(pad, who, up)
+    if os.getenv("PT_MUTATE") == "nosmartlaunch" then return nil end
+    if not (tagLib and tagLib:IsValid()) then log("PT|anom3 nudge pad smart: no tag library") return nil end
+    local v, c = who.CharacterMovement.Velocity, who:K2_GetActorLocation()
+    local vl = math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
+    local d = vl > 0.1 and { X = v.X / vl, Y = v.Y / vl, Z = v.Z / vl } or up
+    local set = {}
+    tagLib:GetActorsWithTag(who, { TagName = FName(ANOMALY) }, set)
+    local pool, padAddr = {}, pad:GetAddress()
+    for _, p in pairs(set) do
+        local a = p:get()
+        if a:IsValid() and a:GetAddress() ~= padAddr then
+            local l = a:K2_GetActorLocation()
+            local dx, dy, dz = l.X - c.X, l.Y - c.Y, l.Z - c.Z
+            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist >= 250 and dist <= 2500 and (dx * d.X + dy * d.Y + dz * d.Z) / dist >= math.cos(math.rad(45)) and not hasTag(who, a, LOB) then
+                pool[#pool + 1] = l
+            end
+        end
+    end
+    log("PT|anom3 nudge pad smart search: velocity %.0f, %d anomalies, %d in the cone", vl, (function() local n = 0 for _ in pairs(set) do n = n + 1 end return n end)(), #pool)
+    while #pool > 0 do
+        local i = math.random(#pool)
+        local o = {}
+        if UEHelpers.GetGameplayStatics():SuggestProjectileVelocity_CustomArc(who, o, c, pool[i], 0, 0.5) then return o end
+        table.remove(pool, i)
+    end
+end
+local function launch(self, other, amountOf)
+        if not (M.enabled and M.fix and safety.active() and not safety.guest()) then return end
+        try("bounce", function()
+            local pad, who = self:get(), other:get()
+            if amountOf then who = who:GetOwner() end
+            for _, pc in ipairs(net.guests()) do
+                if pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() and pc.Pawn:GetAddress() == who:GetAddress() then
+                    local key, now = pad:GetFName():ToString(), os.clock()
+                    if (padCool[key] or 0) > now then return end
+                    padCool[key] = now + 1.5 -- the pad's own re-arm delay (ReArmTimerOnPlayerLaunch), not read
+                    local u, amount = pad:GetActorUpVector(), amountOf or pad.LaunchPlayerImpulseAmount
+                    local sv = amountOf and smartVector(pad, who, u) -- the bounce pad has no smart launch
+                    if sv then u, amount = sv, 1 end
+                    net.toGuest(pc, "g.anom3.bounce", string.format("%.3f\t%.3f\t%.3f\t%.0f\t%d", u.X, u.Y, u.Z, amount, sv and 1 or 0))
+                    -- the host's copy of the guest's movement takes the same impulse, else its replay of the guest's moves corrects the guest back down
+                    local hcm = who.CharacterMovement
+                    local v = hcm.Velocity
+                    if sv then -- a smart launch replaces the whole velocity at once (a pending impulse got overwritten by the host's replay of the guest's moves)
+                        hcm.Velocity = sv
+                        hcm:SetMovementMode(3, 0)
+                    else
+                        hcm.Velocity = { X = v.X, Y = v.Y, Z = 0 }
+                        hcm:AddImpulse({ X = u.X * amount, Y = u.Y * amount, Z = u.Z * amount }, true)
+                    end
+                    if sv then M.smart = M.smart + 1 log("PT|anom3 nudge pad smart launch %.0f,%.0f,%.0f", sv.X, sv.Y, sv.Z) end
+                    M.bounced = M.bounced + 1
+                    log("PT|anom3 bounce pad %s launches the guest", key)
+                end
+            end
+        end)
+end
+LoopInGameThreadWithDelay(2000, function()
+    if not padHooked then
+        padHooked = pcall(RegisterHook, PAD, function(self, _, other) launch(self, other) end)
+        if padHooked then log("PT|anom3 bounce pad hook registered") end
+    end
+    -- only once the pad's class is loaded: a RegisterHook attempt every 2 s on maps without nudge pads broke mapmark (bisect 25726da)
+    local fn = not nudgeHooked and StaticFindObject(NUDGE)
+    if fn and fn:IsValid() then
+        nudgeHooked = pcall(RegisterHook, NUDGE, function(self, cmp) launch(self, cmp, 1000) end)
+        if nudgeHooked then log("PT|anom3 nudge pad hook registered") end
+    end
+end)
+
+net.on("g.anom3.bounce", function(_, data)
+    if not (M.enabled and safety.guest()) then return end
+    try("apply bounce", function()
+        local x, y, z, a, sm = data:match("^(%-?[%d%.]+)\t(%-?[%d%.]+)\t(%-?[%d%.]+)\t([%d%.]+)\t?(%d?)$")
+        local pc = UEHelpers.GetPlayerController()
+        local me = x and pc and pc:IsValid() and pc.Pawn or nil
+        if not (me and me:IsValid()) then return end
+        local cm, v = me.CharacterMovement, me.CharacterMovement.Velocity
+        a = tonumber(a)
+        if sm == "1" then
+            cm.Velocity = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+            cm:SetMovementMode(3, 0)
+        else
+            cm.Velocity = { X = v.X, Y = v.Y, Z = 0 }
+            cm:AddImpulse({ X = tonumber(x) * a, Y = tonumber(y) * a, Z = tonumber(z) * a }, true)
+        end
+        M.applied = M.applied + 1
+        log("PT|anom3 bounce pad launched the guest (%s, mode %s)", data:gsub("\t", " "), tostring(cm.MovementMode))
     end)
 end)
 

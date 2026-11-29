@@ -50,6 +50,7 @@ local M = {}
 local ents, byName, nextId = {}, {}, 1 -- id -> entity; actor full name -> id (host)
 local partIds = {} -- wreck part actor full name -> id, both sides (idOf), checked on lookup
 local reported = {} -- guest: dropped items already told to the host
+local DROPVEL = os.getenv("PT_MUTATE") ~= "nodropvel" -- tests only: the guest's drop is reported without its velocity
 local ADOPT = os.getenv("PT_MUTATE") ~= "nodropadopt" -- tests only: the guest's drop is replaced by the host's copy
 local pendingDrops, dropKey = {}, 0 -- guest: key -> its own dropped actor, until the host's "K" makes it an entity
 local claimed = {} -- guest: local actors that are some entity's copy
@@ -68,8 +69,7 @@ local listening = false -- host with a guest (the 500 ms tick sets it; the 50 ms
 -- host: the guest controller that asked for the full list (H) = loaded and acking. Nothing goes out before: a loading guest acks
 -- late, and lines sent meanwhile overflowed its reliable channel and dropped it (lootsync 2026-10-22, NumOutRec 254). The full
 -- list it asks for carries everything registered before.
--- shortcut: one ready guest (PLAN D1: 2 players); per-guest readiness before 3-4 players
-local readyFor
+local readyFor = {} -- host: addresses of the guests that asked for the full list (3-4 players: any one keeps lines flowing)
 local lastRx = -math.huge -- guest: when the host's last loot line came in
 
 -- a big container (a garage's storage can hold hundreds of stacks) does not fit one message (32 KB): its state goes as numbered pieces
@@ -91,10 +91,11 @@ local function say(line)
     out[#out + 1] = line
 end
 local partial = {} -- id -> { piece index -> text } (guest and host)
-local inbox, head = {}, 1 -- lines from the other side, worked off a few ms per frame (below)
+local inbox, head, tail = {}, 1, 0 -- lines from the other side, worked off a few ms per frame (below); tail counts: # of a table with consumed (nil) fronts is no border, it dropped queued lines under lag
+local function qlen() return os.getenv("PT_MUTATE") == "inboxholes" and #inbox or tail end -- tests only: the old length, which lost lines
 local function flush()
     if #out == 0 then return end
-    if common.netMode() == "listen" and not readyFor then out = {}; return end
+    if common.netMode() == "listen" and not next(readyFor) then out = {}; return end
     local buf, size = {}, 0
     local function send()
         if #buf == 0 then return end
@@ -134,7 +135,8 @@ local LAYOUT = os.getenv("PT_MUTATE") ~= "nolayout" -- slot by slot (ids.layout)
 local function stateOf(e)
     local c = e.get()
     if not alive(c) then return nil end
-    return (flagsOf(e) or "-") .. ";" .. (LAYOUT and ids.layout(c) or ids.encode(ids.count(c)))
+    local body = LAYOUT and ids.layout(c, true) or (not LAYOUT and ids.encode(ids.count(c)))
+    return body and ((flagsOf(e) or "-") .. ";" .. body) or nil
 end
 -- a move inside a container (same items, other slots) changes no count: the container's own slot events mark it for the next scan
 -- (PDCoopNet's events.lua hooks the same two). Our own apply fires them too; its state then equals e.last and nothing is sent.
@@ -455,7 +457,7 @@ local function scanHost()
     local function skipped(a, k) return skip[k] ~= nil and skip[k] == common.identity(a) end
     for _, a in ipairs(FindAllOf("BP_Lootable_Base_C") or {}) do
         local k = a:GetAddress()
-        if not known(a) and room() and alive(a) and not transient(a, k) and alive(a.InventoryContainer) then
+        if not known(a) and room() and ids.settled(a) and not transient(a, k) and alive(a.InventoryContainer) then
             local e = register("L" .. nextId, "L", a)
             nextId, byName[k] = nextId + 1, e.id
             e.last, e.n = stateOf(e), e.get():GetNumItems()
@@ -466,7 +468,7 @@ local function scanHost()
     -- abandoned cars: the body (B) and each part still on it (P); the guest has neither
     for _, a in ipairs(not NO2 and FindAllOf("LootableTemplate") or {}) do
         local k = a:GetAddress()
-        if not known(a) and room() and alive(a) and not skipped(a, k) and not transient(a, k) then
+        if not known(a) and room() and ids.settled(a) and not skipped(a, k) and not transient(a, k) then
             local e = register("B" .. nextId, "B", a)
             nextId, byName[k] = nextId + 1, e.id
             say(line(e))
@@ -474,7 +476,7 @@ local function scanHost()
     end
     for _, a in ipairs(not NO2 and FindAllOf("LootableTemplatePart") or {}) do
         local k = a:GetAddress()
-        if not known(a) and room() and alive(a) and not skipped(a, k) and alive(a.ItemInstance) and not transient(a, k) then
+        if not known(a) and room() and ids.settled(a) and not skipped(a, k) and alive(a.ItemInstance) and not transient(a, k) then
             local e = register("P" .. nextId, "P", a)
             nextId, byName[k] = nextId + 1, e.id
             e.last = partKey(a)
@@ -487,7 +489,7 @@ local function scanHost()
         local k = a:GetAddress()
         -- not the class templates in /Engine/Transient: the guest made real copies of them at 0,0,0 (the PC in the middle of the
         -- garage, playtest 2026-10-31)
-        if not known(a) and room() and alive(a) and not skipped(a, k) and not transient(a, k) then
+        if not known(a) and room() and ids.settled(a) and not skipped(a, k) and not transient(a, k) then
             local e = register("R" .. nextId, "R", a)
             nextId, byName[k] = nextId + 1, e.id
             say(line(e))
@@ -535,6 +537,8 @@ end
 -- the full list for a guest that asks (H), sent over several ticks like the scan; "F" ends it
 local allQueue
 local fullSentAt = -math.huge
+-- 3-4 players: the guest the last full list was for, and another guest whose H came during it (it saw only the tail: a fresh list after)
+local listFor, listNext = nil, nil
 local function sendAll()
     allQueue = {}
     for id in pairs(ents) do allQueue[#allQueue + 1] = id end
@@ -550,7 +554,10 @@ local function sendSome()
         elseif e and entityAlive(e) then say(line(e)) end
     end
     -- F only once the host has registered everything: the guest purges what the list does not hold
-    if #allQueue == 0 and hostScanned then allQueue, fullSentAt = nil, os.clock(); say("F"); log("PT|loot full list sent") end
+    if #allQueue == 0 and hostScanned then
+        allQueue, fullSentAt = nil, os.clock(); say("F"); log("PT|loot full list sent")
+        if listNext then listFor, listNext = listNext, nil; sendAll() end
+    end
 end
 
 -- guest -----------------------------------------------------------------------------------------------------------
@@ -664,7 +671,8 @@ local function onAdd(id, what, x, y, z, yaw, state)
     local e = ents[id]
     if e then return end
     local kind = id:sub(1, 1)
-    if not replica.adopt(replicas, id) then return end
+    if not replica.adopt(replicas, id) then log("PT|loot A refused %s %s (gone before it arrived)", id, tostring(what)); return end
+    M.motionBusy = true -- a pose may already wait for this entity
     local a
     if kind == "L" then
         a = claim("BP_Lootable_Base_C", x, y, z, function(o) return ids.path2(o:GetClass()) == what end)
@@ -741,7 +749,7 @@ local function scanGuest()
     end
     -- ask for the full list until one has come through to its end (F): a host that was not ready yet sent nothing. Not while
     -- lines still come in or wait in the inbox (a second list would flood the channel)
-    if not fullAt and head > #inbox and ((tickN % 6 == 0 and os.clock() - lastRx > 5) or tickN % 20 == 0) then say("H") end
+    if not fullAt and head > qlen() and ((tickN % 6 == 0 and os.clock() - lastRx > 5) or tickN % 20 == 0) then say("H") end
     -- the sweeps below destroy or report what no entity claims: only once the whole list is applied (code review 2026-10-23:
     -- with the list spread over seconds they turned unclaimed own items into drops, duplicates on the host)
     if not fullAt then return end
@@ -786,14 +794,14 @@ local function scanDrops()
                     end
                 end
                 local drop = string.format("N|%s|%.1f|%.1f|%.1f|%.1f", ids.path(a.Instance.Archetype), l.X, l.Y, l.Z, r.Yaw)
-                if net.hostSupports("drop-velocity") then
+                if DROPVEL and net.hostSupports("drop-velocity") then
                     drop = drop .. string.format("|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f", r.Pitch, r.Roll, v.X, v.Y, v.Z, av.X, av.Y, av.Z)
                 end
                 if adopt then
                     dropKey = dropKey + 1
                     pendingDrops[tostring(dropKey)] = common.lease(a)
                     drop = drop .. "|" .. dropKey
-                    if not NOITEMSTATE and net.hostSupports("drop-velocity") and net.hostSupports("item-state") then drop = drop .. "|" .. ids.spec(a.Instance) end
+                    if not NOITEMSTATE and DROPVEL and net.hostSupports("drop-velocity") and net.hostSupports("item-state") then drop = drop .. "|" .. ids.spec(a.Instance) end
                 end
                 say(drop)
                 log("PT|loot guest drop %s told the host", ids.path(a.Instance.Archetype):match("[^/]+$"))
@@ -829,6 +837,7 @@ local function acceptPoses(_, data)
     if replicas.epoch ~= epoch then
         replicas = replica.new(epoch)
         for id, e in pairs(ents) do if e.kind == "W" then replica.adopt(replicas, id) end end
+        M.motionBusy = true
     end
     for row in rows:gmatch("[^\n]+") do
         local f = {}; for v in row:gmatch("[^|]+") do f[#f + 1] = v end
@@ -837,7 +846,7 @@ local function acceptPoses(_, data)
             local n = tonumber(f[i]); if not n or n ~= n or math.abs(n) > (i == 2 and 9007199254740991 or 1e8) then valid = false end
             f[i] = n
         end
-        if valid then replica.offer(replicas, epoch, f[1], f[2], f) end
+        if valid then replica.offer(replicas, epoch, f[1], f[2], f); M.motionBusy = true end
     end
 end
 net.on("g.motion.items", acceptPoses)
@@ -846,7 +855,7 @@ net.on("g.loot.pose", acceptPoses)
 -- host: world items send rotation too; a tire can tip over without moving its centre.
 local function turned(a, b) return math.abs((a - b + 180) % 360 - 180) > 1 end
 local function scanMoves()
-    if NOFALL or not readyFor then return end
+    if NOFALL or not next(readyFor) then return end
     poseRows, poseBytes = {}, 0
     -- a resting item is read every ~5 s, a new or moving one every tick (all of them each tick held host frames, playtest 2026-10-31)
     local now = os.clock()
@@ -898,13 +907,26 @@ local function inReach(a, spots)
 end
 
 -- both: contents changed here since we last looked (the game moved items in or out)
+local CHANGES_BUDGET, passIds, passAt, wreckIds, wreckPos = 0.004, nil, 1, nil, 1
 local function scanChanges()
     local spots = tickN % 4 == 1 and playerSpots()
     -- the other parts, round robin: each one at least every ~30 s, 3 per tick (10 per tick, every 10 s, was ~0.5 s of each
     -- minute on both sides in a zone; FPS hunt 2026-11-01)
     local far, farR, farW = 3, 6, 3
     local now = os.clock()
-    for id, e in pairs(ents) do
+    -- a pass over all entities, spread over ticks: in one go it was ~550 ms a minute with 23-35 ms hitches on a rendered host
+    -- (loot time changes=557, PT|perf max 35 ms, 2026-11-12). CHANGES_BUDGET per tick; the next tick goes on where this one stopped.
+    if not passIds then
+        passIds, passAt = {}, 1
+        for id in pairs(ents) do passIds[#passIds + 1] = id end
+    end
+    local t0 = os.clock()
+    while passAt <= #passIds do
+        if os.clock() - t0 > CHANGES_BUDGET then return end
+        local id = passIds[passAt]
+        passAt = passAt + 1
+        local e = ents[id]
+        if e then
         if e.kind == "R" then
             -- a resource breaks under a player's tool: near ones every tick (the near list every 2 s), the rest round robin
             if spots and listening then e.near = entityAlive(e) and inReach(e.actor, spots) end
@@ -960,7 +982,9 @@ local function scanChanges()
                 end
             end
         end
+        end
     end
+    passIds = nil
     dirty = {} -- containers nobody tracks (the player's own hands, crafting) are not kept
 end
 
@@ -969,7 +993,8 @@ LoopInGameThreadWithDelay(100,function()
     local mode=common.netMode()
     if mode~='listen'and mode~='client'then return end
     if mode=='client'and (not fullAt or net.lifecycle()~='active')then return end
-    if mode=='listen'and not readyFor then return end
+    if mode=='listen'and not next(readyFor) then return end
+    if not next(dirty) and menuBox==nil then return end -- guest perf (loot.lua:988 in 2026-11-15 logs): nothing can match below
     for id,e in pairs(ents)do
         if (e.kind=='I'or e.kind=='L')and not e.busy and not e.pending and e.last then
             local c=e.get()
@@ -997,6 +1022,7 @@ end
 
 -- messages --------------------------------------------------------------------------------------------------------
 
+local rxA = {}
 local function handle(l, guest, pc)
     local f = {}
     for p in (l .. "|"):gmatch("([^|]*)|") do f[#f + 1] = p end
@@ -1017,18 +1043,29 @@ local function handle(l, guest, pc)
     if op == nil then
     elseif op == "H" and not guest then
         -- a list under way is not restarted by the guest asking again, nor one just finished (its H crossed our F)
-        if not allQueue and os.clock() - fullSentAt > 10 then sendAll() end
+        local who = pc and pc:GetAddress()
+        if allQueue then if who ~= listFor then listNext = who end
+        elseif os.clock() - fullSentAt > 10 or who ~= listFor then listFor = who; sendAll() end
     elseif guest and op == "A" then
+        rxA[id] = (rxA[id] or 0) + 1
         onAdd(id, f[3], tonumber(f[4]), tonumber(f[5]), tonumber(f[6]), tonumber(f[7]), f[8])
     elseif guest and op == "F" then
         -- the purge (a sweep over every lootable) runs for the first full list only
+        local nA, miss = 0, {}
+        for aid in pairs(rxA) do nA = nA + 1; if not ents[aid] then miss[#miss + 1] = aid end end
+        log("PT|loot F: got A for %d ids, %d without entity %s", nA, #miss, table.concat(miss, ","):sub(1, 200))
         if not fullAt then fullAt = os.clock(); purge() end
         net.baselineComplete("loot")
     elseif op == "S" and ents[id] then
         local layoutIntent=not guest and ents[id].kind=='P' and f[3]:find(';@',1,true)
         if layoutIntent and (not pc or not net.peerSupports(pc,'wreck-state')or not validLayout(f[3]:match(';(.*)$')))then return end
+        -- the host echoes our own state back; if we changed the container since (a take right after opening), applying the
+        -- echo would put the item back here and our newer state would never be sent: host kept it too (playpath p2, dupe)
+        local e0 = ents[id]
+        if guest and (e0.kind == 'L' or e0.kind == 'I') and f[3] == e0.last and os.getenv("PT_MUTATE") ~= "echoapply" then return end
         log("PT|loot got S %s (%s)", id, f[3]:sub(1, 80))
         local before = ents[id].n
+        if guest then ents[id].rx = f[3] end
         applyState(ents[id], f[3])
         announce(ents[id], before)
         -- the guest's change: the host applies it and the other players see it
@@ -1037,7 +1074,7 @@ local function handle(l, guest, pc)
         -- a container of the game's that the guest has not registered yet
         local name = id:match("^I:(.+)$")
         log("PT|loot got new container %s (%d bytes)", id, #f[3])
-        if name then applyState(register(id, "I", nil, name), f[3]) end
+        if name then local e = register(id, "I", nil, name); e.rx = f[3]; applyState(e, f[3]) end
     elseif op == "D" and guest then
         replica.remove(replicas, id)
         if not ents[id] then return end
@@ -1055,6 +1092,7 @@ local function handle(l, guest, pc)
             local e = ents[id]
             local p, r = { X = tonumber(f[3]), Y = tonumber(f[4]), Z = tonumber(f[5]) }, { Pitch = tonumber(f[7]) or 0, Yaw = tonumber(f[6]), Roll = tonumber(f[8]) or 0 }
             e.motion = e.motion or {}
+            M.motionBusy = true -- the per-frame guest loop below has work again
             itemMotion.push(e.motion, p, r, os.clock(), e.actor:K2_GetActorLocation(), e.actor:K2_GetActorRotation())
         end)
     elseif op == "N" and not guest then
@@ -1093,12 +1131,14 @@ local function handle(l, guest, pc)
             local e = register("W" .. nextId, "W", w)
             nextId, byName[w:GetAddress()] = nextId + 1, e.id
             e.hotUntil = os.clock() + 5
-            say("K|" .. e.id .. "|" .. key)
+            -- to the dropper only: each guest counts its own keys, another guest's same key is a different drop (3-4 players)
+            if pc then net.toGuest(pc, "g.loot.b", "K|" .. e.id .. "|" .. key) end
         end
     elseif op == "K" and guest then
         local a = common.resolve(pendingDrops[f[3]])
         pendingDrops[f[3]] = nil
         if alive(a) and not ents[id] and replica.adopt(replicas, id) then
+            M.motionBusy = true
             claimed[a:GetFullName()] = common.lease(a)
             register(id, "W", a)
             freezeItem(a)
@@ -1107,7 +1147,7 @@ local function handle(l, guest, pc)
         local e = ents[id]
         ents[id], byName[e.addr] = nil, nil
         if entityAlive(e) then e.actor:K2_DestroyActor() end
-        if e.kind == "W" then ov.post(ov.other() .. " picked up an item", "info", "pick") end
+        if e.kind == "W" then ov.post(ov.nameOf(pc) .. " picked up an item", "info", "pick") end
         say("D|" .. id)
     end
 end
@@ -1119,14 +1159,14 @@ net.on("g.loot.b", function(pc, data)
     lastRx = os.clock()
     local lease = common.lease(pc)
     for l in data:gmatch("[^\n]+") do
-        if l == "H" then readyFor = pc:GetAddress() end
-        inbox[#inbox + 1] = { line = l, lease = lease }
+        if l == "H" then readyFor[pc:GetAddress()] = true end
+        tail = qlen() + 1; inbox[tail] = { line = l, lease = lease }
     end
 end)
 local BUDGET = 0.004
 -- A container being filled (applyState's steps) goes first, a few ms a frame; the lines after it wait their turn.
 LoopInGameThreadWithDelay(16, function()
-    if head > #inbox and #filling == 0 then return end
+    if head > qlen() and #filling == 0 then return end
     local guest, t = common.netMode() == "client", os.clock()
     while os.clock() - t < BUDGET do
         local f = filling[1]
@@ -1141,7 +1181,7 @@ LoopInGameThreadWithDelay(16, function()
                 pcall(announce, f.e, f.before)
                 log("PT|loot filled %s: %d steps over %.1f s", f.e.id, #f.steps, os.clock() - f.t0)
             end
-        elseif head <= #inbox then
+        elseif head <= qlen() then
             local item = inbox[head]
             local l = item.line
             inbox[head], head = nil, head + 1
@@ -1154,12 +1194,13 @@ LoopInGameThreadWithDelay(16, function()
             break
         end
     end
-    if head > #inbox then inbox, head = {}, 1 end
+    if head > qlen() then inbox, head, tail = {}, 1, 0 end
 end)
 
 -- where the tick's time goes, one line a minute (FPS hunt 2026-11-01: ~1 s a minute on both sides in a zone)
 local spent, spentAt = {}, os.clock()
 local function timed(name, fn, ...)
+    common.crumb("loot tick " .. name) -- the crash marker names the phase (soak 20261117-154638: guest AV inside the tick)
     local t = os.clock()
     local a, b = fn(...)
     spent[name] = (spent[name] or 0) + os.clock() - t
@@ -1182,9 +1223,10 @@ local function tick()
     end
     local mode = common.netMode()
     if mode == "listen" then
-        local here = false
-        for _, pc in ipairs(net.guests()) do here = here or pc:GetAddress() == readyFor end
-        if not here then readyFor, allQueue, fullSentAt = nil, nil, -math.huge end
+        local here = {}
+        for _, pc in ipairs(net.guests()) do here[pc:GetAddress()] = true end
+        for a in pairs(readyFor) do if not here[a] then readyFor[a] = nil end end
+        if not next(readyFor) then allQueue, fullSentAt = nil, -math.huge end
         listening = #net.guests() > 0
         if not listening then return end
         -- discovery every 2 s: it took ~340 ms of each 500 ms tick in a zone (local playtest 2026-10-22); until the guest's
@@ -1221,6 +1263,9 @@ LoopInGameThreadWithDelay(50, function()
 end)
 LoopInGameThreadWithDelay(16, function()
     if common.netMode() ~= "client" then return end
+    -- nothing offered or adopted since the last pass and no item still gliding: the walk over every entity finds nothing (0.6 ms a frame on a guest)
+    if not M.motionBusy then return end
+    local busy = false
     for id, e in pairs(ents) do
         local pose = replica.take(replicas, id)
         if pose and entityAlive(e) then
@@ -1240,14 +1285,17 @@ LoopInGameThreadWithDelay(16, function()
             e.actor:K2_SetActorLocationAndRotation(p, r, false, {}, true)
             if (not m.lastReceivedAt or os.clock()-m.lastReceivedAt>1) and (#m==1 or (u>=1 and b==m[#m]))then e.motion=nil end
         end
+        if e.motion then busy = true end
     end
+    M.motionBusy = busy
 end)
 
 RegisterLoadMapPreHook(function() replicas = replica.new(nil) end)
 RegisterLoadMapPostHook(function()
-    hostScanned, fullAt, allQueue, readyFor, lastRx, fullSentAt = false, nil, nil, nil, -math.huge, -math.huge
+    hostScanned, fullAt, allQueue, readyFor, lastRx, fullSentAt, listFor, listNext = false, nil, nil, {}, -math.huge, -math.huge, nil, nil
     ents, byName, claimed, reported, out, partial, partIds, skip = {}, {}, {}, {}, {}, {}, {}, {}
-    inbox, head, cands, made = {}, 1, {}, { claimed = 0, spawned = 0 }
+    inbox, head, tail, cands, made, rxA = {}, 1, 0, {}, { claimed = 0, spawned = 0 }, {}
+    passIds, wreckIds = nil, nil
 end)
 
 LoopInGameThreadWithDelay(500, function()
@@ -1274,6 +1322,12 @@ function M.idOf(a)
     local id = n and partIds[n]
     local e = id and ents[id]
     if e and e.kind == "P" and e.name == n and entityAlive(e) and common.identity(a) == e.lease.key then return id end
+end
+-- guest: the host's last state of a container applied again (its container was rebuilt, car.lua trunkFix); the tick works off e.pending
+-- shortcut: the guest's own edits since that state are overwritten, fine right after a rebuild
+function M.reapply(id)
+    local e = ents[id]
+    if e and e.rx then e.pending, e.busy = e.rx, nil end
 end
 function M.actorOf(id)
     local e = ents[id]
@@ -1395,14 +1449,28 @@ LoopInGameThreadWithDelay(500,function()
             end
         end
     end
-    for id,e in pairs(ents)do
-        if (e.kind=='B' or e.kind=='P')and entityAlive(e)and(e.kind~='P' or alive(e.actor.ItemInstance))then
+    -- spread over ticks like scanChanges (this loop was 0.8 s a minute with 23 ms hitches, loot.lua:1375, 2026-11-12)
+    if not wreckIds then
+        wreckIds, wreckPos = {}, 1
+        for id in pairs(ents) do wreckIds[#wreckIds + 1] = id end
+    end
+    local t0 = os.clock()
+    while wreckPos <= #wreckIds and os.clock() - t0 <= CHANGES_BUDGET do
+        local id = wreckIds[wreckPos]
+        wreckPos = wreckPos + 1
+        local e = ents[id]
+        if e and (e.kind=='B' or e.kind=='P')and entityAlive(e)and(e.kind~='P' or alive(e.actor.ItemInstance))then
             local a=e.actor
             if e.pendingPartState then
                 local c=partBox(a)
                 if c and not menuShows(c)then local s=e.pendingPartState;e.pendingPartState=nil;applyState(e,s)end
             end
-            if mode=='listen' then
+            -- paint, socket and trunk rows read only when the contents row is due: read for every body and part every 500 ms they
+            -- were ~3.4 s of each minute on the host and a 30-77 ms hitch about every second (friend session 2026-11-08, loot.lua:1375)
+            local near=mode=='listen' and active and inReach(a,spots)
+            local first=mode=='listen' and active and not e.wreckAt and os.clock()<firstBudget
+            if mode=='listen' and (near or first or (active and far>0 and now-(e.wreckAt or 0)>10)) then
+                if not near and not first then far=far-1 end;e.wreckAt=now
                 if e.kind=='B' and alive(vehicle)and a:IsA(vehicle)then
                     send(id,'B',assetName(a.SelectedPaintPalette)..'|'..assetName(a.SelectedDecalPalette))
                 elseif e.kind=='P' then
@@ -1412,14 +1480,9 @@ LoopInGameThreadWithDelay(500,function()
                         local state,strength={},{};a:GetTrunkState(state);a.BP_LockedComponent:GetLockStrength(strength)
                         send(id,'T',state['Current State']..','..strength.Strength..','..(a.AnimStateOpened and '1'or '0'))
                     end
-                    local near=active and inReach(a,spots)
-                    local first=active and not e.wreckAt and os.clock()<firstBudget
-                    if near or first or (active and far>0 and now-(e.wreckAt or 0)>10)then
-                        if not near and not first then far=far-1 end;e.wreckAt=now
-                        local c=partBox(a);if c then local body=ids.layout(c);if validLayout(body)then send(id,'C',body)end end
-                    end
+                    local c=partBox(a);if c then local body=ids.layout(c);if validLayout(body)then send(id,'C',body)end end
                 end
-            elseif e.kind=='P' and e.wreckLayout and not wreckPending[id..'C']then
+            elseif mode=='client' and e.kind=='P' and e.wreckLayout and not wreckPending[id..'C']then
                 local c=partBox(a)
                 if c then local body=ids.layout(c);if body~=e.wreckLayout then
                     e.wreckLayout=body;net.toHost('g.loot.b','S|'..id..'|'..partState(a,true))
@@ -1427,5 +1490,6 @@ LoopInGameThreadWithDelay(500,function()
             end
         end
     end
+    if wreckPos > #wreckIds then wreckIds = nil end
 end)
 return M

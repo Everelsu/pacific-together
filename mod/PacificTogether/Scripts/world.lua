@@ -41,6 +41,8 @@ local REPLICATED = { "BP_Base_Hazard_C", "BP_ZoneStorm_Base_C", "BP_LevelTransit
 local BOONS = {
     BP_Boon_Healer_C = { power = "HealingPowerRemaining", stop = "EndHeal", depleted = "OnRunOutOfJuice" },
     BP_Boon_Charging_C = { power = "ChargePowerRemaining", stop = "EndCharge", depleted = "PowerDrainedCompletely" },
+    -- the frame shelter that repairs the car (BP_Boon_Shelter_Base: a box overlap, no OutOfJuice flag); the Battery shelters are not covered
+    BP_Boon_Frame_Shelter_Health_C = { power = "HealingPowerRemaining", stop = "EndShelterAbility", sphere = "ActivateShelterOverlap", nojuice = true },
 }
 if M.mutate == "noboons" then BOONS = {} end
 for class in pairs(BOONS) do REPLICATED[#REPLICATED + 1] = class end
@@ -116,7 +118,7 @@ local function snapshot()
     for class, b in pairs(BOONS) do
         each(class, function(o)
             local l = o:K2_GetActorLocation()
-            add("boon", table.concat({ class, f(l.X), f(l.Y), f(l.Z), f(o[b.power]), tostring(o.OutOfJuice) }, "|"))
+            add("boon", table.concat({ class, f(l.X), f(l.Y), f(l.Z), f(o[b.power]), b.nojuice and "false" or tostring(o.OutOfJuice) }, "|"))
         end)
     end
     return table.concat(L, "\n")
@@ -129,8 +131,8 @@ end
 --   nights  time runs at 0.6x at night and 1.8x by day (0 = midnight, 0.3 dawn, 0.68 sunset), and a map that loads in daylight
 --           starts late in the afternoon
 --   storms  one of the game's weather events every 5-9 min (they replace each other)
--- Mutation nospooky: off.
-local SPOOKY = M.mutate ~= "nospooky"
+-- Mutation nospooky: off. The host switches it in the F9 menu (8), e.g. to compare FPS in the game's own weather (owner 2026-11-14).
+M.coopWeather = M.mutate ~= "nospooky"
 local GLOOM_ID, FLOOR = "PTCoopGloom", { [2] = 0.3, [3] = 0.45, [4] = 0.45, [5] = 0.3 } -- OV index: rain, fog, wind, darkness
 local EVENTS = { "Storm", "Storm", "Rain Heavy", "Rain Heavy", "Dark Heavy", "Fog Medium" }
 local spooky = { on = false }
@@ -182,9 +184,34 @@ local function spookyOff()
     spooky = { on = false }
 end
 
+-- F9 (8), host: the co-op weather off gives the game's own weather back at midday; on brings the gloom and long nights back
+function M.toggleWeather()
+    M.coopWeather = not M.coopWeather
+    if not M.coopWeather then
+        try("coopweather", spookyOff)
+        local tod = first("BP_ToDManager_C")
+        if tod then pcall(tod["Set Current Time Of Day"], tod, 0.45) end -- 0 midnight, 0.3 dawn, 0.68 sunset (the guest follows)
+    end
+    log("PT|world co-op weather %s (F9)", M.coopWeather and "on" or "off")
+    return "Co-op weather: " .. (M.coopWeather and "on (darker, storms, long nights)" or "off (the game's own weather, midday)")
+end
+
+-- An acid thrower's glob lands within a second or two: replicate it as it begins play, not at the next 1 s sweep (the guest saw the
+-- puddles late or not at all, friend playtest 2026-11-15). Mutation noglobhook: the sweep only.
+local GLOB = "/Game/Gameplay/Hazards/AcidGlob/BP_Hazard_AcidGlob.BP_Hazard_AcidGlob_C"
+local globHooked = false
+local function hookGlob()
+    if globHooked or M.mutate == "noglobhook" then return end
+    if not StaticFindObject(GLOB):IsValid() then pcall(LoadAsset, GLOB) end
+    globHooked = pcall(RegisterHook, GLOB .. ":ReceiveBeginPlay", function(self)
+        if safety.active() and not safety.guest() then pcall(common.replicateActor, self:get()) end
+    end)
+end
+
 local function hostTick()
+    try("globhook", hookGlob)
     replicate()
-    if SPOOKY then try("coopweather", spookyTick) end
+    if M.coopWeather then try("coopweather", spookyTick) end
     local data = snapshot()
     net.toGuests("g.world.state", data)
 end
@@ -207,9 +234,10 @@ end
 local function split(s) local t = {} for x in (s .. "|"):gmatch("(.-)|") do t[#t + 1] = x end return t end
 
 local function passiveBoon(o, b)
-    if o.Sphere1:GetGenerateOverlapEvents() then
-        o.Sphere1:SetGenerateOverlapEvents(false)
-        o[b.stop](o, false) -- also stops a timer started before the first host snapshot
+    local area = o[b.sphere or "Sphere1"]
+    if area:GetGenerateOverlapEvents() then
+        area:SetGenerateOverlapEvents(false)
+        if b.sphere then pcall(o[b.stop], o) else o[b.stop](o, false) end -- also stops a timer started before the first host snapshot
     end
     o:SetActorTickEnabled(false)
 end
@@ -236,8 +264,9 @@ local function applyBoons(lines)
                 passiveBoon(best, b)
                 best[b.power] = power
                 local depleted = v[6] == "true"
-                if depleted and not best.OutOfJuice then best[b.depleted](best) end
-                best.OutOfJuice = depleted
+                if b.nojuice then depleted = false
+                elseif depleted and not best.OutOfJuice then best[b.depleted](best) end
+                if not b.nojuice then best.OutOfJuice = depleted end
             end
         end
     end
@@ -431,13 +460,29 @@ local function moved(a, b) return math.abs(a.X - b.X) + math.abs(a.Y - b.Y) + ma
 local sent, beat = {}, 0
 -- host: the hazard list is refetched every 5 s (and on a map load), the 4 Hz position pass only checks the kept objects
 local hazards, hazardsAt = {}, -99
-RegisterLoadMapPreHook(function() hazardsAt = -99 end)
-local function eachHazard(fn)
+local still, seen = {}, {} -- per hazard name, kept across refetches: since when it has stood still, where it was last checked
+RegisterLoadMapPreHook(function() hazardsAt, still, seen = -99, {}, {} end)
+-- host perf (world.lua:455 = 11 ms a call in the 2026-11-15 expedition): names and the world-item filter are read once per refetch,
+-- and a hazard that has not moved for 10 s is only checked on the 2 s full pass (beat % 8 == 0)
+local function eachHazard(fn, full)
     if os.clock() - hazardsAt > 5 then
         hazards, hazardsAt = {}, os.clock()
-        each("BP_Base_Hazard_C", function(o) hazards[#hazards + 1] = o end)
+        each("BP_Base_Hazard_C", function(o)
+            if not (WI:IsValid() and o:IsA(WI)) then hazards[#hazards + 1] = { o = o, n = o:GetFName():ToString() } end
+        end)
     end
-    for _, o in ipairs(hazards) do if o:IsValid() then fn(o) end end
+    local now = os.clock()
+    for _, h in ipairs(hazards) do
+        local n = h.n
+        if h.o:IsValid() and (full or not still[n] or now - still[n] < 10 or M.mutate == "nohazardidle") then
+            local l, c = fn(h.o, n) -- its location and its floating core's (a grabber's core moves inside a still actor)
+            local p = seen[n]
+            if l then
+                if p and not moved(p, l) and not (c and (not p.c or moved(p.c, c))) then still[n] = still[n] or now else still[n] = nil end
+                seen[n] = { X = l.X, Y = l.Y, Z = l.Z, c = c and { X = c.X, Y = c.Y, Z = c.Z } }
+            end
+        end
+    end
 end
 LoopInGameThreadWithDelay(250, function()
     if not M.enabled or not safety.active() or safety.guest() then return end
@@ -445,9 +490,8 @@ LoopInGameThreadWithDelay(250, function()
     if beat % 8 == 0 then sent = {} end -- everything again every 2 s (a late guest, a copy that drifted)
     try("pos", function()
         local L = {}
-        eachHazard(function(o)
-            if WI:IsValid() and o:IsA(WI) then return end
-            local n, l = o:GetFName():ToString(), o:K2_GetActorLocation()
+        eachHazard(function(o, n)
+            local l = o:K2_GetActorLocation()
             local c = core(o)
             c = c and c:K2_GetComponentLocation()
             local p = sent[n]
@@ -456,7 +500,8 @@ LoopInGameThreadWithDelay(250, function()
                 L[#L + 1] = string.format("%s\t%.1f\t%.1f\t%.1f", n, l.X, l.Y, l.Z)
                     .. (c and string.format("\t%.1f\t%.1f\t%.1f", c.X, c.Y, c.Z) or "")
             end
-        end)
+            return l, c
+        end, beat % 8 == 0)
         if #L > 0 then net.toGuests("g.world.pos", table.concat(L, "\n")) end
     end)
 end)
@@ -477,7 +522,8 @@ net.on("g.world.pos", function(_, data)
             local l = at[o:GetFName():ToString()]
             if not l then return end
             o:K2_SetActorLocation(l, false, {}, true)
-            local c = l.c and core(o)
+            local am = package.loaded.anommove -- anommove.lua places grabber cores (and their physics) itself
+            local c = l.c and not (am and am.enabled) and core(o)
             if c then c:K2_SetWorldLocation(l.c, false, {}, true) end
         end)
     end)

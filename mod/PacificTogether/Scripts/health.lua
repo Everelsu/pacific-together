@@ -12,6 +12,7 @@ local log = common.log
 
 -- test mutation (docs/TESTING.md): the feature off, like PT_STATUS this is read only by test runs
 local OFF = os.getenv("PT_MUTATE") == "nohealth"
+local SLOW = os.getenv("PT_MUTATE") == "slowdeath" -- the old threshold (1.01): a guest regenerating from the minimum is not detected
 
 local M = { DEAD_MS = 3000, FALLBACK_MS = 8000, STALE = 8 }
 
@@ -24,13 +25,14 @@ local function health()
     return valid(h) and h or nil
 end
 
--- the other player's last report
-local other, lastSent, lastAt, clamped = nil, "", 0, false
+-- the other players' last reports: PlayerState.PlayerId -> { pct, t }
+local others, lastSent, lastAt, clamped = {}, "", 0, false
 
 function M.pct(cur, max) return cur <= 1.01 and 0 or math.floor(cur / max * 100 + 0.5) end
 
--- "70%" for the name tag, nil when we have no fresh report
-function M.label()
+-- "70%" for the name tag of the player with that PlayerId, nil when we have no fresh report
+function M.label(id)
+    local other = others[id]
     return other and os.time() - other.t <= M.STALE and (other.pct .. "%") or nil
 end
 
@@ -46,6 +48,7 @@ if OFF then return M end
 local dying = false
 local loadedAt = 0 -- os.clock() of the last map load
 local seenAlive = false -- health above 1 seen in this level: a fresh level starts at the minimum until the game fills it, that is no death
+local lethal = false -- the minimum was reached while alive and health has not been healed since
 
 local function revive()
     if not dying then return end
@@ -129,6 +132,12 @@ end
 net.on("g.health.respawn", function(pc)
     local g, a = pc.Pawn, anchor()
     if not (valid(g) and valid(a)) then log("PT|error health respawn: no guest pawn or anchor"); return end
+    -- a move on a seated (attached) guest left it attached at the car's centre: the driver's seat (friend session 2026-11-08)
+    if valid(g:GetAttachParentActor()) then
+        log("PT|health respawn guest stays seated")
+        net.toGuest(pc, "g.health.revive", "")
+        return
+    end
     local l, r = a:K2_GetActorLocation(), a:GetActorRightVector()
     local placed = false
     for _, d in ipairs({ 350, -350, 600, -600 }) do
@@ -140,9 +149,9 @@ net.on("g.health.respawn", function(pc)
     net.toGuest(pc, "g.health.revive", "")
 end)
 
-net.on("g.health.hp", function(_, data)
+net.share("g.health.hp", function(_, data, from)
     local c, m = data:match("^([%d.]+),([%d.]+)$")
-    if c then other = { pct = M.pct(tonumber(c), tonumber(m)), t = os.time() } end
+    if c then others[from] = { pct = M.pct(tonumber(c), tonumber(m)), t = os.time() } end
 end)
 
 -- every 500 ms ---------------------------------------------------------------------------------------------------------
@@ -151,7 +160,7 @@ local function tick()
     if not killHooked and valid(FindFirstOf("BP_MainCharacterManager_C")) then hookKill() end
     local h = health()
     if not safety.active() then
-        if other or dying then other, dying, lastSent = nil, false, "" end
+        if next(others) or dying then others, dying, lastSent = {}, false, "" end
         if clamped and h then h.Minimum, clamped = 0, false end -- left the session: single player dies as the game does
         return
     end
@@ -163,22 +172,26 @@ local function tick()
         -- the grace runs from the end of the host's transition: the guest waits for the host's go up to a minute after its load,
         -- and the game drops health to the minimum at the release (false death on every zone arrival, playtest 2026-11-01)
         local tr = package.loaded["transition"]
-        if tr and tr.state().phase then loadedAt, seenAlive = os.clock(), false end
+        if tr and tr.state().phase then loadedAt, seenAlive, lethal = os.clock(), false, false end
         if cur > 1.01 then seenAlive = true end
         -- a level loads its health over the first seconds (seen: 100 then the minimum 0.5 s after arrival): no death then
-        if not dying and seenAlive and os.clock() - loadedAt > 8 and cur <= 1.01 then die(h, nil, "health at minimum") end
+        -- the game regenerates a guest hit to the minimum at once (1.0, 1.1 ... 1.5 for ~10 s), so "<= 1.01" at the grace end
+        -- missed the death (up to 80 s, playerhealth 2026-11-18, hosthurt). Latch the hit itself: exactly the minimum while alive.
+        -- A living guest at 2-3% never touched the minimum and is not dead; a heal above 5% clears the latch.
+        if seenAlive and cur <= 1.01 then lethal = true elseif cur > 5 then lethal = false end
+        if not dying and os.clock() - loadedAt > 8 and (SLOW and cur <= 1.01 and seenAlive or (not SLOW and lethal and cur <= 5)) then die(h, nil, "health at minimum") end
     end
     -- on change, else every 2 s so a late joiner and a missed message catch up
     local msg = string.format("%.1f,%.1f", cur, max)
     if msg ~= lastSent or os.time() - lastAt >= 2 then
         lastSent, lastAt = msg, os.time()
-        if safety.guest() then net.toHost("g.health.hp", msg) else net.toGuests("g.health.hp", msg) end
+        net.send("g.health.hp", msg)
     end
 end
 
 -- a map change frees the objects we hold
 RegisterLoadMapPreHook(function() manager, seenAlive = nil, false end)
-RegisterLoadMapPostHook(function() loadedAt = os.clock() end)
+RegisterLoadMapPostHook(function() loadedAt, lethal = os.clock(), false end)
 
 LoopInGameThreadWithDelay(500, function()
     local ok, err = pcall(tick)

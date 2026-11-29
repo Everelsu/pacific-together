@@ -12,7 +12,7 @@ assert(type(PTNative_MsgReset) == "function", "PacificTogetherNative is outdated
 local M = {}
 local handlers = {}
 -- Extensions ride the author's PT1/PT1A contract, only after both peers opt in.
-local offered = "native-passenger,motion,item-tint,item-light,world-clock,item-clock,cosmetic-motion,antenna-motion,car-motion,door-motion,named-storage,foliage,foliage-state,wreck-state,drop-velocity,item-state,intents,heap,heap-lid" .. (PTNative_TunnelMotionSend and ",datagrams" or "")
+local offered = "motion,item-tint,item-light,world-clock,item-clock,cosmetic-motion,antenna-motion,car-motion,door-motion,named-storage,foliage,foliage-state,foliage-impulse,wreck-state,drop-velocity,item-state,intents,heap,heap-lid" .. (PTNative_TunnelMotionSend and ",datagrams" or "")
 if os.getenv("PT_MUTATE")=="noitemlight" then offered=offered:gsub(",item%-light","") end
 if os.getenv("PT_MUTATE")=="noantennamotion" then offered=offered:gsub(",antenna%-motion","") end
 if os.getenv("PT_MUTATE")=="noworldclock" then offered=offered:gsub(",world%-clock","") end
@@ -22,6 +22,7 @@ if os.getenv("PT_MUTATE")=="nocarmotion" then offered=offered:gsub(",car%-motion
 if os.getenv("PT_MUTATE")=="nodoormotion" then offered=offered:gsub(",door%-motion","") end
 -- The simulated guest chassis fights pose correction; retain it only as a failing test control.
 if os.getenv("PT_MUTATE") == "physicalcar" then offered = offered .. ",physical-car" end
+if os.getenv("PT_MUTATE") ~= "noguestauth" then offered = offered .. ",guest-auth" end -- guestauth.lua: the guest at the wheel simulates the car
 if PTNative_MusicFinish then offered = offered .. ",music-files" end
 local hostFeatures, hostEpoch, hostTicket, serial, baselineComplete = {}, nil, nil, 0, false
 local held = {} -- guest intents waiting for the baseline (M.toHost)
@@ -43,8 +44,12 @@ end
 local function protected(kind)
     return kind == "g.heap.intent" or kind:find("^g%.parts%.") or kind == "g.rescue.do" or kind == "g.story.task"
         or kind:find("^g%.act%.") or kind:find("^g%.st%.") or kind == "g.loot.b" or kind == "g.swap.set"
-        or kind == "g.garage.btn" or kind == "g.garage.charge" or kind == "g.car.ctl"
-        or kind == "g.vis.keypad" or kind == "g.car.enter" or kind == "g.car.exit" or kind == "g.car.door"
+        or kind == "g.garage.btn" or kind == "g.garage.charge" or kind == "g.car.ctl" or kind == "g.car.drive"
+        or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.enter" or kind == "g.car.exit" or kind == "g.car.door" or kind == "g.doc.hp"
+end
+-- seat intents only need the car itself: they do not wait for the loot/world baseline (a guest leaving the car after a junction waited ~10-40 s)
+local function carSeat(kind)
+    return (kind == "g.car.enter" or kind == "g.car.exit" or kind == "g.car.door") and os.getenv("PT_MUTATE") ~= "carintentwait"
 end
 local function permitted(pc, kind, data)
     if common.netMode() ~= "listen" or not protected(kind) then return true end
@@ -59,6 +64,51 @@ RegisterLoadMapPreHook(function()
 end)
 
 function M.on(kind, fn) handlers[kind] = fn end
+
+-- 3-4 players (D1). Guests talk only to the host. Player messages, handlers fn(pc, data, from), from = the sending player's
+-- PlayerState.PlayerId (on the host taken from the connection, so a guest cannot speak for another):
+--   M.share(kind, fn[, event]) + M.send(kind, data): a player's own state for everyone (held tool, health, map marker). The host
+--     forwards a guest's copy to the other guests and keeps each player's last one for a guest that joins later (not for an event).
+--   M.target(kind, fn) + M.sendTo(id, kind, data): for one player (heal). A guest sends "<to>|<data>"; the host takes or forwards it.
+-- Guests always get "<from>|<data>".
+local shared, targeted, sharedSeen, lastShared = {}, {}, {}, {}
+RegisterLoadMapPreHook(function() sharedSeen, lastShared = {}, {} end)
+function M.share(kind, fn, event) shared[kind], handlers[kind] = event and "event" or "state", fn end
+function M.target(kind, fn) targeted[kind], handlers[kind] = true, fn end
+function M.idOf(x) -- a controller or a character
+    local ps = x and x:IsValid() and x.PlayerState
+    return ps and ps:IsValid() and ps.PlayerId or -1
+end
+function M.myId() return M.idOf(UEHelpers.GetPlayerController()) end
+function M.pcOf(id) for _, g in ipairs(M.guests()) do if M.idOf(g) == id then return g end end end -- host: that guest's controller
+local function remember(kind, from, data)
+    if shared[kind] ~= "state" then return end
+    lastShared[kind] = lastShared[kind] or {}
+    lastShared[kind][from] = data
+end
+function M.send(kind, data)
+    data = data or ""
+    if common.netMode() == "client" then return M.toHost(kind, data) end
+    local me = M.myId()
+    remember(kind, me, data)
+    return M.toGuests(kind, me .. "|" .. data)
+end
+function M.sendTo(id, kind, data)
+    data = data or ""
+    if common.netMode() == "client" then return M.toHost(kind, id .. "|" .. data) end
+    local to = M.pcOf(id)
+    return to ~= nil and M.toGuest(to, kind, M.myId() .. "|" .. data)
+end
+-- host: a guest that just became active gets the other players' last state
+local function replayShared(pc)
+    local here, mine = { [M.myId()] = true }, M.idOf(pc)
+    for _, g in ipairs(M.guests()) do here[M.idOf(g)] = true end
+    for kind, byId in pairs(lastShared) do
+        for from, data in pairs(byId) do
+            if here[from] and from ~= mine then M.toGuest(pc, kind, from .. "|" .. data) end
+        end
+    end
+end
 M.heardAt = {} -- kind -> os.clock() when its last message was handled
 
 local function localPC()
@@ -75,7 +125,8 @@ RegisterLoadMapPreHook(function()
     if os.getenv("PT_MUTATE") ~= "nomessageepoch" then PTNative_MsgReset() end
 end)
 local function controllers(fresh)
-    if fresh or os.clock() - pcsAt > 0.1 then pcs, pcsAt = FindAllOf("PlayerController") or {}, os.clock() end
+    -- 500 ms (100 ms was still ~640 lookups a minute, rendered host 2026-11-12); every user checks IsValid, a sender not in it looks again
+    if fresh or os.clock() - pcsAt > 0.5 then pcs, pcsAt = FindAllOf("PlayerController") or {}, os.clock() end
     return pcs
 end
 
@@ -100,7 +151,7 @@ function M.toHost(kind, data)
     if protected(kind) and M.hostSupports("intents") then
         -- the host drops intents until our baseline (~40 s after a zone join): a scrap, pickup or trunk take in that window was
         -- lost (lootcar/lootsync2 2026-11-07). They wait here and go out right after g.net.baseline, in order.
-        if not baselineComplete and not (kind == "g.loot.b" and data == "H") then
+        if not baselineComplete and not (kind == "g.loot.b" and data == "H") and not (carSeat(kind) and baselineParts.car) then
             if #held < 2000 then held[#held + 1] = { kind, data } end
             return true
         end
@@ -220,6 +271,7 @@ M.on("g.net.ready", function(pc)
         drain(f)
         if f.baselineApplied or (require("session").guestInfo(pc) or {}).caps ~= "mv" then
             f.baseline = true
+            replayShared(pc)
             if M.ready then pcall(M.ready, pc) end
         end
     end
@@ -251,7 +303,7 @@ M.on("g.net.intent", function(pc, data)
         or not protected(kind) or not handlers[kind] or not pc.Pawn:IsValid()
         or ticket ~= peer.ticket or not common.resolve(peer.pawnLease)
         or common.identity(pc.Pawn) ~= peer.pawnLease.key
-        or (not flowFor(pc).baseline and not (kind == "g.loot.b" and payload == "H"))
+        or (not flowFor(pc).baseline and not (kind == "g.loot.b" and payload == "H") and not (carSeat(kind) and flowFor(pc).ready))
         or not require("session").guestInfo(pc) then return end
     peer.serial = n -- Consume before calling: an exception must not replay a partly applied action.
     handlers[kind](pc, payload)
@@ -283,6 +335,7 @@ M.on("g.net.baseline", function(pc, data)
     if f.ready and not f.baseline then
         f.baseline = true
         log("PT|net baseline applied after %.1f s", os.clock() - f.at)
+        replayShared(pc)
         if M.ready then M.ready(pc) end
     end
 end)
@@ -319,6 +372,7 @@ if os.getenv("PT_SCENARIO") then
             return
         end
         local kind, payload = data:match("^([^|]+)|(.*)$")
+        if kind and M.testTap then pcall(M.testTap, kind, payload) end -- guestauth.lua: the bot's drive keys are also the guest's own
         if kind and kind:sub(1, 2) == "g." then M.toHost(kind, payload) end
     end
     M.on("g.net.testintent", function(_, data) testIntent(data, 0) end)
@@ -374,8 +428,31 @@ local function dispatch()
         if not fn then
             log("PT|error net no handler for %s", kind)
         elseif pc and permitted(pc, kind, data) then
+            common.crumb("net " .. kind)
             local t0 = os.clock()
-            local ok, err = pcall(fn, pc, data)
+            local from, mine = nil, true
+            if shared[kind] or targeted[kind] then
+                local id, rest = data:match("^(%-?%d+)|(.*)$")
+                if common.netMode() == "client" then
+                    from, data = tonumber(id) or -1, rest or ""
+                elseif shared[kind] then
+                    from = M.idOf(pc)
+                    remember(kind, from, data)
+                    local addr = pc:GetAddress()
+                    for _, g in ipairs(M.guests()) do if g:GetAddress() ~= addr then M.toGuest(g, kind, from .. "|" .. data) end end
+                else -- targeted: ours, or forwarded with the sender's id
+                    from, data = M.idOf(pc), rest or ""
+                    if tonumber(id) ~= M.myId() then
+                        mine = false
+                        local to = M.pcOf(tonumber(id))
+                        if to then M.toGuest(to, kind, from .. "|" .. data) end
+                    end
+                end
+                local seen = kind .. "@" .. tostring(from) -- once per sender and map: which players' state reaches us
+                if not sharedSeen[seen] then sharedSeen[seen] = true; log("PT|net shared %s from %s", kind, tostring(from)) end
+            end
+            local ok, err = true, nil
+            if mine then ok, err = pcall(fn, pc, data, from) end
             if not ok then log("PT|error net %s %s", kind, tostring(err)) end
             M.heardAt[kind] = os.clock()
             -- which handler holds the frame (playtest 2026-10-24: this loop took 0.7-2.2 s at a time on both sides)

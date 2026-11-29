@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Scenario,
     [string]$Root = "C:\PacificTogetherTest",
-    [ValidateSet(0, 1, 2)][int]$Clients = 0,
+    [ValidateSet(0, 1, 2, 3, 4)][int]$Clients = 0, # 3-4: extra guests client3, client4 (role client; tools\setup-test.ps1 -Extra)
     [int]$Seconds = 0,
     [string]$Mutate = "",
     [switch]$KeepOpen,
@@ -21,10 +21,39 @@ param(
 $ErrorActionPreference = "Stop"
 $Repo = (Resolve-Path "$PSScriptRoot\..").Path
 $BinRel = "PenDriverPro\Binaries\Win64"
-$Defaults = @{ boot = @(2, 150); listen = @(2, 330); dump = @(1, 600); travel = @(2, 1500); zonejoin = @(2, 420); guestsave = @(2, 1200); body = @(2, 420); fixtureload = @(1, 300); session = @(2, 1500); sessionmismatch = @(2, 420); sessionsolo = @(1, 600); sessionrejoin = @(2, 900); safety = @(2, 600); x2garage = @(2, 420); x2zone = @(2, 420); sessionabrupt = @(2, 900); sessionabruptzone = @(2, 900); sessiontravel = @(2, 1500); safetysaves = @(2, 900); carenter = @(2, 1200); reload = @(2, 900); channel = @(2, 600); playerhealth = @(2, 900); worldsync = @(2, 600); weathersync = @(2, 600); anchordup = @(2, 600); carsync = @(2, 900); lootsync = @(2, 900); backpacksync = @(2, 1500); guestact = @(2, 900); lootsync2 = @(2, 900); storysync = @(2, 900); anomalies = @(2, 900); progsync = @(2, 900); overlay = @(2, 900); playpath = @(2, 1500); anomalies2 = @(2, 1200); pausemenu = @(2, 1200); garagesync = @(2, 900); lootcar = @(2, 1200); dropfall = @(2, 900); guestdeath = @(2, 900); guestcraft = @(2, 1500); carexit = @(2, 1200); carsit = @(2, 1200); arckey = @(2, 1200); runloop = @(2, 1800); guestparts = @(2, 1800); carfeel = @(2, 1200); guestswap = @(2, 900); anomalies3 = @(2, 1500); storyprog = @(2, 1200); mapmark = @(2, 1200); ping = @(2, 900); steamsession = @(2, 900); steamplayhost = @(1, 1800); steamplayguest = @(1, 1800); upgrades = @(2, 1500); stations = @(2, 1500); hands = @(2, 900); visual = @(2, 1200); visualgarage = @(2, 900); carrelevant = @(2, 900); netflow = @(2, 900); zoneexit = @(2, 1200); zonespawn = @(2, 1200); guestui = @(2, 1200); worlddoors = @(2, 900); worldzone = @(2, 1200); radiation = @(2, 900); wheelflat = @(2, 900); portals = @(2, 900); pausehost = @(2, 1200); anomtesla = @(2, 1200); survivor = @(2, 600); transition = @(2, 1200); arcui = @(2, 900); radio = @(2, 900); bigjoin = @(2, 600); frames = @(2, 600); desync = @(2, 600); netspeed = @(2, 600); cutscene = @(2, 1200); carcrash = @(2, 900); carseat = @(2, 900); storagelayout = @(2, 900); doubledoor = @(2, 900); guestctl = @(2, 900); q01anchor = @(2, 900); sharedworld = @(2, 900); rescue = @(2, 900); keypad = @(2, 900) }
+$Defaults = @{ boot = @(2, 150); listen = @(2, 330); dump = @(1, 600); travel = @(2, 1500); zonejoin = @(2, 420); guestsave = @(2, 1200); body = @(2, 420); fixtureload = @(1, 300); session = @(2, 1500); sessionmismatch = @(2, 420); sessionsolo = @(1, 600); sessionrejoin = @(2, 900); safety = @(2, 600); x2garage = @(2, 420); x2zone = @(2, 420); sessionabrupt = @(2, 900); sessionabruptzone = @(2, 900); sessiontravel = @(2, 1500); safetysaves = @(2, 900); carenter = @(2, 1200); reload = @(2, 900); channel = @(2, 600); playerhealth = @(2, 900); worldsync = @(2, 600); weathersync = @(2, 600); anchordup = @(2, 600); carsync = @(2, 900); lootsync = @(2, 900); backpacksync = @(2, 1500); guestact = @(2, 900); lootsync2 = @(2, 900); storysync = @(2, 900); anomalies = @(2, 900); progsync = @(2, 900); overlay = @(2, 900); playpath = @(2, 1500); anomalies2 = @(2, 1200); pausemenu = @(2, 1200); garagesync = @(2, 900); lootcar = @(2, 1200); dropfall = @(2, 900); guestdeath = @(2, 900); guestcraft = @(2, 1500); carexit = @(2, 1200); carsit = @(2, 1200); arckey = @(2, 1200); runloop = @(2, 1800); guestparts = @(2, 1800); carfeel = @(2, 1200); guestswap = @(2, 900); anomalies3 = @(2, 1500); storyprog = @(2, 1200); storytask = @(2, 900); mapmark = @(2, 1200); ping = @(2, 900); steamsession = @(2, 900); steamplayhost = @(1, 1800); steamplayguest = @(1, 1800); upgrades = @(2, 1500); stations = @(2, 1500); hands = @(2, 900); visual = @(2, 1200); visualgarage = @(2, 900); carrelevant = @(2, 900); netflow = @(2, 900); zoneexit = @(2, 1200); zonespawn = @(2, 1200); guestui = @(2, 1200); worlddoors = @(2, 900); worldzone = @(2, 1200); radiation = @(2, 900); wheelflat = @(2, 900); portals = @(2, 900); pausehost = @(2, 1200); anomtesla = @(2, 1200); survivor = @(2, 600); transition = @(2, 1200); arcui = @(2, 900); radio = @(2, 900); bigjoin = @(2, 600); frames = @(2, 600); desync = @(2, 600); netspeed = @(2, 600); cutscene = @(2, 1200); carcrash = @(2, 900); carseat = @(2, 900); storagelayout = @(2, 900); doubledoor = @(2, 900); guestctl = @(2, 900); q01anchor = @(2, 900); sharedworld = @(2, 900); rescue = @(2, 900); keypad = @(2, 900); guestdrive = @(2, 900); healhint = @(2, 900); perfauto = @(1, 600); hudmap = @(2, 900); anommove = @(2, 1500); anomcarry = @(2, 1500); anomthrow = @(2, 1500); smhost = @(2, 1500); anomvis = @(2, 1500) }
 # M2: in these scenarios the shipping mod's guest joins by itself (PT_JOIN), the test mod never runs `open`
-$AutoJoin = @("repl", "session", "sessionlook", "sessionprobe", "sessionrejoin", "sessionabrupt", "sessionabruptzone", "sessiontravel", "carenter", "reload", "channel", "playerhealth", "worldsync", "weathersync", "anchordup", "carsync", "lootsync", "backpacksync", "guestact", "lootsync2", "storysync", "anomalies", "progsync", "overlay", "playpath", "anomalies2", "pausemenu", "garagesync", "guestparts", "lootcar", "dropfall", "guestdeath", "guestcraft", "carexit", "carsit", "arckey", "runloop", "carfeel", "guestswap", "anomalies3", "storyprog", "mapmark", "ping", "upgrades", "stations", "hands", "visual", "visualgarage", "carrelevant", "netflow", "zoneexit", "zonespawn", "guestui", "worlddoors", "worldzone", "radiation", "wheelflat", "portals", "pausehost", "anomtesla", "transition", "arcui", "radio", "bigjoin", "frames", "desync", "netspeed", "cutscene", "carcrash", "carseat", "storagelayout", "doubledoor", "guestctl", "q01anchor", "sharedworld", "rescue", "keypad")
+$AutoJoin = @("repl", "session", "sessionlook", "sessionprobe", "sessionrejoin", "sessionabrupt", "sessionabruptzone", "sessiontravel", "carenter", "reload", "channel", "playerhealth", "worldsync", "weathersync", "anchordup", "carsync", "lootsync", "backpacksync", "guestact", "lootsync2", "storysync", "anomalies", "progsync", "overlay", "playpath", "anomalies2", "pausemenu", "garagesync", "guestparts", "lootcar", "dropfall", "guestdeath", "guestcraft", "carexit", "carsit", "arckey", "runloop", "carfeel", "guestswap", "anomalies3", "storyprog", "storytask", "mapmark", "ping", "upgrades", "stations", "hands", "visual", "visualgarage", "carrelevant", "netflow", "zoneexit", "zonespawn", "guestui", "worlddoors", "worldzone", "radiation", "wheelflat", "portals", "pausehost", "anomtesla", "transition", "arcui", "radio", "bigjoin", "frames", "desync", "netspeed", "cutscene", "carcrash", "carseat", "storagelayout", "doubledoor", "guestctl", "q01anchor", "sharedworld", "rescue", "keypad", "guestdrive", "healhint", "hudmap", "anommove", "anomcarry", "anomthrow", "smhost", "anomvis")
+$Defaults.guestauth = @(2, 900)
+$Defaults.routemap = @(2, 900)
+$AutoJoin += "routemap"
+$Defaults.anomwake = @(2, 1500)
+$AutoJoin += "anomwake"
+$Defaults.anomhit = @(2, 1200)
+$AutoJoin += "anomhit"
+$Defaults.anomwake2 = @(2, 1500)
+$AutoJoin += "anomwake2"
+$Defaults.anomtable = @(2, 3600)
+$Defaults.hosthurt = @(2, 1000)
+$AutoJoin += "anomtable"
+$AutoJoin += "hosthurt"
+$Defaults.craftcrash = @(2, 1200)
+$AutoJoin += "craftcrash"
+$Defaults.perfzone = @(2, 700)
+$AutoJoin += "perfzone"
+$Defaults.guestjunction = @(2, 900)
+$Defaults.guestexitmove = @(2, 900)
+$AutoJoin += "guestjunction", "guestexitmove"
+$AutoJoin += "guestauth"
+$Defaults.guestvisual = @(2, 900)
+$AutoJoin += "guestvisual"
+$Defaults.guestgarage = @(2, 600)
+$AutoJoin += "guestgarage"
+$Defaults.detailing = @(2, 900)
+$AutoJoin += "detailing"
 $Defaults.boons = @(2, 600)
+$Defaults.worldstations = @(2, 600)
+$AutoJoin += "worldstations"
 $AutoJoin += "boons"
 $Defaults.legacy5 = @(2, 260)
 $AutoJoin += "legacy5"
@@ -52,10 +81,12 @@ $Defaults.itemhood = @(2, 420)
 $AutoJoin += "itemhood"
 $Defaults.garageparts = @(2, 420)
 $AutoJoin += "garageparts"
-$Defaults.radioshared = @(2, 420)
+$Defaults.radioshared = @(2, 900)
 $AutoJoin += "radioshared"
 $Defaults.foliage = @(2, 420)
 $AutoJoin += "foliage"
+$Defaults.carbreak = @(2, 420)
+$AutoJoin += "carbreak"
 $Defaults.damagefeedback = @(2, 600)
 $Defaults.progressquiet = @(2, 600)
 $AutoJoin += "damagefeedback", "progressquiet"
@@ -68,6 +99,12 @@ $Defaults.messageepoch = @(1, 180)
 $Defaults.worldactions = @(1, 180)
 $Defaults.seatepoch = @(2, 300)
 $AutoJoin += "seatepoch"
+$Defaults.threeplayer = @(3, 900)
+$AutoJoin += "threeplayer"
+$Defaults.trunktravel = @(2, 900)
+$AutoJoin += "trunktravel"
+$Defaults.exitdeposit = @(2, 1200)
+$AutoJoin += "exitdeposit"
 # per-run Engine.ini additions, restored after the run; the mutations in skip run without them
 $IniEdits = @{ zonejoin = @{ client = "[/Script/OnlineSubsystemUtils.IpNetDriver]`r`nResolutionConnectionTimeout=120`r`n"; skip = @("noconfig", "cdo") } }
 # M6: the shipping mod's Steam lobby/join runs in these scenarios only (test runs keep it off so they never touch the owner's Steam presence);
@@ -85,8 +122,10 @@ if (-not $Seconds) { $Seconds = $d[1] }
 $DumpOutputs = "UHTHeaderDump", "CXXHeaderDump", "*.usmap", "Mods\shared\types"
 
 $sides = @(@(
-    @{ Role = "host"; Dir = Join-Path $Root "client1" },
-    @{ Role = "client"; Dir = Join-Path $Root "client2" }
+    @{ Role = "host"; Name = "host"; Dir = Join-Path $Root "client1" },
+    @{ Role = "client"; Name = "client"; Dir = Join-Path $Root "client2" },
+    @{ Role = "client"; Name = "client3"; Dir = Join-Path $Root "client3" },
+    @{ Role = "client"; Name = "client4"; Dir = Join-Path $Root "client4" }
 ) | Select-Object -First $Clients)
 foreach ($s in $sides) {
     $s.Bin = Join-Path $s.Dir $BinRel
@@ -156,7 +195,7 @@ while (-not $slot) {
 $oldCrashes = @{}
 foreach ($s in $sides) {
     Remove-Item $s.Log -ErrorAction SilentlyContinue
-    $oldCrashes[$s.Role] = @(Get-ChildItem $s.Crashes -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
+    $oldCrashes[$s.Name] = @(Get-ChildItem $s.Crashes -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
     if ($Scenario -eq "dump") { foreach ($o in $DumpOutputs) { Remove-Item "$($s.Bin)\ue4ss\$o" -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
@@ -203,18 +242,20 @@ function Start-Side($s, $life) {
         $env:PT_JOIN = if ($s.Role -eq "client" -and $AutoJoin -contains $Scenario) {
             if ($Tunnel -and $Mutate -ne "tunnelbypass") { "10.77.0.1:$Port" } else { "127.0.0.1:$Port" }
         } else { "" }
+        # a guest process listens too (auto-listen in its own solo game and main menu): its own port, not the host's, or the join times out
+        $listen = if ($s.Role -eq "host") { $Port } else { $Port + 500 + [array]::IndexOf(@("client", "client3", "client4"), $s.Name) }
         $exe = Join-Path $s.Bin "PenDriverPro-Win64-Shipping.exe"
         # -nullrhi: no rendering, ~1 GB RAM and no GPU per instance, so many lanes can test at once; screenshots need a normal run
-        $gameArgs = if ($Headless) { "-NotInstalled", "-nullrhi", "-nosound", "-log", "-port=$Port" } else {
+        $gameArgs = if ($Headless) { "-NotInstalled", "-nullrhi", "-nosound", "-log", "-port=$listen" } else {
             Add-Type -AssemblyName System.Windows.Forms
             $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea  # side by side, half the screen each (see play-local.ps1)
             $rx = [int]($wa.Width / 2) - 16
-            "-NotInstalled", "-windowed", "-ResX=$rx", "-ResY=$([int]($rx * 9 / 16))", "-WinX=$(if ($s.Role -eq 'host') { 0 } else { [int]($wa.Width / 2) })", "-WinY=0", "-log", "-port=$Port"
+            "-NotInstalled", "-windowed", "-ResX=$rx", "-ResY=$([int]($rx * 9 / 16))", "-WinX=$(if ($s.Role -eq 'host') { 0 } else { [int]($wa.Width / 2) })", "-WinY=0", "-log", "-port=$listen"
         }
         $s.Proc = Start-Process $exe -ArgumentList $gameArgs -WorkingDirectory $s.Bin -PassThru
         $s.Started = Get-Date
         $script:procs += $s.Proc
-        Write-Host "started $($s.Role) life $life PID $($s.Proc.Id)"
+        Write-Host "started $($s.Name) life $life PID $($s.Proc.Id)"
     } finally {
         Remove-Item Env:PT_ROLE, Env:PT_SCENARIO, Env:PT_STATUS, Env:PT_HOST, Env:PT_MUTATE, Env:PT_FIXTURE, Env:PT_JOIN, Env:PT_TUNNEL, Env:PT_LIFE, Env:PT_STEAM, Env:PT_STEAM_INBOX, Env:PT_STEAM_UDP -ErrorAction SilentlyContinue
     }
@@ -249,8 +290,8 @@ function Invoke-Directives {
 
 function Get-NewCrashes {
     foreach ($s in $sides) {
-        Get-ChildItem $s.Crashes -Directory -ErrorAction SilentlyContinue | Where-Object { $oldCrashes[$s.Role] -notcontains $_.Name } |
-            ForEach-Object { [pscustomobject]@{ Role = $s.Role; Dir = $_ } }
+        Get-ChildItem $s.Crashes -Directory -ErrorAction SilentlyContinue | Where-Object { $oldCrashes[$s.Name] -notcontains $_.Name } |
+            ForEach-Object { [pscustomobject]@{ Name = $s.Name; Dir = $_ } }
     }
 }
 
@@ -265,7 +306,7 @@ while ((Get-Date) -lt $deadline) {
         if ($s.Proc.HasExited -or $s.BootRetries -ge 2 -or ((Get-Date) - $s.Started).TotalSeconds -lt 120) { continue }
         if ((Read-Shared $s.Log) -match "PT\|boot ") { continue }
         $s.BootRetries++
-        Write-Host "runner: $($s.Role) never booted, restarting it (retry $($s.BootRetries))"
+        Write-Host "runner: $($s.Name) never booted, restarting it (retry $($s.BootRetries))"
         $script:killed += $s.Proc.Id
         Stop-Process -Id $s.Proc.Id -Force -ErrorAction SilentlyContinue
         $s.Proc.WaitForExit(15000) | Out-Null
@@ -314,42 +355,42 @@ Get-TestProcesses "CrashReportClient" | Stop-Process -Force
 $crashes = @(Get-NewCrashes | ForEach-Object {
     $ctx = Join-Path $_.Dir.FullName "CrashContext.runtime-xml"
     $msg = if (Test-Path $ctx) { ([regex]::Match((Get-Content $ctx -Raw), "<ErrorMessage>([^<]*)")).Groups[1].Value } else { "no CrashContext" }
-    Copy-Item $_.Dir.FullName (Join-Path $results "crash-$($_.Role)-$($_.Dir.Name)") -Recurse
-    "$($_.Role): $msg"
+    Copy-Item $_.Dir.FullName (Join-Path $results "crash-$($_.Name)-$($_.Dir.Name)") -Recurse
+    "$($_.Name): $msg"
 })
 
 $checks = New-Object System.Collections.Generic.List[object]
 function Add-Check($name, $pass, $detail) { $checks.Add([pscustomobject]@{ Name = $name; Pass = [bool]$pass; Detail = $detail }) }
 foreach ($s in $sides) {
-    $r = $s.Role
+    $r = $s.Role; $n = $s.Name # the test mod logs side=<role>; files and check names use the side's own name
     $text = Get-Log $s
-    [IO.File]::WriteAllText((Join-Path $results "$r-UE4SS.log"), $text)
-    Copy-Item (Join-Path $s.Dir "PenDriverPro\Saved\Logs\PenDriverPro.log") (Join-Path $results "$r-PenDriverPro.log") -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText((Join-Path $results "$n-UE4SS.log"), $text)
+    Copy-Item (Join-Path $s.Dir "PenDriverPro\Saved\Logs\PenDriverPro.log") (Join-Path $results "$n-PenDriverPro.log") -ErrorAction SilentlyContinue
     # X13: HighResShot writes under Saved\Screenshots; copy this run's shots in the order they were taken
     Get-ChildItem (Join-Path $s.Dir "PenDriverPro\Saved\Screenshots") -Recurse -File -ErrorAction SilentlyContinue | Where-Object LastWriteTime -ge $started |
-        Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName (Join-Path $results "$r-$($_.Name)") }
+        Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName (Join-Path $results "$n-$($_.Name)") }
 
     $boot = [regex]::Match($text, "\[PacificTogether\] PT\|boot (.*)")
-    Add-Check "$r main mod booted" $boot.Success $boot.Groups[1].Value.Trim()
+    Add-Check "$n main mod booted" $boot.Success $boot.Groups[1].Value.Trim()
     # one plan line per life of the process (a relaunched side plans again; the killed life must have reported all its checks)
     $plans = @([regex]::Matches($text, "\[PacificTogetherTest\] PT\|plan side=$r checks=(\d+)"))
     $planned = if ($plans.Count) { ($plans | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum } else { -1 }
-    Add-Check "$r test plan" ($plans.Count -gt 0) "checks=$planned lives=$($plans.Count)"
+    Add-Check "$n test plan" ($plans.Count -gt 0) "checks=$planned lives=$($plans.Count)"
     $reported = [regex]::Matches($text, "\[PacificTogetherTest\] PT\|check side=$r name=(\S+) result=(PASS|FAIL) detail=(.*)")
-    foreach ($m in $reported) { Add-Check "$r $($m.Groups[1].Value)" ($m.Groups[2].Value -eq "PASS") $m.Groups[3].Value.Trim() }
-    if ($planned -ge 0 -and $reported.Count -ne $planned) { Add-Check "$r all planned checks reported" $false "$($reported.Count) of $planned" }
-    Add-Check "$r done" ($text -match "\[PacificTogetherTest\] PT\|done side=$r") ""
+    foreach ($m in $reported) { Add-Check "$n $($m.Groups[1].Value)" ($m.Groups[2].Value -eq "PASS") $m.Groups[3].Value.Trim() }
+    if ($planned -ge 0 -and $reported.Count -ne $planned) { Add-Check "$n all planned checks reported" $false "$($reported.Count) of $planned" }
+    Add-Check "$n done" ($text -match "\[PacificTogetherTest\] PT\|done side=$r") ""
     $errors = [regex]::Matches($text, "PT\|error .*")
-    Add-Check "$r no PT|error" ($errors.Count -eq 0) $(if ($errors.Count) { "$($errors.Count): $($errors[0].Value.Trim())" })
+    Add-Check "$n no PT|error" ($errors.Count -eq 0) $(if ($errors.Count) { "$($errors.Count): $($errors[0].Value.Trim())" })
     if ($s.Snaps.Count) {
         $tags = @($s.Snaps.Keys)
-        $s.Snaps.GetEnumerator() | ForEach-Object { "## $($_.Key)"; $_.Value } | Set-Content -Encoding utf8 (Join-Path $results "snapshots-$r.txt")
+        $s.Snaps.GetEnumerator() | ForEach-Object { "## $($_.Key)"; $_.Value } | Set-Content -Encoding utf8 (Join-Path $results "snapshots-$n.txt")
         foreach ($tag in $tags[1..($tags.Count - 1)]) {
             # content = name, size, hash; a rewrite with the same bytes (the game rewrites GameUserSettings.ini on every map load) is listed, not failed
             $content = { param($lines) @($lines | ForEach-Object { $f = $_ -split "`t"; "$($f[0])`t$($f[1])`t$($f[3])" }) }
             $diff = @(Compare-Object (& $content $s.Snaps[$tags[0]]) (& $content $s.Snaps[$tag]) | ForEach-Object { "$($_.SideIndicator)$(($_.InputObject -split "`t")[0])" })
             $touched = @(Compare-Object @($s.Snaps[$tags[0]]) @($s.Snaps[$tag]) | Where-Object SideIndicator -eq "=>" | ForEach-Object { ($_.InputObject -split "`t")[0] })
-            Add-Check "$r saves unchanged $($tags[0])->$tag" ($diff.Count -eq 0) (($diff -join " ") + $(if ($touched) { " rewritten: $($touched -join ' ')" }))
+            Add-Check "$n saves unchanged $($tags[0])->$tag" ($diff.Count -eq 0) (($diff -join " ") + $(if ($touched) { " rewritten: $($touched -join ' ')" }))
         }
     }
 }

@@ -3,7 +3,7 @@ local common = require("common")
 local log = common.log
 
 -- One file per feature, so parallel work does not collide; each module sets itself up when required.
-local FEATURES = { "foliage", "overlay", "steam", "session", "safety", "nametag", "health", "world", "anomalies", "anomalies2", "car", "loot", "backpack", "guestact", "story", "progression", "garage", "junkheap", "desync", "guestparts", "carfeel", "radio", "guestswap", "anomalies3", "mapmark", "ping", "upgrades", "stations", "hands", "survivor", "visual", "guestui", "radiation", "wheelflat", "pause", "transition", "cutscene", "ambient", "rescue", "heal", "perf" }
+local FEATURES = { "foliage", "overlay", "steam", "session", "safety", "nametag", "health", "world", "anomalies", "anomalies2", "car", "guestauth", "loot", "backpack", "guestact", "story", "progression", "garage", "junkheap", "desync", "guestparts", "carfeel", "radio", "guestswap", "anomalies3", "anomhit", "anomtail", "anommove", "smhost", "anomrest", "anomvis", "mapmark", "hudmap", "ping", "upgrades", "stations", "hands", "survivor", "visual", "guestui", "radiation", "wheelflat", "pause", "transition", "cutscene", "ambient", "rescue", "heal", "perf" }
 
 -- Status lines are for the test runner only; players never set PT_STATUS, so the mod stays silent in single player.
 local STATUS_MS = tonumber(os.getenv("PT_STATUS") or "")
@@ -38,8 +38,10 @@ local function account(where, d)
     local rows = {}
     for w, q in pairs(perf) do rows[#rows + 1] = { w, q } end
     table.sort(rows, function(a, b) return a[2].total > b[2].total end)
-    for i = 1, math.min(8, #rows) do
+    -- every site over 10 ms a minute (the top 8 hid the rest of a friend's slow host, 2026-11-14), heaviest first
+    for i = 1, #rows do
         local w, q = rows[i][1], rows[i][2]
+        if q.total < 0.01 then break end
         log("PT|perf %s total=%.0f ms max=%.0f ms n=%d", w, q.total * 1000, q.max * 1000, q.n)
     end
     rows = {}
@@ -47,13 +49,14 @@ local function account(where, d)
         for class, q in pairs(byClass) do rows[#rows + 1] = { fn .. " " .. tostring(class), q } end
     end
     table.sort(rows, function(a, b) return a[2].n > b[2].n end)
-    for i = 1, math.min(8, #rows) do
+    for i = 1, math.min(15, #rows) do
         log("PT|perf lookup %s total=%.0f ms n=%d", rows[i][1], rows[i][2].total * 1000, rows[i][2].n)
     end
     perf, perfAt, common.lookups = {}, os.clock(), {}
 end
 local function timed(fn, where)
     return function(...)
+        common.crumb(where)
         local t = os.clock()
         local r = table.pack(pcall(fn, ...))
         local d = os.clock() - t
