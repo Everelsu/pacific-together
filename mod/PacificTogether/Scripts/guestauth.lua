@@ -158,8 +158,8 @@ LoopInGameThreadWithDelay(16, function()
     end)
     if not ok then log("PT|error guestauth guest %s", tostring(err)) end
 end)
-local othersAt = 0
-LoopInGameThreadWithDelay(50, function()
+local othersAt, gaRpcAt = 0, 0
+LoopInGameThreadWithDelay(33, function()
     if not ga.mine or common.netMode() ~= "client" then
         if next(ignored) then pcall(ignoreOthers, nil, nil, false) end
         return
@@ -185,8 +185,16 @@ LoopInGameThreadWithDelay(50, function()
         probe = nil
         log("PT|guestauth guest car steady: streaming to the host")
     end
-    net.toHost("g.guestauth.car", string.format("%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), os.clock(),
-        p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll, v.X, v.Y, v.Z))
+    local nowT = os.clock()
+    local binSent = PTNative_CarMotionSend and net.hostSupports("car-motion-bin")
+        and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobincarmotion"
+        and PTNative_CarMotionSend(net.worldToken(), p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll, v.X, v.Y, v.Z)
+    -- When binary datagrams carry the 30 Hz pose stream, keep a lightweight 4 Hz RPC heartbeat for seat ownership & fallback.
+    if not binSent or nowT - gaRpcAt >= 0.25 then
+        gaRpcAt = nowT
+        net.toHost("g.guestauth.car", string.format("%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), nowT,
+            p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll, v.X, v.Y, v.Z))
+    end
 end)
 
 -- host --------------------------------------------------------------------------------------------------------------------
@@ -209,15 +217,19 @@ LoopInGameThreadWithDelay(16, function()
         local driver
         for _, g in ipairs(net.guests()) do if g:GetAddress() == ga.pc then driver = g end end
         if not followedLogged then followedLogged = true; log("PT|guestauth host follows the guest's car") end
+        local binAge, bvx, bvy, bvz
+        if PTNative_CarMotionLastRx then binAge, bvx, bvy, bvz = PTNative_CarMotionLastRx() end
+        if binAge and binAge < TIMEOUT then ga.at = os.clock() - binAge end
         local why = common.netMode() ~= "listen" and "not hosting" or not c and "no car" or not driver and "guest gone"
             or os.clock() - ga.at > TIMEOUT and "no sample for 1 s" or (m and m.PlayerCarState ~= 0) and "host drives"
             or not atWheel(driver.Pawn, c) and "guest left the wheel"
         if not why then return end
         local s = ga.motion()
+        local hv = (binAge and binAge < TIMEOUT) and { X = bvx, Y = bvy, Z = bvz } or (s and s.v)
         ga.host, ga.pc = false, nil
         ga.reset()
-        if c then car.unfollow(c, s and s.v) end
-        log("PT|guestauth host simulates the car again (%s) v=%s", why, s and string.format("%.0f,%.0f,%.0f", s.v.X, s.v.Y, s.v.Z) or "-")
+        if c then car.unfollow(c, hv) end
+        log("PT|guestauth host simulates the car again (%s) v=%s", why, hv and string.format("%.0f,%.0f,%.0f", hv.X, hv.Y, hv.Z) or "-")
     end)
     if not ok then ga.host = false; log("PT|error guestauth host %s", tostring(err)) end
 end)

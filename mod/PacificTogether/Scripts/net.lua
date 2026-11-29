@@ -25,6 +25,7 @@ if os.getenv("PT_MUTATE") == "physicalcar" then offered = offered .. ",physical-
 if os.getenv("PT_MUTATE") ~= "noguestauth" then offered = offered .. ",guest-auth" end -- guestauth.lua: the guest at the wheel simulates the car
 if PTNative_MusicFinish then offered = offered .. ",music-files" end
 if PTNative_CarMotionSend and os.getenv("PT_MUTATE") ~= "nobincarmotion" then offered = offered .. ",car-motion-bin" end
+if PTNative_WheelMotionSend and os.getenv("PT_MUTATE") ~= "nobinmotion" then offered = offered .. ",wheel-motion-bin,cosmetic-motion-bin,entity-motion-bin" end
 local hostFeatures, hostEpoch, hostTicket, serial, baselineComplete = {}, nil, nil, 0, false
 local held = {} -- guest intents waiting for the baseline (M.toHost)
 local peers = {}
@@ -63,6 +64,9 @@ RegisterLoadMapPreHook(function()
     motionSeen = {}
     if PTNative_TunnelMotionReset then PTNative_TunnelMotionReset() end
     if PTNative_CarMotionReset then PTNative_CarMotionReset(worldEpoch) end
+    if PTNative_WheelMotionReset then PTNative_WheelMotionReset(worldEpoch) end
+    if PTNative_CosmeticMotionReset then PTNative_CosmeticMotionReset(worldEpoch) end
+    if PTNative_EntityMotionReset then PTNative_EntityMotionReset(worldEpoch) end
 end)
 
 function M.on(kind, fn) handlers[kind] = fn end
@@ -285,6 +289,9 @@ M.on("g.net.cap", function(pc, data)
         if hostEpoch ~= epoch then
             motionSeen = {}
             if PTNative_CarMotionReset then PTNative_CarMotionReset(epoch) end
+            if PTNative_WheelMotionReset then PTNative_WheelMotionReset(epoch) end
+            if PTNative_CosmeticMotionReset then PTNative_CosmeticMotionReset(epoch) end
+            if PTNative_EntityMotionReset then PTNative_EntityMotionReset(epoch) end
         end
         if hostEpoch ~= epoch or hostTicket ~= ticket then serial, baselineComplete, held = 0, false, {} end
         hostEpoch, hostTicket, hostFeatures = epoch, ticket, features(list)

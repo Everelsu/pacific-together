@@ -379,6 +379,29 @@ local function lacking(k)
     return true
 end
 
+-- Native Wwise AK::SoundEngine query & seek for built-in radio tracks (wwise.cpp).
+local function wwiseInfo(mm)
+    if not (PTNative_WwiseAvailable and PTNative_WwiseAvailable()) then return nil end
+    local ak
+    pcall(function()
+        for _, c in ipairs(FindAllOf("AkComponent") or {}) do
+            if valid(c) and valid(c:GetOwner()) and c:GetOwner():GetAddress() == mm:GetAddress() then
+                local list = PTNative_AkPlaying(c:GetAddress())
+                if list and list ~= "" then ak = c; break end
+            end
+        end
+    end)
+    if not ak then return nil end
+    local addr = ak:GetAddress()
+    local list = PTNative_AkPlaying(addr)
+    for pid, ev in list:gmatch("(%d+) (%d+)") do
+        local p, e = tonumber(pid), tonumber(ev)
+        local ms = p and PTNative_AkPos(p)
+        if ms and ms >= 0 then return ms, e, addr, p end
+    end
+    return nil
+end
+
 local function sendState(s, mm, restartKey, all)
     local t = {}
     for k, v in pairs(s) do if all or last[k] ~= v then t[k] = v end end
@@ -387,7 +410,12 @@ local function sendState(s, mm, restartKey, all)
     if k and not lacking(k) then
         t.trk = k; lastTrk = k
         local track=mm:CurrentRadioTrack()
-        if isCustom(k) then t.pos = mediaMs(mm) end
+        if isCustom(k) then
+            t.pos = mediaMs(mm)
+        else
+            local wms, wev = wwiseInfo(mm)
+            if wms and wev then t.wpos = wms; t.wev = wev end
+        end
         if valid(track) then
             t.title=track.Title:ToString():gsub("%c"," "):sub(1,1024)
             t.artist=track.Artist:ToString():gsub("%c"," "):sub(1,1024)
@@ -460,6 +488,14 @@ net.on("g.radio.s", function(_, data)
                 return openKey == t.trk and PTNative_MediaTime and valid(mp) and mp:IsPlaying() and PTNative_MediaTime(mp:GetAddress())
             end)
             if ok and mine and mine >= 0 then log("PT|radio pos %s drift=%d", t.trk, math.floor(mine - hostPos)) end
+        end
+        if t.wpos and t.wev and not isCustom(t.trk) and curKey(mm) == t.trk and PTNative_AkSeek then
+            local targetMs, targetEv = tonumber(t.wpos), tonumber(t.wev)
+            local localMs, localEv, addr, pid = wwiseInfo(mm)
+            if targetMs and targetEv and localMs and addr and localEv == targetEv and math.abs(localMs - targetMs) > 1500 then
+                local r = PTNative_AkSeek(targetEv, addr, targetMs, pid or 0)
+                if r == 1 then log("PT|radio wwise seek %s %d -> %d ms", t.trk, localMs, targetMs) end
+            end
         end
         if t.r == "1" then
             -- restart: both sides start the track now

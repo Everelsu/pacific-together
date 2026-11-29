@@ -61,7 +61,11 @@ static uint64_t g_last_probe{};
 //   [1 ping | 2 pong][u64 send time ms]
 //   [3 text motion][u64 seq][u8 kind_len][kind][payload]
 //   [4 binary car motion][CarMotionWire payload]
-static constexpr uint8_t PROBE_PING = 1, PROBE_PONG = 2, FRAME_MOTION_TEXT = 3, FRAME_MOTION_CAR_BIN = 4;
+//   [5 binary wheels][WheelMotionWire payload]
+//   [6 binary cosmetics+antenna batch][CosmeticBatchWire payload]
+//   [7 binary entity motion batch][EntityMotionBatch payload]
+static constexpr uint8_t PROBE_PING = 1, PROBE_PONG = 2, FRAME_MOTION_TEXT = 3,
+    FRAME_MOTION_CAR_BIN = 4, FRAME_MOTION_WHEELS_BIN = 5, FRAME_MOTION_COSMETIC_BIN = 6, FRAME_MOTION_ENTITY_BIN = 7;
 static constexpr uint64_t PROBE_MS = 1000;
 
 static auto ip_str(uint32_t ip) -> std::string
@@ -122,7 +126,7 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
 {
     if (size < 4) return;
     const bool zero_ports = data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0;
-    const bool motion = zero_ports && size >= 5 && (data[4] == FRAME_MOTION_TEXT || data[4] == FRAME_MOTION_CAR_BIN);
+    const bool motion = zero_ports && size >= 5 && data[4] >= FRAME_MOTION_TEXT && data[4] <= FRAME_MOTION_ENTITY_BIN;
     if (motion && !g_key_to_fake.contains(key)) return;
     if (!g_key_to_fake.contains(key))
     {
@@ -133,6 +137,11 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
     if (zero_ports && size >= 5 && data[4] == FRAME_MOTION_CAR_BIN)
     {
         car_motion_on_packet(key, data + 5, size - 5);
+        return;
+    }
+    if (zero_ports && size >= 5 && data[4] >= FRAME_MOTION_WHEELS_BIN && data[4] <= FRAME_MOTION_ENTITY_BIN)
+    {
+        motion_bin_on_packet(data[4], key, data + 5, size - 5);
         return;
     }
     if (zero_ports && size >= 14 && data[4] == FRAME_MOTION_TEXT)

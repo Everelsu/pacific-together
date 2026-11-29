@@ -75,18 +75,31 @@ LoopInGameThreadWithDelay(100, function()
         end
         if #hostList == 0 then return end
         local pts, L = players(), {}
+        local useBin = PTNative_EntityMotionStage ~= nil and PTNative_EntityMotionFlush ~= nil
+            and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
+        local staged = false
         for _, h in ipairs(hostList) do
             if h.o:IsValid() and near(h.o:K2_GetActorLocation(), pts) then
                 local row = h.row(h.o)
                 local key = h.o:GetAddress()
                 if beat % 10 == 0 or changed(sent[key], row) then
                     sent[key] = row
+                    if useBin then
+                        local tag = string.format("%s:%.0f,%.0f", h.k, math.floor(row[1] / 50 + 0.5) * 50, math.floor(row[2] / 50 + 0.5) * 50)
+                        if h.k == "S" then
+                            if PTNative_EntityMotionStage(tag, row[3], row[4], row[5], row[6], row[7], row[8], 0, 0, 0) then staged = true end
+                        else
+                            if PTNative_EntityMotionStage(tag .. ":c", row[6], row[7], row[8], row[9], row[10], row[11], 0, 0, 0) then staged = true end
+                            if PTNative_EntityMotionStage(tag .. ":m", row[12], row[13], row[14], row[15], row[16], row[17], 0, 0, 0) then staged = true end
+                        end
+                    end
                     local f = {}
                     for i, v in ipairs(row) do f[i] = string.format("%.1f", v) end
                     L[#L + 1] = h.k .. "\t" .. table.concat(f, "\t")
                 end
             end
         end
+        if staged then PTNative_EntityMotionFlush(net.worldToken()) end
         if #L > 0 then net.toGuests("g.anom.move", table.concat(L, "\n")); M.sent = (M.sent or 0) + #L end
     end)
 end)
@@ -212,13 +225,21 @@ LoopInGameThreadWithDelay(16, function()
         try("frame", function()
             local o, v = t.o, t.v
             if not (o:IsValid() and live(o)) or now - t.t > 5 then target[key] = nil return end
+            local useBin = PTNative_EntityMotionSample ~= nil and net.hostSupports("entity-motion-bin")
+            local tag = string.format("%s:%.0f,%.0f", t.k, math.floor(v[1] / 50 + 0.5) * 50, math.floor(v[2] / 50 + 0.5) * 50)
             if t.k == "S" then
                 local m = o.Mount
-                local cur = m.RelativeLocation
-                local to = vec(v, 3)
-                local d = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
-                m:K2_SetRelativeLocation(d > 1500 ^ 2 and to or glide(cur, to, k), false, {}, true)
-                o.StaticMesh:K2_SetRelativeRotation({ Pitch = v[6], Yaw = v[7], Roll = v[8] }, false, {}, true)
+                local bx, by, bz, bp, byaw, br = useBin and PTNative_EntityMotionSample(tag)
+                if bx then
+                    m:K2_SetRelativeLocation({ X = bx, Y = by, Z = bz }, false, {}, true)
+                    o.StaticMesh:K2_SetRelativeRotation({ Pitch = bp, Yaw = byaw, Roll = br }, false, {}, true)
+                else
+                    local cur = m.RelativeLocation
+                    local to = vec(v, 3)
+                    local d = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
+                    m:K2_SetRelativeLocation(d > 1500 ^ 2 and to or glide(cur, to, k), false, {}, true)
+                    o.StaticMesh:K2_SetRelativeRotation({ Pitch = v[6], Yaw = v[7], Roll = v[8] }, false, {}, true)
+                end
                 local vis = v[9] == 1
                 if t.vis ~= vis then t.vis = vis; o.StaticMesh:SetVisibility(vis, false) end
             else
@@ -227,7 +248,14 @@ LoopInGameThreadWithDelay(16, function()
                     t.off = true
                     core:SetSimulatePhysics(false); mag:SetSimulatePhysics(false)
                 end
-                local function put(c, i)
+                local function put(c, i, suffix)
+                    if useBin then
+                        local bx, by, bz, bp, byaw, br = PTNative_EntityMotionSample(tag .. suffix)
+                        if bx then
+                            c:K2_SetWorldLocationAndRotation({ X = bx, Y = by, Z = bz }, { Pitch = bp, Yaw = byaw, Roll = br }, false, {}, true)
+                            return
+                        end
+                    end
                     local cur, to = c:K2_GetComponentLocation(), vec(v, i)
                     local d = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
                     c:K2_SetWorldLocationAndRotation(d > 3000 ^ 2 and to or glide(cur, to, k), { Pitch = v[i + 3], Yaw = v[i + 4], Roll = v[i + 5] }, false, {}, true)
@@ -235,7 +263,7 @@ LoopInGameThreadWithDelay(16, function()
                 local r, to = o:K2_GetActorLocation(), vec(v, 3) -- the root travels with the hunting grabber (the guest copy's does not replicate)
                 local d = (r.X - to.X) ^ 2 + (r.Y - to.Y) ^ 2 + (r.Z - to.Z) ^ 2
                 if d > 1 then o:K2_SetActorLocation(d > 3000 ^ 2 and to or glide(r, to, k), false, {}, true) end
-                put(core, 6); put(mag, 12)
+                put(core, 6, ":c"); put(mag, 12, ":m")
                 if t.arm ~= v[18] then t.arm = v[18]; o:AnimateArm(v[18]) end
                 o:UpdateCableMesh()
             end

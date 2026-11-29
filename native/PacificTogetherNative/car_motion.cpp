@@ -297,6 +297,16 @@ class CarMotionEngine
     auto delay_ms() const -> double { return delay_ * 1000.0; }
     auto target_delay_ms() const -> double { return target_delay_ * 1000.0; }
     auto sample_count() const -> size_t { return buf_count_; }
+    auto last_rx(double now, double& age_out, double& vx, double& vy, double& vz) const -> bool
+    {
+        if (buf_count_ == 0) return false;
+        const CarSample& last = at(buf_count_ - 1);
+        age_out = std::max(0.0, now - last.recv_time);
+        vx = last.vx;
+        vy = last.vy;
+        vz = last.vz;
+        return true;
+    }
 
   private:
     auto at(size_t i) const -> const CarSample& { return buf_[(buf_head_ + i) % BUF_CAP]; }
@@ -428,6 +438,23 @@ auto car_motion_register(const Lua& lua) -> void
         l.set_number(pose.roll);
         l.set_bool(pose.settled);
         return 7;
+    });
+
+    // PTNative_CarMotionLastRx() -> ageSec, vx, vy, vz (or nil if no sample)
+    lua.register_function("PTNative_CarMotionLastRx", [](const Lua& l) -> int {
+        transport_pump_now();
+        double age = 0, vx = 0, vy = 0, vz = 0;
+        bool has = false;
+        {
+            std::lock_guard lock(g_car_mx);
+            has = g_car.last_rx(qpc_seconds(), age, vx, vy, vz);
+        }
+        if (!has) return 0;
+        l.set_number(age);
+        l.set_number(vx);
+        l.set_number(vy);
+        l.set_number(vz);
+        return 4;
     });
 
     // PTNative_CarMotionStats() -> diagnostic string

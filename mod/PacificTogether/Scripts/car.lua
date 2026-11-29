@@ -480,10 +480,17 @@ net.on("g.motion.wheels", function(_, data)
     wheelMotion.push(wheelBuffer, snapshot)
 end)
 LoopInGameThreadWithDelay(50, function()
-    if common.netMode() ~= "listen" or #net.guests() == 0 then return end
+    if common.netMode() ~= "listen" then return end
+    local guests = net.guests()
+    if #guests == 0 then return end
     local car = theCar(true)
     if not car then return end
-    local lines, ct = {}, car:GetTransform()
+    local wantBin, wantTxt = false, false
+    local allowBin = PTNative_WheelMotionSend ~= nil and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
+    for _, pc in ipairs(guests) do
+        if allowBin and net.peerSupports(pc, "wheel-motion-bin") then wantBin = true else wantTxt = true end
+    end
+    local ct, vals, lines = car:GetTransform(), {}, {}
     for i, mesh in ipairs(wheelMeshesOf(car)) do
         local wheel = wheelBodies[i]
         if not (valid(mesh) and valid(wheel)) then return end
@@ -491,18 +498,68 @@ LoopInGameThreadWithDelay(50, function()
         local r = kml():InverseTransformRotation(ct, mesh:K2_GetComponentRotation())
         local phase, omega = wheel:GetAngularPosition(), wheel:GetAngularVelocity()
         local steering = kml():ComposeRotators({ Pitch = math.deg(phase), Yaw = 0, Roll = 0 }, r)
-        lines[#lines + 1] = string.format("%d,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.6f,%.6f", i, p.X, p.Y, p.Z, steering.Pitch, steering.Yaw, steering.Roll, phase, omega)
+        if wantBin then
+            local b = (i - 1) * 8
+            vals[b + 1], vals[b + 2], vals[b + 3] = p.X, p.Y, p.Z
+            vals[b + 4], vals[b + 5], vals[b + 6] = steering.Pitch, steering.Yaw, steering.Roll
+            vals[b + 7], vals[b + 8] = phase, omega
+        end
+        if wantTxt then
+            lines[#lines + 1] = string.format("%d,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.6f,%.6f", i, p.X, p.Y, p.Z, steering.Pitch, steering.Yaw, steering.Roll, phase, omega)
+        end
     end
-    local rows = table.concat(lines, "\n")
-    if rows ~= wheelLast or os.clock() - wheelSentAt > 1 then
-        local data = string.format("%s|%.6f\n%s", car:GetFName():ToString(), os.clock(), rows)
-        net.toGuests("g.motion.wheels", data)
-        wheelLast, wheelSentAt = rows, os.clock()
+    local binSent = false
+    if wantBin then
+        binSent = PTNative_WheelMotionSend(net.worldToken(), table.unpack(vals, 1, 32))
+        if not binSent and not wantTxt then
+            wantTxt = true
+            for i = 1, 4 do
+                local b = (i - 1) * 8
+                lines[i] = string.format("%d,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.6f,%.6f", i, vals[b+1], vals[b+2], vals[b+3], vals[b+4], vals[b+5], vals[b+6], vals[b+7], vals[b+8])
+            end
+        end
+    end
+    if wantTxt then
+        local rows = table.concat(lines, "\n")
+        if rows ~= wheelLast or os.clock() - wheelSentAt > 1 then
+            local data = string.format("%s|%.6f\n%s", car:GetFName():ToString(), os.clock(), rows)
+            for _, pc in ipairs(guests) do
+                if not binSent or not net.peerSupports(pc, "wheel-motion-bin") then net.toGuest(pc, "g.motion.wheels", data) end
+            end
+            wheelLast, wheelSentAt = rows, os.clock()
+        end
     end
 end)
 LoopInGameThreadWithDelay(16, function()
-    if common.netMode() ~= "client" or not valid(wheelCar) then return end
+    if common.netMode() ~= "client" then return end
     if M.physicalProxyActive() or M.ga.mine then return end
+    local car = valid(wheelCar) and wheelCar or theCar(false)
+    if not valid(car) then return end
+    wheelMeshesOf(car)
+    if PTNative_WheelMotionSample and net.hostSupports("wheel-motion-bin") then
+        local w = { PTNative_WheelMotionSample() }
+        if w[1] then
+            local ct = car:GetTransform()
+            local still = w[29]
+            local S = wheelBuffer.parked or {}
+            local tr, ro = ct.Translation, ct.Rotation
+            local carSame = S.x == tr.X and S.y == tr.Y and S.z == tr.Z and S.qx == ro.X and S.qy == ro.Y and S.qz == ro.Z and S.qw == ro.W
+            if still and carSame and S.at and os.clock() - S.at < 0.25 then return end
+            wheelBuffer.parked = { at = os.clock(), x = tr.X, y = tr.Y, z = tr.Z, qx = ro.X, qy = ro.Y, qz = ro.Z, qw = ro.W }
+            for i = 1, 4 do
+                local mesh = wheelMeshes[i]
+                if valid(mesh) then
+                    local b = (i - 1) * 7
+                    local p = vec(w[b + 1], w[b + 2], w[b + 3])
+                    local steering = { Pitch = w[b + 4], Yaw = w[b + 5], Roll = w[b + 6] }
+                    local rolling = { Pitch = -math.deg(w[b + 7]), Yaw = 0, Roll = 0 }
+                    mesh:K2_SetWorldLocation(kml():TransformLocation(ct, p), false, {}, true)
+                    mesh:K2_SetWorldRotation(kml():TransformRotation(ct, kml():ComposeRotators(rolling, steering)), false, {}, true)
+                end
+            end
+            return
+        end
+    end
     local a, b, u, extrapolate = wheelMotion.sample(wheelBuffer, os.clock())
     if not a then return end
     local ct = wheelCar:GetTransform()
@@ -1077,18 +1134,39 @@ RegisterLoadMapPreHook(function()cosmeticBuffers,cosmeticSerial={},0 end)
 LoopInGameThreadWithDelay(50,function()
     if common.netMode()~='listen'then return end
     local guests=net.guests();if #guests==0 then return end
+    local allowBin = PTNative_CosmeticMotionStage ~= nil and PTNative_CosmeticMotionFlush ~= nil
+        and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
+    local wantBin, wantTxt = false, false
+    for _, pc in ipairs(guests) do
+        if allowBin and net.peerSupports(pc, "cosmetic-motion-bin") then wantBin = true
+        elseif net.peerSupports(pc, "cosmetic-motion") or net.peerSupports(pc, "antenna-motion") then wantTxt = true end
+    end
+    if not wantBin and not wantTxt then return end
+    local slots = { BobbleTop = 0, HangingMesh = 1, SM_Wagon_01_KeyPhysics = 2, AntenaeDummyActor = 3 }
+    local staged = false
     for _,entry in pairs(cosmeticBodies)do
         local body,part=common.resolve(entry.body),common.resolve(entry.part)
         if body and part then
             local xf=part:GetTransform()
             local p=kml():InverseTransformLocation(xf,body:K2_GetComponentLocation())
             local r=kml():InverseTransformRotation(xf,body:K2_GetComponentRotation())
-            cosmeticSerial=cosmeticSerial+1
-            local data=string.format('%s|%d|%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),cosmeticSerial,entry.kind,entry.class,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll)
-            local feature=entry.kind=='AntenaeDummyActor'and 'antenna-motion'or 'cosmetic-motion'
-            for _,pc in ipairs(guests)do if net.peerSupports(pc,feature)then net.toGuest(pc,'g.motion.cosmetic.'..cosmeticStream[entry.kind],data)end end
+            local slot = slots[entry.kind]
+            if wantBin and slot then
+                if PTNative_CosmeticMotionStage(slot, p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll) then staged = true end
+            end
+            if wantTxt then
+                cosmeticSerial=cosmeticSerial+1
+                local data=string.format('%s|%d|%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),cosmeticSerial,entry.kind,entry.class,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll)
+                local feature=entry.kind=='AntenaeDummyActor'and 'antenna-motion'or 'cosmetic-motion'
+                for _,pc in ipairs(guests)do
+                    if not (wantBin and net.peerSupports(pc, "cosmetic-motion-bin")) and net.peerSupports(pc,feature) then
+                        net.toGuest(pc,'g.motion.cosmetic.'..cosmeticStream[entry.kind],data)
+                    end
+                end
+            end
         end
     end
+    if staged then PTNative_CosmeticMotionFlush(net.worldToken()) end
 end)
 local function receiveCosmetic(_,data)
     if common.netMode()~='client'or #data>512 then return end
@@ -1106,15 +1184,29 @@ local function receiveCosmetic(_,data)
 end
 for _,suffix in pairs(cosmeticStream)do net.on('g.motion.cosmetic.'..suffix,receiveCosmetic)end
 local function renderCosmetics()
+    local useBin = PTNative_CosmeticMotionSample ~= nil and net.hostSupports("cosmetic-motion-bin")
+    local slots = { BobbleTop = 0, HangingMesh = 1, SM_Wagon_01_KeyPhysics = 2, AntenaeDummyActor = 3 }
     for _,entry in pairs(cosmeticBodies)do
-        local b=cosmeticBuffers[entry.kind]
         local body,part=common.resolve(entry.body),common.resolve(entry.part)
-        if b and b.class==entry.class and body and part then
-            local a,z,u=cosmeticMotion.sample(b,os.clock())
-            if a then
+        if body and part then
+            local p, r
+            local slot = useBin and slots[entry.kind]
+            if slot then
+                local x, y, z, pi, ya, ro = PTNative_CosmeticMotionSample(slot)
+                if x then p, r = vec(x, y, z), { Pitch = pi, Yaw = ya, Roll = ro } end
+            end
+            if not p then
+                local b=cosmeticBuffers[entry.kind]
+                if b and b.class==entry.class then
+                    local a,z,u=cosmeticMotion.sample(b,os.clock())
+                    if a then
+                        p=vec(a.p.X+(z.p.X-a.p.X)*u,a.p.Y+(z.p.Y-a.p.Y)*u,a.p.Z+(z.p.Z-a.p.Z)*u)
+                        r={};for _,k in ipairs({'Pitch','Yaw','Roll'})do r[k]=a.r[k]+wrap(z.r[k]-a.r[k])*u end
+                    end
+                end
+            end
+            if p then
                 if body:IsSimulatingPhysics(NONE)then body:SetSimulatePhysics(false)end
-                local p=vec(a.p.X+(z.p.X-a.p.X)*u,a.p.Y+(z.p.Y-a.p.Y)*u,a.p.Z+(z.p.Z-a.p.Z)*u)
-                local r={};for _,k in ipairs({'Pitch','Yaw','Roll'})do r[k]=a.r[k]+wrap(z.r[k]-a.r[k])*u end
                 body:K2_SetWorldLocationAndRotation(kml():TransformLocation(part:GetTransform(),p),kml():TransformRotation(part:GetTransform(),r),false,{},true)
                 -- Antenna sway is a material offset computed from this dummy's world position.
                 if entry.kind=='AntenaeDummyActor'then part:UpdateAntennaPhysics()end

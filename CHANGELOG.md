@@ -7,7 +7,9 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ### Added
 
-- Native C++ binary car motion lane (57-byte unreliable tunnel frame type 4) with C++ Hermite interpolation, adaptive jitter-buffer delay (60–250 ms), RTT jitter tracking (`PTNative_TunnelRtt`), and adaptive 30 Hz / 20 Hz send pacing (`car-motion-bin`).
+- Native C++ binary car motion lane (57-byte unreliable tunnel frame type 4) with C++ Hermite interpolation, adaptive jitter-buffer delay (60–250 ms), RTT jitter tracking (`PTNative_TunnelRtt`), and adaptive 30 Hz / 20 Hz send pacing (`car-motion-bin`), including bidirectional guest-driven streaming (`guestauth.lua`).
+- Native C++ binary wheel & suspension lane (frame type 5, 144 bytes, `wheel-motion-bin`), batched cosmetics & antenna lane (frame type 6, 113 bytes for all 4 bodies, `cosmetic-motion-bin`), and universal entity motion interpolator (frame type 7, `entity-motion-bin` for moving anomalies and items).
+- Native Wwise `AK::SoundEngine` query & seek (`wwise.cpp`: `PTNative_AkPlaying`, `PTNative_AkPos`, `PTNative_AkSeek`) for millisecond-accurate built-in radio track synchronization in `radio.lua`.
 
 ### Fixed
 

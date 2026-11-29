@@ -32,6 +32,11 @@ auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter
 // Binary car motion frame (type 4) + native Hermite interpolation buffer (car_motion.cpp)
 auto car_motion_register(const RC::LuaMadeSimple::Lua& lua) -> void;
 auto car_motion_on_packet(uint64_t from_key, const uint8_t* payload, uint32_t size) -> void;
+// Binary wheel (type 5), cosmetic batch (type 6), and entity motion (type 7) buffers (motion_bin.cpp)
+auto motion_bin_register(const RC::LuaMadeSimple::Lua& lua) -> void;
+auto motion_bin_on_packet(uint8_t frame_type, uint64_t from_key, const uint8_t* payload, uint32_t size) -> void;
+// Native Wwise AK::SoundEngine query/seek for stock radio sync (wwise.cpp)
+auto pt_register_wwise(const RC::LuaMadeSimple::Lua& lua) -> void;
 // The tunnel's Steam link (steam.cpp). steam_send returns the EResult; steam_receive calls on_msg per message.
 auto steam_send(uint64_t id, int channel, const void* data, uint32_t size, int flags) -> int;
 auto steam_receive(int channel, void (*on_msg)(uint64_t from, const uint8_t* data, uint32_t size)) -> void;

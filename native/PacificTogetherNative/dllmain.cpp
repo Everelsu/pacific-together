@@ -205,6 +205,8 @@ class PacificTogetherNative : public CppUserModBase
             pt_register_damage(*l);
             pt_register_music(*l);
             car_motion_register(*l);
+            motion_bin_register(*l);
+            pt_register_wwise(*l);
             pt_guard::register_lua(*l);
             l->register_function("PTNative_Version", [](const LuaMadeSimple::Lua& l) -> int {
                 l.set_string(NATIVE_VERSION);
