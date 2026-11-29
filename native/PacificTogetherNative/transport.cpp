@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <map>
 #include <string>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -64,9 +66,43 @@ static uint64_t g_last_probe{};
 //   [5 binary wheels][WheelMotionWire payload]
 //   [6 binary cosmetics+antenna batch][CosmeticBatchWire payload]
 //   [7 binary entity motion batch][EntityMotionBatch payload]
+//   [8 binary car doors batch][DoorBatchWire payload]
 static constexpr uint8_t PROBE_PING = 1, PROBE_PONG = 2, FRAME_MOTION_TEXT = 3,
-    FRAME_MOTION_CAR_BIN = 4, FRAME_MOTION_WHEELS_BIN = 5, FRAME_MOTION_COSMETIC_BIN = 6, FRAME_MOTION_ENTITY_BIN = 7;
+    FRAME_MOTION_CAR_BIN = 4, FRAME_MOTION_WHEELS_BIN = 5, FRAME_MOTION_COSMETIC_BIN = 6,
+    FRAME_MOTION_ENTITY_BIN = 7, FRAME_MOTION_DOOR_BIN = 8;
 static constexpr uint64_t PROBE_MS = 1000;
+
+static std::atomic<bool> g_pump_run{false};
+static std::thread g_pump_thread;
+static std::mutex g_pump_life_mx;
+static auto pump() -> void;
+
+struct PumpThreadGuard
+{
+    ~PumpThreadGuard()
+    {
+        g_pump_run = false;
+        if (g_pump_thread.joinable()) g_pump_thread.join();
+    }
+};
+static PumpThreadGuard g_pump_guard;
+
+static auto ensure_pump_thread() -> void
+{
+    std::lock_guard life(g_pump_life_mx);
+    if (g_pump_run.exchange(true)) return;
+    g_pump_thread = std::thread([] {
+        while (g_pump_run.load(std::memory_order_relaxed))
+        {
+            if (g_link.load(std::memory_order_relaxed) != Link::None)
+            {
+                std::lock_guard lock(g_mx);
+                if (g_link.load(std::memory_order_relaxed) != Link::None) pump();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+}
 
 static auto ip_str(uint32_t ip) -> std::string
 {
@@ -126,7 +162,7 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
 {
     if (size < 4) return;
     const bool zero_ports = data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0;
-    const bool motion = zero_ports && size >= 5 && data[4] >= FRAME_MOTION_TEXT && data[4] <= FRAME_MOTION_ENTITY_BIN;
+    const bool motion = zero_ports && size >= 5 && data[4] >= FRAME_MOTION_TEXT && data[4] <= FRAME_MOTION_DOOR_BIN;
     if (motion && !g_key_to_fake.contains(key)) return;
     if (!g_key_to_fake.contains(key))
     {
@@ -139,7 +175,7 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
         car_motion_on_packet(key, data + 5, size - 5);
         return;
     }
-    if (zero_ports && size >= 5 && data[4] >= FRAME_MOTION_WHEELS_BIN && data[4] <= FRAME_MOTION_ENTITY_BIN)
+    if (zero_ports && size >= 5 && data[4] >= FRAME_MOTION_WHEELS_BIN && data[4] <= FRAME_MOTION_DOOR_BIN)
     {
         motion_bin_on_packet(data[4], key, data + 5, size - 5);
         return;
@@ -332,6 +368,7 @@ static auto open_udp(int port) -> bool
     }
     pt_log("PT|native tunnel udp link on 127.0.0.1:%u", local_port(g_udp));
     g_link = Link::Udp;
+    ensure_pump_thread();
     return true;
 }
 
@@ -436,6 +473,7 @@ auto transport_register(const Lua& lua) -> void
             g_channel = channel, g_link = Link::Steam;
             pt_log("PT|native tunnel steam link channel=%d", channel);
         }
+        if (ok) ensure_pump_thread();
         l.set_bool(ok);
         return 1;
     });

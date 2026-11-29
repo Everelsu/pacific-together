@@ -2,6 +2,7 @@
 //   Frame type 5: Car wheels + suspension (4 wheels x 8 floats = 144 bytes)
 //   Frame type 6: Car cosmetics + antenna batch (up to 4 slots in 113 bytes)
 //   Frame type 7: Universal entity motion batch (moving anomalies + loose items, up to 16/packet)
+//   Frame type 8: Car doors/hood/trunk batch (up to 6 slots in 161 bytes)
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -618,10 +619,134 @@ class EntityMotionEngine
     uint64_t sent_{}, recv_{};
 };
 
+// ---------------------------------------------------------------------------
+// Frame Type 8: Car Doors / Hood / Trunk Batch (6 slots in 161 bytes)
+//   0: FrontLeft, 1: FrontRight, 2: RearLeft, 3: RearRight, 4: Hood, 5: Trunk
+// ---------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct DoorBatchWire
+{
+    uint32_t world_hash;
+    uint32_t seq;
+    double host_time;
+    uint8_t mask;
+    CosmeticSlotWire slot[6];
+};
+#pragma pack(pop)
+static_assert(sizeof(DoorBatchWire) == 161, "DoorBatchWire must stay packed (161 bytes)");
+
+struct DoorGlide
+{
+    bool active{};
+    double at{};
+    CosmeticSlotWire from{};
+    CosmeticSlotWire to{};
+};
+
+class DoorBatchEngine
+{
+  public:
+    static constexpr double GLIDE_S = 0.075;
+
+    auto reset(uint32_t world_hash) -> void
+    {
+        world_hash_ = world_hash;
+        has_rx_seq_ = false;
+        last_rx_seq_ = 0;
+        tx_seq_ = 0;
+        stage_mask_ = 0;
+        for (int i = 0; i < 6; ++i) doors_[i] = {};
+    }
+
+    auto stage(int idx, float px, float py, float pz, float pitch, float yaw, float roll) -> bool
+    {
+        if (idx < 0 || idx >= 6) return false;
+        stage_mask_ |= static_cast<uint8_t>(1u << idx);
+        stage_slots_[idx] = {px, py, pz, pitch, yaw, roll};
+        return true;
+    }
+
+    auto flush(uint32_t world_hash, double host_time, DoorBatchWire& out) -> bool
+    {
+        if (world_hash != 0 && world_hash != tx_world_hash_)
+        {
+            tx_world_hash_ = world_hash;
+            tx_seq_ = 0;
+        }
+        out = {};
+        out.world_hash = world_hash;
+        out.seq = ++tx_seq_;
+        out.host_time = host_time;
+        out.mask = stage_mask_;
+        memcpy(out.slot, stage_slots_, sizeof(out.slot));
+        stage_mask_ = 0;
+        ++sent_;
+        return true;
+    }
+
+    auto ingest(const DoorBatchWire& pkt, double recv_time) -> bool
+    {
+        if (world_hash_ != 0 && pkt.world_hash != world_hash_) return false;
+        if (has_rx_seq_ && pkt.seq <= last_rx_seq_) return false;
+        for (int i = 0; i < 6; ++i)
+        {
+            if (!(pkt.mask & (1u << i)))
+            {
+                doors_[i].active = false;
+                continue;
+            }
+            const auto& c = pkt.slot[i];
+            if (!finite_bounded(c.px, 1e5) || !finite_bounded(c.py, 1e5) || !finite_bounded(c.pz, 1e5) ||
+                !finite_bounded(c.pitch, 3600.0) || !finite_bounded(c.yaw, 3600.0) || !finite_bounded(c.roll, 3600.0))
+                continue;
+            CosmeticSlotWire cur{};
+            bool settled = false;
+            if (doors_[i].active && sample_one(i, recv_time, cur, settled))
+                doors_[i].from = cur;
+            else
+                doors_[i].from = c;
+            doors_[i].to = c;
+            doors_[i].at = recv_time;
+            doors_[i].active = true;
+        }
+        last_rx_seq_ = pkt.seq;
+        has_rx_seq_ = true;
+        ++recv_;
+        return true;
+    }
+
+    auto sample_one(int idx, double now, CosmeticSlotWire& out, bool& settled) const -> bool
+    {
+        if (idx < 0 || idx >= 6 || !doors_[idx].active) return false;
+        const auto& d = doors_[idx];
+        double dt = std::max(0.0, now - d.at);
+        double u = std::min(1.0, dt / GLIDE_S);
+        out.px = static_cast<float>(d.from.px + (d.to.px - d.from.px) * u);
+        out.py = static_cast<float>(d.from.py + (d.to.py - d.from.py) * u);
+        out.pz = static_cast<float>(d.from.pz + (d.to.pz - d.from.pz) * u);
+        out.pitch = static_cast<float>(d.from.pitch + wrap_deg(d.to.pitch - d.from.pitch) * u);
+        out.yaw = static_cast<float>(d.from.yaw + wrap_deg(d.to.yaw - d.from.yaw) * u);
+        out.roll = static_cast<float>(d.from.roll + wrap_deg(d.to.roll - d.from.roll) * u);
+        settled = (dt >= GLIDE_S);
+        return true;
+    }
+
+    auto stats() const -> std::pair<uint64_t, uint64_t> { return {sent_, recv_}; }
+
+  private:
+    uint32_t world_hash_{}, tx_world_hash_{}, tx_seq_{}, last_rx_seq_{};
+    bool has_rx_seq_{};
+    uint8_t stage_mask_{};
+    CosmeticSlotWire stage_slots_[6]{};
+    DoorGlide doors_[6]{};
+    uint64_t sent_{}, recv_{};
+};
+
 static std::mutex g_mb_mx;
 static WheelMotionEngine g_wheels;
 static CosmeticBatchEngine g_cosmetics;
 static EntityMotionEngine g_entities;
+static DoorBatchEngine g_doors;
 
 } // namespace
 
@@ -653,6 +778,12 @@ auto motion_bin_on_packet(uint8_t frame_type, uint64_t /*from_key*/, const uint8
     else if (frame_type == 7)
     {
         g_entities.ingest(payload, size, now);
+    }
+    else if (frame_type == 8 && size == sizeof(DoorBatchWire))
+    {
+        DoorBatchWire pkt{};
+        memcpy(&pkt, payload, sizeof(pkt));
+        g_doors.ingest(pkt, now);
     }
 }
 
@@ -828,12 +959,68 @@ auto motion_bin_register(const Lua& lua) -> void
         l.set_number(roll);
         return 6;
     });
+    // --- Frame 8: Car Doors / Hood / Trunk Batch ---
+    lua.register_function("PTNative_DoorMotionReset", [](const Lua& l) -> int {
+        auto tok = lua_str_arg(l);
+        uint32_t h = tok.empty() ? 0u : fnv1a_32(tok.data(), tok.size());
+        std::lock_guard lock(g_mb_mx);
+        g_doors.reset(h);
+        return 0;
+    });
+    lua.register_function("PTNative_DoorMotionStage", [](const Lua& l) -> int {
+        bool ok = true;
+        int idx = static_cast<int>(mb_num(l, ok));
+        float px = static_cast<float>(mb_num(l, ok));
+        float py = static_cast<float>(mb_num(l, ok));
+        float pz = static_cast<float>(mb_num(l, ok));
+        float pitch = static_cast<float>(mb_num(l, ok));
+        float yaw = static_cast<float>(mb_num(l, ok));
+        float roll = static_cast<float>(mb_num(l, ok));
+        if (!ok) { l.set_bool(false); return 1; }
+        std::lock_guard lock(g_mb_mx);
+        l.set_bool(g_doors.stage(idx, px, py, pz, pitch, yaw, roll));
+        return 1;
+    });
+    lua.register_function("PTNative_DoorMotionFlush", [](const Lua& l) -> int {
+        auto tok = lua_str_arg(l);
+        if (tok.empty()) { l.set_bool(false); return 1; }
+        uint32_t h = fnv1a_32(tok.data(), tok.size());
+        DoorBatchWire pkt{};
+        {
+            std::lock_guard lock(g_mb_mx);
+            g_doors.flush(h, qpc_now(), pkt);
+        }
+        l.set_bool(transport_send_raw_unreliable_all(8, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)));
+        return 1;
+    });
+    lua.register_function("PTNative_DoorMotionSample", [](const Lua& l) -> int {
+        bool ok = true;
+        int idx = static_cast<int>(mb_num(l, ok));
+        if (!ok) return 0;
+        transport_pump_now();
+        CosmeticSlotWire s{};
+        bool settled = false;
+        bool found = false;
+        {
+            std::lock_guard lock(g_mb_mx);
+            found = g_doors.sample_one(idx, qpc_now(), s, settled);
+        }
+        if (!found) return 0;
+        l.set_number(s.px);
+        l.set_number(s.py);
+        l.set_number(s.pz);
+        l.set_number(s.pitch);
+        l.set_number(s.yaw);
+        l.set_number(s.roll);
+        l.set_bool(settled);
+        return 7;
+    });
     lua.register_function("PTNative_MotionBinStats", [](const Lua& l) -> int {
         std::lock_guard lock(g_mb_mx);
-        auto w = g_wheels.stats(), c = g_cosmetics.stats(), e = g_entities.stats();
+        auto w = g_wheels.stats(), c = g_cosmetics.stats(), e = g_entities.stats(), d = g_doors.stats();
         char b[256];
-        snprintf(b, sizeof(b), "wheels=%llu/%llu cosmetics=%llu/%llu entities=%llu/%llu",
-                 w.first, w.second, c.first, c.second, e.first, e.second);
+        snprintf(b, sizeof(b), "wheels=%llu/%llu cosmetics=%llu/%llu entities=%llu/%llu doors=%llu/%llu",
+                 w.first, w.second, c.first, c.second, e.first, e.second, d.first, d.second);
         l.set_string(b);
         return 1;
     });
@@ -897,7 +1084,22 @@ int main()
     assert(std::fabs(ex - 10.0) < 0.2);
     assert(std::fabs(eyaw - 45.0) < 0.5);
 
-    std::cout << "PASS motion_bin self-test (wheels + cosmetics + entities)\n";
+    // 4. Doors batch test
+    DoorBatchEngine de;
+    de.reset(world);
+    assert(de.stage(0, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f));
+    DoorBatchWire db1{}, db2{};
+    assert(de.flush(world, 1.00, db1));
+    assert(de.stage(0, 10.f, 0.f, 0.f, 0.f, 90.f, 0.f));
+    assert(de.flush(world, 1.05, db2));
+    assert(de.ingest(db1, 10.00));
+    assert(de.ingest(db2, 10.05));
+    CosmeticSlotWire ds{};
+    bool dsettled = false;
+    assert(de.sample_one(0, 10.0875, ds, dsettled)); // 0.0375 / 0.075 = 0.5
+    assert(!dsettled && std::fabs(ds.px - 5.0f) < 0.2f && std::fabs(ds.yaw - 45.0f) < 1.0f);
+
+    std::cout << "PASS motion_bin self-test (wheels + cosmetics + entities + doors)\n";
     return 0;
 }
 

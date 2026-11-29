@@ -2397,20 +2397,34 @@ LoopInGameThreadWithDelay(16,function()
     if common.netMode()~="client" or os.clock()<doorHold or (M.ga.mine and os.getenv("PT_MUTATE")~="guestauthdoors") then return end
     local car=theCar(false);if not car then return end
     local ct=car:GetTransform()
+    local useBin = PTNative_DoorMotionSample ~= nil and net.hostSupports("door-motion-bin")
+    local dslots = { SLOT_FrontLeftDoor = 0, SLOT_FrontRightDoor = 1, SLOT_RearLeftDoor = 2, SLOT_RearRightDoor = 3, SLOT_Hood = 4, SLOT_Trunk = 5 }
     -- doors at their targets and the car not moved since the last pass: nothing to set; redone every 0.25 s (a field of doorTargets' owner: locals limit)
     local tr,ro,S=ct.Translation,ct.Rotation,M.doorParked or {}
-    if S.t==doorTargets and S.x==tr.X and S.y==tr.Y and S.z==tr.Z and S.qx==ro.X and S.qy==ro.Y and S.qz==ro.Z and S.qw==ro.W and os.clock()-S.at<0.25 then return end
+    if not useBin and S.t==doorTargets and S.x==tr.X and S.y==tr.Y and S.z==tr.Z and S.qx==ro.X and S.qy==ro.Y and S.qz==ro.Z and S.qw==ro.W and os.clock()-S.at<0.25 then return end
     local settled=true
     for slot,part in pairs(doorsOf(car)) do
-        local m=doorTargets[slot]
-        if m and valid(part.MainMesh) then
-            if os.clock()-m.at<0.075 then settled=false end
-            local u=math.min(1,(os.clock()-m.at)/0.075)
-            m.shownP=kml():VLerp(m.fromP,m.p,u);m.shownR=kml():RLerp(m.fromR,m.r,u,true)
-            local mesh=part.MainMesh
+        local bx, by, bz, bp, byaw, br, bsettled
+        if useBin and dslots[slot] then
+            bx, by, bz, bp, byaw, br, bsettled = PTNative_DoorMotionSample(dslots[slot])
+        end
+        if bx and valid(part.MainMesh) then
+            if not bsettled then settled = false end
+            local mesh = part.MainMesh
             mesh:SetSimulatePhysics(false)
-            mesh:K2_SetWorldLocationAndRotation(kml():TransformLocation(ct,m.shownP),kml():TransformRotation(ct,m.shownR),false,{},true)
-            doorSwung[part:GetAddress()]=true
+            mesh:K2_SetWorldLocationAndRotation(kml():TransformLocation(ct, vec(bx, by, bz)), kml():TransformRotation(ct, { Pitch = bp, Yaw = byaw, Roll = br }), false, {}, true)
+            doorSwung[part:GetAddress()] = true
+        else
+            local m=doorTargets[slot]
+            if m and valid(part.MainMesh) then
+                if os.clock()-m.at<0.075 then settled=false end
+                local u=math.min(1,(os.clock()-m.at)/0.075)
+                m.shownP=kml():VLerp(m.fromP,m.p,u);m.shownR=kml():RLerp(m.fromR,m.r,u,true)
+                local mesh=part.MainMesh
+                mesh:SetSimulatePhysics(false)
+                mesh:K2_SetWorldLocationAndRotation(kml():TransformLocation(ct,m.shownP),kml():TransformRotation(ct,m.shownR),false,{},true)
+                doorSwung[part:GetAddress()]=true
+            end
         end
     end
     M.doorParked=settled and{t=doorTargets,at=os.clock(),x=tr.X,y=tr.Y,z=tr.Z,qx=ro.X,qy=ro.Y,qz=ro.Z,qw=ro.W}or nil
@@ -2438,17 +2452,36 @@ LoopInGameThreadWithDelay(50, function()
         local car = theCar(true)
         if not car then return end
         M.swingWork = M.swingWork + 1
+        local guests = net.guests()
+        local allowBin = PTNative_DoorMotionStage ~= nil and PTNative_DoorMotionFlush ~= nil
+            and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
+        local wantBin, wantTxt = false, false
+        for _, pc in ipairs(guests) do
+            if allowBin and net.peerSupports(pc, "door-motion-bin") then wantBin = true
+            elseif net.peerSupports(pc, "door-motion") then wantTxt = true end
+        end
+        local dslots = { SLOT_FrontLeftDoor = 0, SLOT_FrontRightDoor = 1, SLOT_RearLeftDoor = 2, SLOT_RearRightDoor = 3, SLOT_Hood = 4, SLOT_Trunk = 5 }
         local rows,ct={},car:GetTransform()
         for slot,d in pairs(doorsOf(car)) do
             local mesh=d.MainMesh
             if valid(mesh) and mesh:IsSimulatingPhysics(FName("None")) then
                 local p=kml():InverseTransformLocation(ct,mesh:K2_GetComponentLocation())
                 local r=kml():InverseTransformRotation(ct,mesh:K2_GetComponentRotation())
-                rows[#rows+1]=string.format("%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f",slot,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll)
+                if wantBin and dslots[slot] then
+                    PTNative_DoorMotionStage(dslots[slot], p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll)
+                end
+                if wantTxt then
+                    rows[#rows+1]=string.format("%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f",slot,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll)
+                end
             end
         end
-        for _,pc in ipairs(net.guests()) do
-            if net.peerSupports(pc,"door-motion") then net.toGuest(pc,"g.motion.doors",net.worldToken().."\n"..car:GetFName():ToString().."\n"..table.concat(rows,"\n")) end
+        local binSent = wantBin and PTNative_DoorMotionFlush(net.worldToken()) or false
+        if wantTxt or (wantBin and not binSent) then
+            for _,pc in ipairs(guests) do
+                if (not binSent or not net.peerSupports(pc,"door-motion-bin")) and net.peerSupports(pc,"door-motion") then
+                    net.toGuest(pc,"g.motion.doors",net.worldToken().."\n"..car:GetFName():ToString().."\n"..table.concat(rows,"\n"))
+                end
+            end
         end
         for _, d in pairs(doorsOf(car)) do
             local m = valid(d) and d.MainMesh

@@ -859,6 +859,9 @@ local function scanMoves()
     poseRows, poseBytes = {}, 0
     -- a resting item is read every ~5 s, a new or moving one every tick (all of them each tick held host frames, playtest 2026-10-31)
     local now = os.clock()
+    local useBin = PTNative_EntityMotionStage ~= nil and PTNative_EntityMotionFlush ~= nil
+        and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
+    local staged = false
     for id, e in pairs(ents) do
         if e.kind == "W" and (now < (e.hotUntil or 0) or now >= (e.moveAt or 0)) and entityAlive(e) then
             e.moveAt = now + 4 + math.random() * 2
@@ -868,13 +871,22 @@ local function scanMoves()
                 or (not NOROTATE and (turned(r.Pitch, p[4]) or turned(r.Yaw, p[5]) or turned(r.Roll, p[6]))) then
                 e.pos, e.hotUntil = { l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll }, now + 5
                 e.movedAt, e.moving = now, true
+                if useBin then
+                    local okv, v = pcall(function() return e.actor:GetVelocity() end)
+                    local vx, vy, vz = okv and v and v.X or 0, okv and v and v.Y or 0, okv and v and v.Z or 0
+                    if PTNative_EntityMotionStage("I:" .. id, l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll, vx, vy, vz) then staged = true end
+                end
                 if p or not NOROTATE then sendPose(e, l, r, false) end
             elseif e.moving and now - e.movedAt >= 0.3 then
                 e.moving = false
+                if useBin then
+                    if PTNative_EntityMotionStage("I:" .. id, l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll, 0, 0, 0) then staged = true end
+                end
                 sendPose(e, l, r, true)
             end
         end
     end
+    if staged then PTNative_EntityMotionFlush(net.worldToken()) end
     if #poseRows > 0 then
         for _,pc in ipairs(net.guests())do
             local rows=poseRows
@@ -1278,12 +1290,21 @@ LoopInGameThreadWithDelay(16, function()
         end
         local m = e.motion
         if m and entityAlive(e) then
-            local a, b, u = itemMotion.sample(m, os.clock())
-            local p = {}
-            for _, k in ipairs({"X", "Y", "Z"}) do p[k] = a.p[k] + (b.p[k] - a.p[k]) * u end
-            local r = KML:RLerp(a.r, b.r, u, true)
-            e.actor:K2_SetActorLocationAndRotation(p, r, false, {}, true)
-            if (not m.lastReceivedAt or os.clock()-m.lastReceivedAt>1) and (#m==1 or (u>=1 and b==m[#m]))then e.motion=nil end
+            local bx, by, bz, bp, byaw, br
+            if PTNative_EntityMotionSample and net.hostSupports("entity-motion-bin") then
+                bx, by, bz, bp, byaw, br = PTNative_EntityMotionSample("I:" .. id)
+            end
+            if bx then
+                e.actor:K2_SetActorLocationAndRotation({ X = bx, Y = by, Z = bz }, { Pitch = bp, Yaw = byaw, Roll = br }, false, {}, true)
+                if not m.lastReceivedAt or os.clock() - m.lastReceivedAt > 1.2 then e.motion = nil end
+            else
+                local a, b, u = itemMotion.sample(m, os.clock())
+                local p = {}
+                for _, k in ipairs({"X", "Y", "Z"}) do p[k] = a.p[k] + (b.p[k] - a.p[k]) * u end
+                local r = KML:RLerp(a.r, b.r, u, true)
+                e.actor:K2_SetActorLocationAndRotation(p, r, false, {}, true)
+                if (not m.lastReceivedAt or os.clock()-m.lastReceivedAt>1) and (#m==1 or (u>=1 and b==m[#m]))then e.motion=nil end
+            end
         end
         if e.motion then busy = true end
     end
