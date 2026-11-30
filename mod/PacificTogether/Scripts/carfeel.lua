@@ -181,17 +181,23 @@ net.on("g.feel.c", function(_, data)
     end
 end)
 
+local scrapeAt = 0
 LoopInGameThreadWithDelay(100, function()
     role = mode()
     local ok, err = pcall(function()
         if active() then hookAudio() else unhookAudio() end
         if role == "client" then
             refreshGuest()
-            -- the posed car copy hits the ground and the game spawns its metal scrape sound actor; the host hears the real hits
+            -- the posed car copy hits the ground and the game spawns its metal scrape sound actor; the host hears the real hits.
+            -- While parked (speed ~0), throttle the scan to 2 Hz instead of 10 Hz (saves ~350 ms/min of idle FindAllOf).
             if os.getenv("PT_MUTATE") ~= "noscrapedrop" then
-                -- polled on the game thread: a NotifyOnNewObject callback ran Lua off it and corrupted the Lua state (guest crash in
-                -- luaH_next on getting out of the car, garage play 2026-10-24)
-                for _, a in ipairs(FindAllOf("BP_CarScrapeFX_C") or {}) do if valid(a) then a:K2_DestroyActor() end end
+                local t = now()
+                if (feel and (feel.cs or 0) > 0.02) or t - scrapeAt >= 0.5 then
+                    scrapeAt = t
+                    -- polled on the game thread: a NotifyOnNewObject callback ran Lua off it and corrupted the Lua state (guest crash in
+                    -- luaH_next on getting out of the car, garage play 2026-10-24)
+                    for _, a in ipairs(FindAllOf("BP_CarScrapeFX_C") or {}) do if valid(a) then a:K2_DestroyActor() end end
+                end
             end
         elseif role == "listen" then hostCarTick() end
     end)

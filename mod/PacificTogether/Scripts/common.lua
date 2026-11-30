@@ -117,17 +117,74 @@ FindAllOf, FindFirstOf = counted("FindAllOf", FindAllOf), counted("FindFirstOf",
 local SINGLE = { DrivingGameInstance = true, BP_ResourceManager_C = true, BP_InventoryManager_C = true, BP_MainCharacterManager_C = true,
     BP_CarManager_C = true, BP_StatusEffectManager_C = true, BP_ProgressionManager_C = true, BP_QuestManager_C = true,
     BP_DialogueManager_C = true, MessageSystem = true, InventorySystem = true, BP_SaveGameManager_C = true, BP_MusicManager_C = true,
-    BP_ToDManager_C = true, BP_StormManager_C = true,
+    BP_ToDManager_C = true, BP_StormManager_C = true, BP_AmbienceManager_C = true, BP_Garage_LuckyJunkHeap_C = true,
     BP_FeedbackManager_C = true, BP_HighlightManager_C = true } -- carfeel.lua: ~500 lookups a minute on a rendered host (PT|perf 2026-11-12)
-local singles = {}
+local singles, singleMiss = {}, {}
 local rawFirst = FindFirstOf
 function FindFirstOf(class)
     if not SINGLE[class] then return rawFirst(class) end
     local o = M.resolve(singles[class])
     if o then return o end
+    local t = os.clock()
+    if singleMiss[class] and t - singleMiss[class] < 0.25 then return CreateInvalidObject() end
     o = rawFirst(class)
-    if live(o) then singles[class] = M.lease(o) end
+    if live(o) then
+        singles[class], singleMiss[class] = M.lease(o), nil
+    else
+        singleMiss[class] = t
+    end
     return o
+end
+
+-- Short-TTL FindAllOf cache for hot polled classes (PT|perf showed 3,000+ ms/min spent scanning GUObjectArray for
+-- zero-instance hazards/boons in the garage, MusicTrack, PlayerController, characters, car, screens, and singletons).
+-- Cleared on every map load; live() filters out any PendingKill objects on every cache hit.
+local ALL_TTL = {
+    MusicTrack = 30.0,
+    BP_GarageInstallation_Spawner_C = 2.0,
+    BP_Garage_InventingBench_C = 2.0,
+    BP_Garage_LuckyJunkHeap_C = 2.0,
+    BP_GarageTransferTube_C = 2.0,
+    BP_Carpart_Internal_GobblerScreen_C = 1.0,
+    BP_CarPart_Cosmetic_Bobble_Base_C = 1.0,
+    BP_CarPart_Cosmetic_Antenna_Base_C = 1.0,
+    BP_Boon_Healer_C = 1.0,
+    BP_Boon_Charging_C = 1.0,
+    BP_Boon_Frame_Shelter_Health_C = 1.0,
+    BP_ZoneStorm_Base_C = 1.0,
+    BP_Resource_Narrative_Q01_RadioBitsGrabbable_C = 1.0,
+    BP_LevelTransition_ExitPortal_C = 0.5,
+    BP_PlayerCarNew_C = 0.25,
+    PlayerController = 0.15,
+    PDP_MainCharacter_C = 0.15,
+    BaseCharacter = 0.15,
+    BP_Hazard_Leech_C = 0.25,
+    BP_Hazard_Tesla_C = 0.25,
+    BP_Hazard_PartStealer_C = 0.25,
+    BP_Base_Hazard_C = 0.25,
+    BP_Crash_Complex_Foliage_Base_C = 0.25,
+    AC_PlayerHealthReceiverHelper_C = 0.25,
+}
+local allCache = {}
+local rawAll = FindAllOf
+function FindAllOf(class, ...)
+    local ttl = select("#", ...) == 0 and (ALL_TTL[class] or (SINGLE[class] and 0.5))
+    if not ttl then return rawAll(class, ...) end
+    local t = os.clock()
+    local e = allCache[class]
+    if e and t - e.at < ttl then
+        local list = e.list
+        if #list == 0 then return nil end
+        local out = {}
+        for i = 1, #list do
+            local o = list[i]
+            if live(o) then out[#out + 1] = o end
+        end
+        return #out > 0 and out or nil
+    end
+    local r = rawAll(class)
+    allCache[class] = { at = t, list = r or {} }
+    return r
 end
 -- the cached singleton or nil: module-local first() helpers looped FindAllOf (26 CarManager lookups a second on the host)
 -- Keys are polled on the game thread (PlayerController:IsInputKeyDown, edge-detected every 30 ms). A RegisterKeyBind callback runs Lua on
@@ -164,7 +221,7 @@ function M.first(class)
     for _, x in ipairs(FindAllOf(class) or {}) do if live(x) then return x end end
 end
 -- the cached controller and world too: a freed object's address can come back as another object, which IsValid cannot tell
-local function forget() singles, cachedPC, cachedWorld, pcLease, worldLease = {}, nil, nil, nil, nil end
+local function forget() singles, singleMiss, allCache, cachedPC, cachedWorld, pcLease, worldLease = {}, {}, {}, nil, nil, nil, nil end
 RegisterLoadMapPreHook(forget)
 RegisterLoadMapPostHook(forget)
 

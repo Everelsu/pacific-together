@@ -72,6 +72,7 @@ local function spec(it, p)
     end
     if t.IP_Tintable then s=s..require("itemtint").spec(it) end
     if t.IP_ToggleableLight then s=s..require("itemlight").spec(it) end
+    if t.IP_AltMeshes then s=s..require("itemmesh").spec(it) end
     return s
 end
 
@@ -85,6 +86,7 @@ local function setProps(it, p, s)
     end
     if t.IP_Tintable then require("itemtint").set(it,s) end
     if t.IP_ToggleableLight then require("itemlight").set(it,s) end
+    if t.IP_AltMeshes then require("itemmesh").set(it,s) end
 end
 
 -- spec string -> list of item instances

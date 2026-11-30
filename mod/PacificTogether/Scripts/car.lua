@@ -129,10 +129,14 @@ local function archPath(it)
 end
 local function archObject(p)
     if p:sub(1, 1) ~= "/" then p = PREFIX .. p end
+    M.archCache = M.archCache or {}
+    local cached = M.archCache[p]
+    if valid(cached) then return cached end
     local full = p .. "." .. p:match("([^/]+)$")
     local o = StaticFindObject(full)
     if not valid(o) then o = LoadAsset(full) end
-    return valid(o) and o or nil
+    if valid(o) then M.archCache[p] = o; return o end
+    return nil
 end
 local function manifestation(cm, name)
     local r, r2 = {}, {}
@@ -143,7 +147,7 @@ end
 
 -- property components of a part (health, fuel, battery), cached per manifestation
 local classes, compCache = nil, {}
-RegisterLoadMapPreHook(function() classes, compCache = nil, {} end)
+RegisterLoadMapPreHook(function() classes, compCache, M.archCache, M.lastPartsSig, M.lastPartsCar, M.lastPartsMap, M.lastPartsAt = nil, {}, {}, nil, nil, nil, nil end)
 local function propComps(m)
     classes = classes or {
         h = StaticFindObject(COMP .. "BP_HealthComponent.BP_HealthComponent_C"),
@@ -318,9 +322,9 @@ local function sample(car, cm)
     pcall(function() hb = car.VehicleController:GetParkingBrakeActive() end)
     local lines = { string.format("H\t%d\t%d\t%d\t%d\t%d", ign, cm.MyCarGearBox, cm.CarLightsOn and 1 or 0, hb and 1 or 0, doors) }
     lines[#lines + 1] = "C\t" .. car:GetFName():ToString()
-    -- the part lines (about 30 slots, ~100 UE calls) are rebuilt at 1 Hz, or at once after a UpdatedCarEquip; the H and R lines
-    -- stay at the tick's rate (health, fuel and battery drift slowly: the guest sees them 1 s late at most)
-    if partsAt < 0 or os.clock() - partsAt > 1 or partsCar ~= car:GetAddress() then
+    -- the part lines (about 30 slots, ~100 UE calls) are rebuilt at 0.5 Hz when idle, or at once after UpdatedCarEquip / health change;
+    -- the H and R lines stay at the tick's rate (fuel/battery drift slowly)
+    if partsAt < 0 or os.clock() - partsAt > 2 or partsCar ~= car:GetAddress() then
         local n = 0
         local pl = {}
         cont.Slots:ForEach(function(_, e)
@@ -348,15 +352,24 @@ local function sample(car, cm)
     for _, l in ipairs(partLines) do lines[#lines + 1] = l end
     local n = partCount
     -- an open door's mesh simulates physics, which detaches it (its "relative" transform is then the world's): its pose
-    -- goes in the car's own space
-    local ct = car:GetTransform()
+    -- goes in the car's own space. When every guest supports door-motion, car_doors.lua already streams 60 FPS door poses,
+    -- so emit a constant presence marker to avoid resending the full 6 KB g.car.s state twice a second while a door sways.
+    local allDoorMotion = true
+    for _, g in ipairs(net.guests()) do
+        if not net.peerSupports(g, "door-motion") then allDoorMotion = false; break end
+    end
+    local ct = not allDoorMotion and car:GetTransform() or nil
     for slot, d in pairs(doorsOf(car)) do
         pcall(function()
             local m = d.MainMesh
             if not m:IsSimulatingPhysics(FName("None")) then return end
-            local l = kml():InverseTransformLocation(ct, m:K2_GetComponentLocation())
-            local r = kml():InverseTransformRotation(ct, m:K2_GetComponentRotation())
-            lines[#lines + 1] = string.format("R\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f", slot, l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll)
+            if allDoorMotion then
+                lines[#lines + 1] = "R\t" .. slot .. "\t0\t0\t0\t0\t0\t0"
+            else
+                local l = kml():InverseTransformLocation(ct, m:K2_GetComponentLocation())
+                local r = kml():InverseTransformRotation(ct, m:K2_GetComponentRotation())
+                lines[#lines + 1] = string.format("R\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f", slot, l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll)
+            end
         end)
     end
     lines[#lines + 1] = "E\t" .. n
@@ -436,7 +449,7 @@ local function hostTick()
     -- while driving, and the guest's own pawn waited minutes for room (hand play 2026-10-24). Ignition, gear, lights, handbrake and
     -- doors (the H line) still go at once; the rest at most twice a second.
     local h = s:match("^[^\n]*")
-    if #guests ~= lastGuests or h ~= lastH or (s ~= lastSent and (healthDirty or t - lastAt >= 0.5)) or t - lastAt > 3 then
+    if #guests ~= lastGuests or h ~= lastH or (s ~= lastSent and (healthDirty or t - lastAt >= 0.5)) or t - lastAt > 8 then
         net.toGuests("g.car.s", s)
         lastSent, lastAt, lastGuests, lastH = s, t, #guests, h
         healthDirty=false
@@ -1253,8 +1266,8 @@ local function hookTick(car)
     tickHooked = pcall(RegisterHook, car:GetClass():GetFullName():gsub("^%S+ ", "") .. ":ReceiveTick", function(self)
         if tickStep and self:get():GetFullName() == followed then
             tickAt = os.clock(); updatePassengerView(); tickStep(); stepGlides()
-        elseif common.netMode() == "listen" and (hostRiding or next(glides)) then
-            if hostRiding and M.passengerView then updatePassengerView() end
+        elseif M.ga.mine or (common.netMode() == "listen" and (hostRiding or next(glides))) then
+            if M.passengerView then updatePassengerView() end
             stepGlides()
         end
     end)
@@ -1486,9 +1499,11 @@ M.follow = function(car) if followed ~= car:GetFullName() then follow(car) end e
 -- the guest's own copy of the car and its part actors
 local function dedupe(car)
     for _, c in ipairs(localCopies()) do
-        local n = 0
-        for _, a in ipairs(FindAllOf("Actor") or {}) do
-            if valid(a) and same(a:GetAttachParentActor(), c) then a:K2_DestroyActor(); n = n + 1 end
+        local n, att = 0, {}
+        pcall(function() c:GetAttachedActors(att, true) end)
+        for _, e in ipairs(att) do
+            local a = e:get()
+            if valid(a) then a:K2_DestroyActor(); n = n + 1 end
         end
         log("PT|car destroying local copy %s (%d parts)", c:GetFullName(), n)
         c:K2_DestroyActor()
@@ -1496,6 +1511,7 @@ local function dedupe(car)
     local cm = carManager()
     if cm and not same(cm.NewCarActor, car) then
         cm.NewCarActor = car
+        M.lastPartsSig, M.lastPartsCar, M.lastPartsMap, M.lastPartsAt = nil, nil, nil, nil
         pcall(function() car["Update Car MPC"](car) end)
     end
 end
@@ -1856,77 +1872,106 @@ local function applyState(data)
     if not cm or not cont then return end
     local car = theCar(false)
     local head, parts, count, n, swing, hostKey, boxes = nil, {}, 0, nil, {}, nil, nil
+    local pbLines = {}
     for line in data:gmatch("[^\n]+") do
-        local f = {}
-        for x in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
-        if f[1] == "H" then head = f
-        elseif f[1] == "C" then hostKey = f[2]
-        elseif f[1] == "P" then parts[f[2]] = { arch = f[3], h = tonumber(f[4]), f = tonumber(f[5]), b = tonumber(f[6]) }; count = count + 1
-        elseif f[1] == "R" then swing[f[2]] = { vec(tonumber(f[3]), tonumber(f[4]), tonumber(f[5])), { Pitch = tonumber(f[6]), Yaw = tonumber(f[7]), Roll = tonumber(f[8]) } }
-        elseif f[1] == "B" then
-            boxes = {}
-            for slot, c in (f[2] or ""):gmatch("([^,=]+)=(%d+)") do boxes[slot] = tonumber(c) end
-        elseif f[1] == "E" then n = tonumber(f[2]) end
+        local tag = line:sub(1, 2)
+        if tag == "P\t" then
+            count = count + 1
+            pbLines[#pbLines + 1] = line
+        elseif tag == "B\t" then
+            pbLines[#pbLines + 1] = line
+        else
+            local f = {}
+            for x in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
+            if f[1] == "H" then head = f
+            elseif f[1] == "C" then hostKey = f[2]
+            elseif f[1] == "R" then swing[f[2]] = { vec(tonumber(f[3]), tonumber(f[4]), tonumber(f[5])), { Pitch = tonumber(f[6]), Yaw = tonumber(f[7]), Roll = tonumber(f[8]) } }
+            elseif f[1] == "E" then n = tonumber(f[2]) end
+        end
     end
     -- a truncated message must never look like "the host has no parts"
     if not head or n ~= count then log("PT|error car state message incomplete"); return end
     wheels.setHostKey(hostKey)
-    local changed = 0
-    cont.Slots:ForEach(function(_, e)
-        local slot = e:get()
-        local name = slotName(slot)
-        local want, it = parts[name], itemOf(slot)
-        if M.slotHeld(name) then return end -- the guest just swapped or repaired this part itself (guestswap.lua, guestact.lua)
-        if not want then
-            healthTargets[name] = nil
-            if it then slot:RemoveAllItems({}); changed = changed + 1; log("PT|car part removed %s", name); if ov.settled() then ov.post("%d car part{s} changed by the host", "info", "carpart") end end
-            return
-        end
-        local curMan = car and manifestation(cm, name) or nil
-        if not it or archPath(it) ~= want.arch or (car and not (curMan and same(curMan:GetAttachParentActor(), car))) then
-            local arch = archObject(want.arch)
-            if not arch then log("PT|error car archetype not found %s", want.arch); return end
-            if it then slot:RemoveAllItems({}) end
-            slot:SetItem(arch:CreateInstance(UEHelpers.GetWorldContextObject(), 0), {})
-            changed = changed + 1
-            log("PT|car part installed %s %s", name, want.arch)
-            -- the part swap alone leaves the old trunk grid; the game's upgrade call rebuilds it
-            local tier = tonumber(want.arch:match("IA_Trunk_Storage_Tier(%d)"))
-            if tier then
-                local ok, err = pcall(function() cm:UpgradeCarStorageTrunk(tier) end)
-                log("PT|car trunk storage tier %d %s", tier, ok and "applied" or tostring(err))
-                if os.getenv("PT_MUTATE") ~= "notrunkfix" then require("loot").reapply("I:Inventory_Trunk") end
+    local carAddr = car and car:GetAddress() or 0
+    local partsSig = table.concat(pbLines, "\n")
+    local partsSkip = carAddr ~= 0 and partsSig == M.lastPartsSig and carAddr == M.lastPartsCar
+        and not next(healthTargets) and (os.clock() - (M.lastPartsAt or 0) < 10)
+    if not partsSkip then
+        for i = 1, #pbLines do
+            local f = {}
+            for x in (pbLines[i] .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
+            if f[1] == "P" then
+                parts[f[2]] = { arch = f[3], h = tonumber(f[4]), f = tonumber(f[5]), b = tonumber(f[6]) }
+            elseif f[1] == "B" then
+                boxes = {}
+                for slot, c in (f[2] or ""):gmatch("([^,=]+)=(%d+)") do boxes[slot] = tonumber(c) end
             end
-            if ov.settled() then ov.post("%d car part{s} changed by the host", "info", "carpart") end
         end
-        if want.h or want.f or want.b then
-            local m = manifestation(cm, name)
-            if m then
-                local c = propComps(m)
-                local h, f, b = readPart(c)
-                if want.h and (not h or math.abs(h - want.h) > 0.05) then
-                    if h and os.getenv("PT_MUTATE") ~= "healthretryonly" then c.h:SetHealth(want.h); changed = changed + 1 end
-                    retryHealth(name, want.arch, want.h)
-                else healthTargets[name] = nil end
-                if want.f and f and math.abs(f - want.f) > 0.05 then c.f["Set Fuel"](c.f, want.f); changed = changed + 1 end
-                if want.b and b and math.abs(b - want.b) > 0.05 then c.b["Set Battery"](c.b, want.b); changed = changed + 1 end
-            elseif want.h then retryHealth(name, want.arch, want.h) end
-        else healthTargets[name] = nil end
-    end)
-    M.trunkFix(cm, parts)
-    if changed > 0 then
-        pcall(function() cm:UpdateAggregateFuel() end)
-        pcall(function() cm:UpdateAggregateBattery() end)
-        pcall(function() cm:UpdateAggregateHealth() end)
-    end
-    -- the host's slot boxes (B line; an older host sends none: leave the guest's game alone)
-    if boxes and car and os.getenv("PT_MUTATE") ~= "noslotbox" then
-        for slot, a in pairs(interactives(car)) do
-            pcall(function()
-                local want, c = boxes[slot] or 0, a.Box:GetCollisionEnabled()
-                if c ~= want then a.Box:SetCollisionEnabled(want); log("PT|car slot box %s %d -> %d", slot, c, want) end
-            end)
+        local changed, anyHeld = 0, false
+        cont.Slots:ForEach(function(_, e)
+            local slot = e:get()
+            local name = slotName(slot)
+            local want, it = parts[name], itemOf(slot)
+            if M.slotHeld(name) then anyHeld = true; return end -- the guest just swapped or repaired this part itself (guestswap.lua, guestact.lua)
+            if not want then
+                healthTargets[name] = nil
+                if it then slot:RemoveAllItems({}); changed = changed + 1; log("PT|car part removed %s", name); if ov.settled() then ov.post("%d car part{s} changed by the host", "info", "carpart") end end
+                return
+            end
+            local curMan = car and manifestation(cm, name) or nil
+            if not it or archPath(it) ~= want.arch or (car and not (curMan and same(curMan:GetAttachParentActor(), car))) then
+                local arch = archObject(want.arch)
+                if not arch then log("PT|error car archetype not found %s", want.arch); return end
+                if it then slot:RemoveAllItems({}) end
+                slot:SetItem(arch:CreateInstance(UEHelpers.GetWorldContextObject(), 0), {})
+                changed = changed + 1
+                log("PT|car part installed %s %s", name, want.arch)
+                -- the part swap alone leaves the old trunk grid; the game's upgrade call rebuilds it
+                local tier = tonumber(want.arch:match("IA_Trunk_Storage_Tier(%d)"))
+                if tier then
+                    local ok, err = pcall(function() cm:UpgradeCarStorageTrunk(tier) end)
+                    log("PT|car trunk storage tier %d %s", tier, ok and "applied" or tostring(err))
+                    if os.getenv("PT_MUTATE") ~= "notrunkfix" then require("loot").reapply("I:Inventory_Trunk") end
+                end
+                if ov.settled() then ov.post("%d car part{s} changed by the host", "info", "carpart") end
+            end
+            if want.h or want.f or want.b then
+                local m = manifestation(cm, name)
+                if m then
+                    local c = propComps(m)
+                    local h, f, b = readPart(c)
+                    if want.h and (not h or math.abs(h - want.h) > 0.05) then
+                        if h and os.getenv("PT_MUTATE") ~= "healthretryonly" then c.h:SetHealth(want.h); changed = changed + 1 end
+                        retryHealth(name, want.arch, want.h)
+                    else healthTargets[name] = nil end
+                    if want.f and f and math.abs(f - want.f) > 0.05 then c.f["Set Fuel"](c.f, want.f); changed = changed + 1 end
+                    if want.b and b and math.abs(b - want.b) > 0.05 then c.b["Set Battery"](c.b, want.b); changed = changed + 1 end
+                elseif want.h then retryHealth(name, want.arch, want.h) end
+            else healthTargets[name] = nil end
+        end)
+        M.lastPartsMap = parts
+        M.trunkFix(cm, parts)
+        if changed > 0 then
+            pcall(function() cm:UpdateAggregateFuel() end)
+            pcall(function() cm:UpdateAggregateBattery() end)
+            pcall(function() cm:UpdateAggregateHealth() end)
         end
+        -- the host's slot boxes (B line; an older host sends none: leave the guest's game alone)
+        if boxes and car and os.getenv("PT_MUTATE") ~= "noslotbox" then
+            for slot, a in pairs(interactives(car)) do
+                pcall(function()
+                    local want, c = boxes[slot] or 0, a.Box:GetCollisionEnabled()
+                    if c ~= want then a.Box:SetCollisionEnabled(want); log("PT|car slot box %s %d -> %d", slot, c, want) end
+                end)
+            end
+        end
+        if carAddr ~= 0 and not anyHeld and not next(healthTargets) then
+            M.lastPartsSig, M.lastPartsCar, M.lastPartsAt = partsSig, carAddr, os.clock()
+        else
+            M.lastPartsSig, M.lastPartsCar, M.lastPartsAt = nil, nil, nil
+        end
+    elseif M.lastPartsMap then
+        M.trunkFix(cm, M.lastPartsMap)
     end
     -- car-level state
     local ign, gear, lights, hb, doors = tonumber(head[2]), tonumber(head[3]), head[4] == "1", head[5] == "1", tonumber(head[6])
@@ -2156,6 +2201,12 @@ StaticFindObject("/Script/Engine.Default__InputSettings").ActionMappings:ForEach
             if not (hm and hm.Enabled) then return end
             net.toHost("g.car.ctl", action)
         end)
+    elseif name == "Interact" and key:find("^Gamepad_") and not abilityKeyBound["interact:" .. key] then
+        abilityKeyBound["interact:" .. key] = true
+        common.onKey(key, function()
+            local m = common.netMode()
+            if (m == "client" and riding) or (m == "listen" and hostRiding) then ctlWanted = true end
+        end)
     else
         -- Bind car ability slot hotkeys (e.g. Ability1..4 / CarAbility_1..4) so a seated guest can fire car abilities
         local slotNum = name:find("Ability", 1, true) and tonumber(name:match("([1-4])$"))
@@ -2176,14 +2227,112 @@ StaticFindObject("/Script/Engine.Default__InputSettings").ActionMappings:ForEach
 end)
 M.isRiding = function() return riding ~= nil end
 
--- Guest driving (owner 2026-11-08): whoever sits at the wheel drives. A guest who got in by the driver's door (car.enter "D")
--- while the host is not driving sits there, and its W/S/A/D/Space drive the host's car through the car's own input handlers
--- (what the test bot's drive does); the host still simulates it, so the guest sees it through the usual follow. The guest turns
--- the key and shifts with E. The host rides by E on the passenger door, or takes the wheel by the driver's door.
--- shortcut: keyboard only, physics stay on the host (guest input lag = ping + follow delay); gamepad axes or guest-side physics next
-local DRIVE_KEYS = { W = true, S = true, A = true, D = true, SpaceBar = true }
-local keyStructs = {}
-for k in pairs(DRIVE_KEYS) do keyStructs[k] = { KeyName = FName(k) } end
+-- Guest driving (owner 2026-11-08): whoever sits at the wheel drives. Supports both keyboard (W/S/A/D/Space) and
+-- analog gamepad controls (RT/LT triggers, Left Stick X with deadzone, handbrake, plus any custom InputSettings bindings).
+-- Outside the garage guestauth.lua simulates locally on the guest for zero input lag; inside the garage (or when toggled
+-- off with F9) these analog inputs stream to the host via g.car.drive.
+do
+    local DEADZONE = 0.12
+    local function k(name) return { KeyName = FName(name) } end
+    local kb = { W = k("W"), S = k("S"), A = k("A"), D = k("D"), SpaceBar = k("SpaceBar") }
+    local gp = {
+        rt = k("Gamepad_RightTriggerAxis"),
+        lt = k("Gamepad_LeftTriggerAxis"),
+        rtBtn = k("Gamepad_RightTrigger"),
+        ltBtn = k("Gamepad_LeftTrigger"),
+        lx = k("Gamepad_LeftX"),
+        hbFallback = k("Gamepad_FaceButton_Right"),
+    }
+    local extraThrottle, extraBrake, extraSteer, extraHb = {}, {}, {}, {}
+    local seen = {}
+    local function addUnique(list, tag, entry)
+        if seen[tag] then return end
+        seen[tag] = true
+        list[#list + 1] = entry
+    end
+    local function isAnalogKey(kn)
+        return kn:find("Axis", 1, true) ~= nil or kn:find("LeftX", 1, true) ~= nil or kn:find("LeftY", 1, true) ~= nil
+            or kn:find("RightX", 1, true) ~= nil or kn:find("RightY", 1, true) ~= nil
+    end
+    pcall(function()
+        local is = StaticFindObject("/Script/Engine.Default__InputSettings")
+        if is and is:IsValid() then
+            if is.AxisMappings then
+                is.AxisMappings:ForEach(function(_, wrapped)
+                    local b = wrapped:get()
+                    local low, kn, sc = b.AxisName:ToString():lower(), b.Key.KeyName:ToString(), b.Scale or 1
+                    local entry = { key = k(kn), scale = sc, analog = isAnalogKey(kn) }
+                    if low:find("carthrottle", 1, true) or low == "throttle" then
+                        addUnique(extraThrottle, "th:" .. kn .. ":" .. tostring(sc), entry)
+                    elseif low:find("carbrake", 1, true) or low == "brake" then
+                        addUnique(extraBrake, "br:" .. kn .. ":" .. tostring(sc), entry)
+                    elseif low:find("carsteer", 1, true) or low == "steer" then
+                        addUnique(extraSteer, "st:" .. kn .. ":" .. tostring(sc), entry)
+                    elseif low:find("handbrake", 1, true) or low:find("parkingbrake", 1, true) then
+                        addUnique(extraHb, "hb:" .. kn, { key = k(kn) })
+                    end
+                end)
+            end
+            if is.ActionMappings then
+                is.ActionMappings:ForEach(function(_, wrapped)
+                    local b = wrapped:get()
+                    local low, kn = b.ActionName:ToString():lower(), b.Key.KeyName:ToString()
+                    if low:find("handbrake", 1, true) or low:find("parkingbrake", 1, true) then
+                        addUnique(extraHb, "hb:" .. kn, { key = k(kn) })
+                    end
+                end)
+            end
+        end
+    end)
+    local function analog(pc, ks)
+        local ok, v = pcall(function() return pc:GetInputAnalogKeyState(ks) end)
+        return (ok and type(v) == "number") and v or 0
+    end
+    local function deadzone(x)
+        local ax = math.abs(x)
+        if ax < DEADZONE then return 0 end
+        local scaled = (ax - DEADZONE) / (1 - DEADZONE)
+        return x < 0 and -scaled or scaled
+    end
+    local function clamp(x, lo, hi) return x < lo and lo or (x > hi and hi or x) end
+
+    function M.readDriveInput(pc)
+        local function down(ks) return pc:IsInputKeyDown(ks) and 1 or 0 end
+        local th = math.max(down(kb.W), clamp(analog(pc, gp.rt), 0, 1), down(gp.rtBtn))
+        local br = math.max(down(kb.S), clamp(analog(pc, gp.lt), 0, 1), down(gp.ltBtn))
+        local kst = down(kb.D) - down(kb.A)
+        local gst = deadzone(clamp(analog(pc, gp.lx), -1, 1))
+        local st = kst ~= 0 and kst or gst
+        local hb = down(kb.SpaceBar)
+        for i = 1, #extraThrottle do
+            local e = extraThrottle[i]
+            local v = e.analog and (analog(pc, e.key) * e.scale) or (down(e.key) * e.scale)
+            if v > th then th = clamp(v, 0, 1) end
+        end
+        for i = 1, #extraBrake do
+            local e = extraBrake[i]
+            local v = e.analog and (analog(pc, e.key) * e.scale) or (down(e.key) * e.scale)
+            if v > br then br = clamp(v, 0, 1) end
+        end
+        if st == 0 then
+            for i = 1, #extraSteer do
+                local e = extraSteer[i]
+                local v = e.analog and deadzone(analog(pc, e.key) * e.scale) or (down(e.key) * e.scale)
+                if math.abs(v) > math.abs(st) then st = clamp(v, -1, 1) end
+            end
+        end
+        if hb == 0 then
+            if #extraHb > 0 then
+                for i = 1, #extraHb do
+                    if down(extraHb[i].key) == 1 then hb = 1; break end
+                end
+            elseif down(gp.hbFallback) == 1 then
+                hb = 1
+            end
+        end
+        return th, br, st, hb
+    end
+end
 local sentDrive, sentDriveAt = "0 0 0 0", 0
 local whyAt = {} -- reason -> os.clock() of its last log line (diagnostics at most every 3 s each)
 local function why(reason, ...)
@@ -2192,15 +2341,27 @@ local function why(reason, ...)
     log("PT|car drive " .. reason, ...)
 end
 -- every frame: a 50 ms poll added up to 50 ms to the guest driver's input delay (owner 2026-11-09: "a delay between I press
--- my buttons and the car reacts"); five key reads a frame, sent only on change or every 200 ms while held
+-- my buttons and the car reacts"); sent only on change (quantized to 5% steps for analog axes) or every 120 ms while held
 LoopInGameThreadWithDelay(16, function()
     if common.netMode() ~= "client" or not riding or os.getenv("PT_MUTATE") == "noguestdrive" then return end
+    -- When guestauth simulates the car locally on the guest, don't fight it with host-side g.car.drive RPCs.
+    if M.ga.mine then
+        if sentDrive ~= "0 0 0 0" then
+            sentDrive, sentDriveAt = "0 0 0 0", os.clock()
+            net.toHost("g.car.drive", "0 0 0 0")
+        end
+        return
+    end
     local pc = localPC()
     if not pc then return end
     local ok, d = pcall(function()
-        local function down(k) return pc:IsInputKeyDown(keyStructs[k]) and 1 or 0 end
-        local keys = string.format("%d %d %d %d", down("W"), down("S"), down("D") - down("A"), down("SpaceBar"))
-        if keys == "0 0 0 0" then return keys end
+        local th, br, st, hb = M.readDriveInput(pc)
+        local function q(v) return math.floor(v * 20 + 0.5) * 0.05 end
+        th, br, st = q(th), q(br), q(st)
+        if th == 0 and br == 0 and st == 0 and hb == 0 then return "0 0 0 0" end
+        local keys = (th == 0 or th == 1) and (br == 0 or br == 1) and (st == -1 or st == 0 or st == 1)
+            and string.format("%d %d %d %d", th, br, st, hb)
+            or string.format("%.2f %.2f %.2f %d", th, br, st, hb)
         -- only the seat at the wheel (car-local Y < 0) drives: a passenger's keys are not sent
         local me, car = pc.Pawn, theCar(false)
         local y = valid(me) and car and toLocal(car, me:K2_GetActorLocation()).Y or nil
@@ -2220,19 +2381,22 @@ end)
 
 local guestDrive = nil -- host: { th, br, st, hb, at }
 net.on("g.car.drive", function(pc, data)
-    if common.netMode() ~= "listen" or os.getenv("PT_MUTATE") == "noguestdrive" then return end
+    if common.netMode() ~= "listen" or os.getenv("PT_MUTATE") == "noguestdrive" or M.ga.host then return end
     local char, car, cm = guestChar(pc), theCar(true), carManager()
     if not (char and car and cm and same(char:GetAttachParentActor(), car)) then why("from a guest not in the car: ignored"); return end
     -- the one at the wheel drives
     if M.hs(cm) ~= 0 then why("ignored: the host is in the car (PlayerCarState %d)", cm.PlayerCarState); return end
     if driverGuest ~= char:GetFullName() then why("ignored: the guest is not at the wheel (driver %s)", tostring(driverGuest)); return end
-    local th, br, st, hb = data:match("^(%d) (%d) (%-?%d) (%d)$")
-    if not th then return end
+    local th, br, st, hb = data:match("^([%d%.]+) ([%d%.]+) (%-?[%d%.]+) (%d)$")
+    th, br, st, hb = tonumber(th), tonumber(br), tonumber(st), tonumber(hb)
+    if not (th and br and st and hb) then return end
+    local function clamp(x, lo, hi) return x < lo and lo or (x > hi and hi or x) end
+    th, br, st = clamp(th, 0, 1), clamp(br, 0, 1), clamp(st, -1, 1)
     if not guestDrive then
         local okb, pb = pcall(function() return car.VehicleController:GetParkingBrakeActive() end)
         log("PT|car guest drives: ignition %d gear %d parking brake %s", cm.CarIgnitionState, cm.MyCarGearBox, okb and tostring(pb) or "?")
     end
-    guestDrive = { th = tonumber(th), br = tonumber(br), st = tonumber(st), hb = tonumber(hb) == 1, at = os.clock() }
+    guestDrive = { th = th, br = br, st = st, hb = hb == 1, at = os.clock() }
     -- Apply immediately on arrival instead of waiting up to 16 ms for the next loop tick.
     pcall(function()
         if car.VehicleController then car.VehicleController:Wake() end
@@ -2257,7 +2421,7 @@ LoopInGameThreadWithDelay(16, function()
         end)
     end
     local car, cm = theCar(true), carManager()
-    local stale = not (car and cm) or M.hs(cm) ~= 0 or common.netMode() ~= "listen" or not driverGuest
+    local stale = not (car and cm) or M.hs(cm) ~= 0 or common.netMode() ~= "listen" or not driverGuest or M.ga.host
     -- keys not heard for 0.5 s count as released, but the zeros keep going while the guest sits at the wheel: the game's
     -- steering and throttle only ease back to rest while their events are called (a seated player's axes call them with 0)
     local g = (stale or os.clock() - guestDrive.at > 0.5) and { th = 0, br = 0, st = 0, hb = false } or guestDrive

@@ -91,13 +91,25 @@ local function onFirst(fn)
 end
 local function tell(what)
     if OFF or common.netMode() ~= "listen" then return end
-    net.toGuests("g.trans", what)
+    if what == "route" or what == "routeend" then
+        for _, pc in ipairs(net.guests()) do
+            local kind = net.peerSupports(pc, "route-map-state") and "g.prog.route" or "g.trans"
+            net.toGuest(pc, kind, what)
+        end
+    else
+        net.toGuests("g.trans", what)
+    end
     log("PT|trans host %s", what)
 end
 local function hookAll()
     hook("/Game/Gameplay/LevelTransitions/BP_LevelTransition_EnterExit.BP_LevelTransition_EnterExit_C:Fadeout__UpdateFunc", onFirst(function() tell("fade") end))
     hook("/Game/Gameplay/LevelTransitions/BP_LevelTransition_ExitPortal.BP_LevelTransition_ExitPortal_C:Final Transition Fade In Timeline__UpdateFunc", onFirst(function() tell("fade") end))
-    hook("/Game/Systems/Managers/BP_ProgressionManager.BP_ProgressionManager_C:Open Map UI", function() routeAt = os.clock(); tell("route") end)
+    hook("/Game/Systems/Managers/BP_ProgressionManager.BP_ProgressionManager_C:Open Map UI", function()
+        if OFF or common.netMode() ~= "listen" then return end
+        local pr = package.loaded.progression
+        if pr and pr.pushRoute then pr.pushRoute(true) end
+        routeAt = os.clock(); tell("route")
+    end)
     -- the route menu closes (travel confirmed, or backed out); Open Map UI itself closes a menu first, hence the 0.5 s
     hook("/Game/Systems/Managers/BP_InventoryManager.BP_InventoryManager_C:RequestPlayerMenuClose", function()
         if routeAt and os.clock() - routeAt > 0.5 then routeAt = nil; tell("routeend") end
@@ -159,8 +171,9 @@ local function hideScreen()
 end
 -- the host's route menu: the game's own player menu on its drive page, opened with empty parameters (AllowRouteSelection false =
 -- read-only) over the route state the guest already has. shortcut: the host's hovered leg is not mirrored
-local routeOpen = false
+local routeOpen, routePending = false, false
 local function closeRoute()
+    routePending = false
     if not routeOpen then return end
     routeOpen = false
     local im = common.first("BP_InventoryManager_C")
@@ -179,13 +192,27 @@ local function setPhase(p, why)
     phase, phaseAt = p, os.clock()
     overlay.transition(p ~= nil)
     if p == "load" then showScreen()
-    elseif p == nil then hideScreen(); fadeCamera(1, 0, 0.8, false) end
+    elseif p == nil then
+        hideScreen()
+        fadeCamera(1, 0, 0.8, false)
+        if routePending then M.route("route") end
+    end
+end
+
+function M.route(data)
+    if OFF or common.netMode() ~= "client" then return end
+    if data == "routeend" then closeRoute()
+    elseif data == "route" then
+        routePending = phase ~= nil
+        if routePending then return end
+        overlay.post("Host is choosing a route")
+        openRoute()
+    end
 end
 
 net.on("g.trans", function(_, data)
     if OFF or common.netMode() ~= "client" then return end
-    if data == "route" then overlay.post("Host is choosing a route"); openRoute()
-    elseif data == "routeend" then closeRoute()
+    if data == "route" or data == "routeend" then M.route(data)
     elseif data == "fade" then
         closeRoute()
         if phase == nil then fadeCamera(0, 1, 1.2, true); overlay.post("Host is travelling\226\128\166") end
@@ -197,7 +224,10 @@ end)
 
 -- ours must be out before the engine adds its own for the map load; the engine takes it down again when the map is up,
 -- while we still wait for the host to place us
-RegisterLoadMapPreHook(function() pcall(function() hideScreen(); fadeCamera(0, 0, 0, false) end) end)
+RegisterLoadMapPreHook(function()
+    routeAt = nil
+    pcall(function() closeRoute(); hideScreen(); fadeCamera(0, 0, 0, false) end)
+end)
 RegisterLoadMapPostHook(function()
     pcall(function()
         if mapName() == MENU then setPhase(nil, "menu"); return end

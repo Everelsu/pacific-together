@@ -39,45 +39,147 @@ local function split(s) local r = {}; for p in s:gmatch("[^;]+") do r[#r + 1] = 
 
 -- host: the four sections as arrays of strings ------------------------------------------------------------------------
 
-local function snapshot()
-    local m = pm()
-    local s = { wb = {}, un = {}, rt = {}, lb = {}, pu = {} }
-    if not m then return s end
-    -- player upgrades (backpack size, hotbar, insulated gloves, radiation curve) are archetypes the save gives the host's
-    -- character manager; the guest's list stays empty (owner, 2026-10-24)
-    local c = mcm()
-    if c then
-        c.PlayerUpgradesUnlocked:ForEach(function(_, o) local a = o:get(); if valid(a) then s.pu[#s.pu + 1] = path(a) end end)
+local lastSent, lastCount = {}, {}
+local assetCache = {}
+RegisterLoadMapPreHook(function() assetCache = {} end)
+local function loadAsset(p)
+    if not p or p == "-" then return nil end
+    local c = assetCache[p]
+    if valid(c) then return c end
+    local o = StaticFindObject(p)
+    if not valid(o) then pcall(LoadAsset, p); o = StaticFindObject(p) end
+    if valid(o) then assetCache[p] = o; return o end
+    return nil
+end
+local function wbOf(obj, prop, fn)
+    local ok, w = pcall(function() return obj[prop] end)
+    if ok and valid(w) then return w end
+    if fn then
+        ok, w = pcall(function() return obj[fn](obj) end)
+        if ok and valid(w) then return w end
     end
-    m.GlobalWhiteboard.Entries:ForEach(function(k, v)
-        local tag = k:get().TagName:ToString()
-        if not skipTag(tag) then s.wb[#s.wb + 1] = string.format("%s=%.4f", tag, v:get()) end
-    end)
-    local g = gstate()
-    if g then
-        g.UnlockedNodes:ForEach(function(n) s.un[#s.un + 1] = "U" .. path(n:get()) end)
-        g.PurchasedNodes:ForEach(function(n) s.un[#s.un + 1] = "P" .. path(n:get()) end)
-    end
-    local rs = m.WorldState
-    if valid(rs) then
-        local cur = valid(rs.CurrentLeg) and short(rs.CurrentLeg.ShapeLeg) or "-"
-        s.rt[1] = string.format("@%d,%s", rs.CurrentPhase, cur)
-        rs.LegStates:ForEach(function(k, v)
-            local l = v:get()
-            if l.RevealState ~= 0 or l.Visited or l.Discovered then
-                s.rt[#s.rt + 1] = string.format("%s:%d%d%d%d", short(k:get()), l.RevealState, l.Visited and 1 or 0, l.Discovered and 1 or 0, l.Active and 1 or 0)
-            end
+    return nil
+end
+local function readWb(w)
+    if not valid(w) then return {} end
+    local out = {}
+    pcall(function()
+        w.Entries:ForEach(function(k, v)
+            local tag = k:get().TagName:ToString()
+            if not skipTag(tag) then out[#out + 1] = string.format("%s=%.4g", tag, v:get()) end
         end)
-    end
-    local lb = m.LogBook
-    if valid(lb) then
-        for i = 1, #lb.Entries do
-            local o = lb.Entries[i].DataObject
-            if valid(o) then s.lb[#s.lb + 1] = path(o) end
+    end)
+    table.sort(out)
+    return out
+end
+local function writeWb(w, wantMap)
+    if not valid(w) then return 0 end
+    local have, n = {}, 0
+    pcall(function()
+        w.Entries:ForEach(function(k, v)
+            local tag = k:get().TagName:ToString()
+            if not skipTag(tag) then have[tag] = v:get() end
+        end)
+    end)
+    for tag in pairs(have) do
+        if wantMap[tag] == nil then
+            if pcall(function() w:ClearTag({ TagName = FName(tag) }) end) then n = n + 1 end
         end
     end
-    for _, t in pairs(s) do table.sort(t) end
-    return s
+    for tag, v in pairs(wantMap) do
+        if have[tag] == nil or math.abs(have[tag] - v) > 0.001 then
+            if pcall(function() w:SetTagFloat({ TagName = FName(tag) }, v) end) then n = n + 1 end
+        end
+    end
+    return n
+end
+local function countOf(t)
+    local ok, n = pcall(function() return t:GetArrayNum() end)
+    if ok and type(n) == "number" then return n end
+    ok, n = pcall(function() return #t end)
+    if ok and type(n) == "number" then return n end
+    return nil
+end
+local function snapSection(sec, force)
+    local m = pm()
+    if not m then return nil end
+    local list = {}
+    if sec == "pu" then
+        -- player upgrades (backpack size, hotbar, insulated gloves, radiation curve)
+        local c = mcm()
+        if not c then return nil end
+        local n = countOf(c.PlayerUpgradesUnlocked)
+        if not force and n and lastCount.pu == n and lastSent.pu then return nil end
+        c.PlayerUpgradesUnlocked:ForEach(function(_, o) local a = o:get(); if valid(a) then list[#list + 1] = path(a) end end)
+        if n then lastCount.pu = n end
+    elseif sec == "wb" then
+        m.GlobalWhiteboard.Entries:ForEach(function(k, v)
+            local tag = k:get().TagName:ToString()
+            if not skipTag(tag) then list[#list + 1] = string.format("%s=%.4f", tag, v:get()) end
+        end)
+    elseif sec == "un" then
+        local g = gstate()
+        if not g then return nil end
+        local nu, np = countOf(g.UnlockedNodes), countOf(g.PurchasedNodes)
+        local key = (nu and np) and (nu .. ":" .. np) or nil
+        if not force and key and lastCount.un == key and lastSent.un then return nil end
+        g.UnlockedNodes:ForEach(function(n) list[#list + 1] = "U" .. path(n:get()) end)
+        g.PurchasedNodes:ForEach(function(n) list[#list + 1] = "P" .. path(n:get()) end)
+        if key then lastCount.un = key end
+    elseif sec == "rt" then
+        local rs = m.WorldState
+        if not valid(rs) then return nil end
+        local cur = valid(rs.CurrentLeg) and short(rs.CurrentLeg.ShapeLeg) or "-"
+        list[1] = string.format("@%d,%s", rs.CurrentPhase, cur)
+        rs.LegStates:ForEach(function(k, v)
+            local l = v:get()
+            if valid(l) then
+                list[#list + 1] = string.format("%s:%d%d%d%d", short(k:get()), l.RevealState, l.Visited and 1 or 0, l.Discovered and 1 or 0, l.Active and 1 or 0)
+            end
+        end)
+    elseif sec == "rtm" then
+        -- Rich Route Planner map state: junction modifiers (condition icons), per-leg & route whiteboards
+        -- (red instability clouds, anchor counts, and biome/feature tags).
+        local rs = m.WorldState
+        if not valid(rs) then return nil end
+        local rwb = wbOf(rs, "RouteWhiteboard", "GetRouteWhiteboard")
+        local rtags = readWb(rwb)
+        if valid(rwb) then list[#list + 1] = "W|" .. table.concat(rtags, ",") end
+        rs.LegStates:ForEach(function(k, v)
+            local l = v:get()
+            if not valid(l) then return end
+            local name = short(k:get())
+            local mods = {}
+            pcall(function()
+                l.AppliedModifiers:ForEach(function(_, e)
+                    local a = e:get()
+                    if valid(a) then mods[#mods + 1] = path(a) end
+                end)
+            end)
+            table.sort(mods)
+            local ltags = readWb(wbOf(l, "LegWhiteboard", "GetLegWhiteboard"))
+            local okRev, rev = pcall(function() return l.Revealable end)
+            local okIns, ins = pcall(function() return l.Instability end)
+            local okAnc, anc = pcall(function() return l.AnchorRequirement end)
+            local revS = okRev and type(rev) == "boolean" and (rev and "1" or "0") or "-"
+            local insS = (okIns and type(ins) == "number") and string.format("%.3g", ins) or "-"
+            local ancS = (okAnc and type(anc) == "number") and string.format("%.3g", anc) or "-"
+            list[#list + 1] = string.format("L|%s|%s|%s|%s|%s|%s",
+                name, revS, insS, ancS, table.concat(mods, ","), table.concat(ltags, ","))
+        end)
+    elseif sec == "lb" then
+        local lb = m.LogBook
+        if not valid(lb) then return nil end
+        local n = #lb.Entries
+        if not force and lastCount.lb == n and lastSent.lb then return nil end
+        for i = 1, n do
+            local o = lb.Entries[i].DataObject
+            if valid(o) then list[#list + 1] = path(o) end
+        end
+        lastCount.lb = n
+    end
+    table.sort(list)
+    return list
 end
 
 local function send(sec, list, to)
@@ -92,15 +194,27 @@ local function send(sec, list, to)
     until i > n
 end
 
-local lastSent = {}
+local SECTIONS = { "wb", "rt", "un", "pu", "lb" }
+local ALL_SECTIONS = { "wb", "rt", "rtm", "un", "pu", "lb" }
+local function broadcastSec(sec, force, to)
+    local list = snapSection(sec, force)
+    if not list then return false end
+    local h = table.concat(list, ";")
+    if force or lastSent[sec] ~= h then
+        lastSent[sec] = h
+        send(sec, list, to)
+        return true
+    end
+    return false
+end
 local function broadcast(force, to)
-    local s = snapshot()
-    for sec, list in pairs(s) do
-        local h = table.concat(list, ";")
-        if force or lastSent[sec] ~= h then
-            lastSent[sec] = h
-            send(sec, list, to)
-        end
+    for _, sec in ipairs(ALL_SECTIONS) do broadcastSec(sec, force, to) end
+end
+function M.pushRoute(force)
+    if safety.guest() or #net.guests() == 0 then return end
+    for _, sec in ipairs({ "rt", "rtm" }) do
+        local ok, err = pcall(broadcastSec, sec, force == true)
+        if not ok then log("PT|error prog route %s %s", sec, tostring(err)) end
     end
 end
 
@@ -125,12 +239,39 @@ local function hookPenalty()
     if penaltyHooked then log("PT|prog penalty hook registered") end
 end
 
--- host loop: push what changed
-LoopInGameThreadWithDelay(2000, function()
+-- host hooks: push route map immediately when host scans/reveals a junction or rerolls instability
+local routeHooked = false
+local function hookRoute()
+    local any = false
+    for _, p in ipairs({
+        "/Game/Systems/Routes/States/BP_LegStateBase.BP_LegStateBase_C:RevealLeg",
+        "/Game/Systems/Routes/States/BP_LegStateBase.BP_LegStateBase_C:K2_OnRevealed",
+        "/Game/Systems/Routes/States/BP_RouteStateBase.BP_RouteStateBase_C:DiscoverLeg",
+        "/Game/Systems/Routes/States/BP_RouteState.BP_RouteState_C:RollZoneWideInstability",
+    }) do
+        if pcall(RegisterHook, p, function()
+            if safety.guest() or #net.guests() == 0 then return end
+            common.defer(150, function() M.pushRoute(false) end)
+        end) then any = true end
+    end
+    if any then routeHooked = true end
+end
+
+-- host loop: push one lightweight section per tick round-robin; rtm pushes on join, map open, route hooks, or when rt changes
+local secIdx, rtmAt = 0, 0
+LoopInGameThreadWithDelay(1000, function()
     if not penaltyHooked and pm() then hookPenalty() end -- the Blueprint class loads after the main menu
-    if safety.guest() or #net.guests() == 0 then lastSent = {}; return end
-    local ok, err = pcall(broadcast, false)
-    if not ok then log("PT|error prog host %s", tostring(err)) end
+    if not routeHooked and pm() then hookRoute() end
+    if safety.guest() or #net.guests() == 0 then lastSent, lastCount = {}, {}; return end
+    secIdx = (secIdx % #SECTIONS) + 1
+    local sec = SECTIONS[secIdx]
+    local ok, changed = pcall(broadcastSec, sec, false)
+    if not ok then
+        log("PT|error prog host %s", tostring(changed))
+    elseif sec == "rt" and (changed or os.clock() - rtmAt >= 30) then
+        rtmAt = os.clock()
+        pcall(broadcastSec, "rtm", false)
+    end
 end)
 
 -- guest: write into our own managers -----------------------------------------------------------------------------------
@@ -190,24 +331,154 @@ local function applyUn(data)
     if nu > 0 or miss > 0 then log("PT|prog guest unlock graph %d nodes set, %d not found", nu, miss) end
 end
 
+local function refreshRouteUI(rs)
+    if valid(rs) then
+        pcall(function() rs.OnInstabilityUpdated:Broadcast() end)
+        pcall(function() rs.OnRoutesRefreshed:Broadcast() end)
+    end
+    for _, w in ipairs(FindAllOf("UMG_RouteShape_Static_Instability_C") or {}) do
+        if valid(w) then pcall(function() w:UpdateInstabilityMaterial() end) end
+    end
+    for _, w in ipairs(FindAllOf("UMG_RouteShape_Leg_C") or {}) do
+        if valid(w) then
+            pcall(function() w:UpdateModsList() end)
+            pcall(function() if valid(w.LegState) then w:SetLegState(w.LegState) end end)
+        end
+    end
+    for _, w in ipairs(FindAllOf("UMG_LegInfo_SwapCover_C") or {}) do
+        if valid(w) then
+            pcall(function() if valid(w.CurrentLegState) then w:SetLegState(w.CurrentLegState) end end)
+            pcall(function() w:UpdateViewState() end)
+        end
+    end
+    for _, w in ipairs(FindAllOf("UMG_LegInfo_LegStatus_C") or {}) do
+        if valid(w) then pcall(function() w:RefreshData() end) end
+    end
+    for _, w in ipairs(FindAllOf("UMG_LegInfo_NoDataCover_C") or {}) do
+        if valid(w) then pcall(function() if valid(w.Leg) then w:SetLegState(w.Leg) end end) end
+    end
+end
+
 local function applyRt(data)
     local m = pm()
     local rs = m and m.WorldState
     if not valid(rs) then return end
     local byName = {}
     rs.LegStates:ForEach(function(k, v) byName[short(k:get())] = v:get() end)
+    local changed = false
     for _, e in ipairs(split(data)) do
         local ph, cur = e:match("^@(%d+),(.+)$")
         if ph then
-            rs.CurrentPhase = tonumber(ph)
-            if cur ~= "-" and byName[cur] and rs.CurrentLeg ~= byName[cur] then rs.CurrentLeg = byName[cur] end
+            if rs.CurrentPhase ~= tonumber(ph) then rs.CurrentPhase = tonumber(ph); changed = true end
+            if cur ~= "-" and byName[cur] and rs.CurrentLeg ~= byName[cur] then rs.CurrentLeg = byName[cur]; changed = true end
         else
-            local name, a, b, c, d = e:match("^(.-):(%d)([01])([01])([01])$")
+            -- RevealState is an ELegRevealState bitmask (can be >= 10 when scanned/revealed), so match %d+!
+            local name, a, b, c, d = e:match("^(.-):(%d+)([01])([01])([01])$")
             local l = byName[name or ""]
             if l then
-                l.RevealState, l.Visited, l.Discovered, l.Active = tonumber(a), b == "1", c == "1", d == "1"
+                local ra, vb, dc, ad = tonumber(a), b == "1", c == "1", d == "1"
+                if l.RevealState ~= ra or l.Visited ~= vb or l.Discovered ~= dc or l.Active ~= ad then
+                    local oldRev = l.RevealState
+                    l.RevealState, l.Visited, l.Discovered, l.Active = ra, vb, dc, ad
+                    if oldRev ~= ra then
+                        pcall(function() l.OnLegStateChanged:Broadcast(l) end)
+                        pcall(function() rs.OnLegRevealed:Broadcast(l) end)
+                    end
+                    changed = true
+                end
             end
         end
+    end
+    if changed then refreshRouteUI(rs) end
+end
+
+local modErrLogged = false
+local function applyRtm(data)
+    local m = pm()
+    local rs = m and m.WorldState
+    if not valid(rs) then return end
+    local byName = {}
+    rs.LegStates:ForEach(function(k, v) byName[short(k:get())] = v:get() end)
+    local changed = 0
+    for _, row in ipairs(split(data)) do
+        local kind = row:sub(1, 2)
+        if kind == "W|" then
+            local want = {}
+            for tag, v in row:sub(3):gmatch("([^,=]+)=([^,]+)") do
+                local n = tonumber(v)
+                if n then want[tag] = n end
+            end
+            changed = changed + writeWb(wbOf(rs, "RouteWhiteboard", "GetRouteWhiteboard"), want)
+        elseif kind == "L|" then
+            local f = {}
+            for x in (row .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+            -- f: kind, leg, revealable, instability, anchor requirement, modifiers, whiteboard
+            local l = byName[f[2] or ""]
+            if #f == 7 and valid(l) then
+                -- 1) Sync AppliedModifiers first so any whiteboard side-effects are then overridden by exact LegWhiteboard
+                local wantMods, haveMods = {}, {}
+                if f[6] and f[6] ~= "" then
+                    for mp in f[6]:gmatch("[^,]+") do wantMods[mp] = true end
+                end
+                pcall(function()
+                    l.AppliedModifiers:ForEach(function(_, e)
+                        local a = e:get()
+                        if valid(a) then haveMods[path(a)] = a end
+                    end)
+                end)
+                for mp, obj in pairs(haveMods) do
+                    if not wantMods[mp] then
+                        local okR, errR = pcall(function() l:RemoveModifier(obj) end)
+                        if okR then
+                            changed = changed + 1
+                        elseif not modErrLogged then
+                            modErrLogged = true
+                            log("PT|prog guest RemoveModifier failed: %s", tostring(errR))
+                        end
+                    end
+                end
+                for mp in pairs(wantMods) do
+                    if not haveMods[mp] then
+                        local asset = loadAsset(mp)
+                        if asset then
+                            local okA, errA = pcall(function() l:ApplyModifier(asset, true) end)
+                            if okA then
+                                changed = changed + 1
+                            elseif not modErrLogged then
+                                modErrLogged = true
+                                log("PT|prog guest ApplyModifier failed: %s", tostring(errA))
+                            end
+                        end
+                    end
+                end
+                -- 2) Sync scalar leg properties
+                if f[3] == "0" or f[3] == "1" then
+                    local wantRev = f[3] == "1"
+                    pcall(function() if l.Revealable ~= wantRev then l.Revealable = wantRev; changed = changed + 1 end end)
+                end
+                local ins = tonumber(f[4])
+                if ins then
+                    pcall(function() if math.abs((l.Instability or 0) - ins) > 0.001 then l.Instability = ins; changed = changed + 1 end end)
+                end
+                local anc = tonumber(f[5])
+                if anc then
+                    pcall(function() if math.abs((l.AnchorRequirement or 0) - anc) > 0.001 then l.AnchorRequirement = anc; changed = changed + 1 end end)
+                end
+                -- 3) Sync LegWhiteboard last (instability clouds, anchor counts, biome/feature tags)
+                local wantWb = {}
+                if f[7] and f[7] ~= "" then
+                    for tag, v in f[7]:gmatch("([^,=]+)=([^,]+)") do
+                        local n = tonumber(v)
+                        if n then wantWb[tag] = n end
+                    end
+                end
+                changed = changed + writeWb(wbOf(l, "LegWhiteboard", "GetLegWhiteboard"), wantWb)
+            end
+        end
+    end
+    if changed > 0 then
+        refreshRouteUI(rs)
+        log("PT|prog guest route map synced (%d updates)", changed)
     end
 end
 
@@ -277,7 +548,7 @@ LoopInGameThreadWithDelay(16, function()
     while head <= #work and os.clock() - t < 0.004 do
         local w = work[head]
         head = head + 1 -- the slot stays: # of a table with a nil front is no border (queued work was dropped under lag)
-        pending[w.key] = nil
+        if w.key then pending[w.key] = nil end
         local ok, err = pcall(w.fn, w.data)
         if not ok then log("PT|error prog apply %s %s", w.sec, tostring(err)) end
     end
@@ -285,17 +556,28 @@ LoopInGameThreadWithDelay(16, function()
 end)
 RegisterLoadMapPostHook(function() work, head, pending = {}, 1, {} end)
 
-for sec, fn in pairs({ wb = applyWb, un = applyUn, rt = applyRt, lb = applyLb, pu = applyPu }) do
+for sec, fn in pairs({ wb = applyWb, un = applyUn, rt = applyRt, rtm = applyRtm, lb = applyLb, pu = applyPu }) do
     net.on("g.prog." .. sec, function(_, data)
         if not safety.guest() then return end
         if not got then ov.post("Host progress applied", "good") end
         got = true
-        local key = sec .. "|" .. data
-        if pending[key] then return end
-        pending[key] = true
+        local key
+        if sec ~= "rt" and sec ~= "rtm" then
+            key = sec .. "|" .. data
+            if pending[key] then return end
+            pending[key] = true
+        end
         work[#work + 1] = { sec = sec, fn = fn, data = data, key = key }
     end)
 end
+
+net.on("g.prog.route", function(_, data)
+    if not safety.guest() or not net.hostSupports("route-map-state") then return end
+    local transition = package.loaded.transition
+    if transition and transition.route then
+        work[#work + 1] = { sec = "route", fn = transition.route, data = data }
+    end
+end)
 
 -- the penalty, as the game rolls it for the host (RemoveItemsPenalty, PenaltyMode switch): 1 and 3 keep crafted items, 3 rolls as 0
 net.on("g.prog.pen", function(_, data)

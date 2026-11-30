@@ -24,6 +24,8 @@ if os.getenv("PT_MUTATE")=="nodoormotion" then offered=offered:gsub(",door%-moti
 if os.getenv("PT_MUTATE") == "physicalcar" then offered = offered .. ",physical-car" end
 if os.getenv("PT_MUTATE") ~= "noguestauth" then offered = offered .. ",guest-auth" end -- guestauth.lua: the guest at the wheel simulates the car
 if PTNative_MusicFinish then offered = offered .. ",music-files" end
+if os.getenv("PT_MUTATE") ~= "nocarteleport" then offered = offered .. ",car-teleport-fx" end
+if os.getenv("PT_MUTATE") ~= "noprog" and os.getenv("PT_MUTATE") ~= "noroutestate" then offered = offered .. ",route-map-state" end
 if PTNative_CarMotionSend and os.getenv("PT_MUTATE") ~= "nobincarmotion" then offered = offered .. ",car-motion-bin" end
 if PTNative_WheelMotionSend and os.getenv("PT_MUTATE") ~= "nobinmotion" then offered = offered .. ",wheel-motion-bin,cosmetic-motion-bin,entity-motion-bin,door-motion-bin" end
 local hostFeatures, hostEpoch, hostTicket, serial, baselineComplete = {}, nil, nil, 0, false
@@ -150,6 +152,7 @@ local function legacyItems(data)
     return data:gsub(":p/Game/BaseArt/Palettes/Paints/[%w_/%.-]+", ""):gsub(":p%-", ""):gsub(":c/Game/BaseArt/Palettes/Decals/[%w_/%.-]+", ""):gsub(":c%-", ""):gsub(":t[01]", "")
 end
 function M.toHost(kind, data)
+    if kind == "g.car.tpfx" and not M.hostSupports("car-teleport-fx") then return false end
     local pc = localPC()
     if (kind:find("^g%.loot%.") or kind == "g.swap.set" or kind == "g.st.shred") and not M.hostSupports("item-light") then data=(data or ""):gsub(":l[01]", "") end
     if (kind=="g.loot.b" or kind=="g.swap.set" or kind=="g.st.shred") and not M.hostSupports("item-tint") then data=legacyItems(data or "") end
@@ -226,6 +229,8 @@ end
 -- bytes sent per kind, logged every 30 s (the guest's pawn waited minutes behind our traffic, hand play 2026-10-24)
 local byKind, byAt = {}, os.clock()
 function M.toGuest(pc, kind, data)
+    if kind == "g.car.tpfx" and not M.peerSupports(pc, "car-teleport-fx") then return false end
+    if (kind == "g.prog.rtm" or kind == "g.prog.route") and not M.peerSupports(pc, "route-map-state") then return false end
     if (kind:find("^g%.loot%.") or kind == "g.st.shredback") and not M.peerSupports(pc,"item-light") then data=(data or ""):gsub(":l[01]", "") end
     if (kind=="g.loot.b" or kind=="g.loot.wreck" or kind=="g.st.shredback") and not M.peerSupports(pc,"item-tint") then data=legacyItems(data or "") end
     if not (pc:IsValid() and PTNative_MsgToGuest ~= nil) then return false end
@@ -441,7 +446,9 @@ local function dispatch()
         local fn, pc = handlers[kind], sender(from)
         if not fn then
             log("PT|error net no handler for %s", kind)
-        elseif pc and permitted(pc, kind, data) then
+        elseif pc and permitted(pc, kind, data)
+            and (kind ~= "g.car.tpfx" or (common.netMode() == "listen" and M.peerSupports(pc, "car-teleport-fx"))
+                or (common.netMode() == "client" and M.hostSupports("car-teleport-fx"))) then
             common.crumb("net " .. kind)
             local t0 = os.clock()
             local from, mine = nil, true

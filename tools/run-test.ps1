@@ -27,6 +27,7 @@ $AutoJoin = @("repl", "session", "sessionlook", "sessionprobe", "sessionrejoin",
 $Defaults.guestauth = @(2, 900)
 $Defaults.routemap = @(2, 900)
 $AutoJoin += "routemap"
+$AutoJoin += "carteleport"
 $Defaults.anomwake = @(2, 1500)
 $AutoJoin += "anomwake"
 $Defaults.anomhit = @(2, 1200)

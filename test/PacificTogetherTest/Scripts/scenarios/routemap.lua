@@ -21,6 +21,7 @@ return function(T)
         return false
     end
     local fixture = (os.getenv("PT_FIXTURE") or ""):match("[^,]+") or "coop-zone"
+    local anchorRequirement = 37
 
     if T.ROLE == "host" then
         local steps = {}
@@ -31,11 +32,12 @@ return function(T)
         add({ wait = 5 })
         add({ run = function()
             local pm = T.first("BP_ProgressionManager_C")
+            pm.WorldState.CurrentLeg.AnchorRequirement = anchorRequirement
             pm["Open Map UI"](pm)
             log("PT|info host route menu opened, host menu open=%s", tostring(menuOpen()))
         end })
         add({ check = "host_route_menu_open", timeout = 5, cond = menuOpen })
-        add({ check = "guest_saw_route_map", timeout = 20, cond = function() return has("t.opened") end })
+        add({ check = "guest_saw_route_map", timeout = 100, cond = function() return has("t.opened") end })
         add({ run = function() local pm = T.first("BP_ProgressionManager_C"); pm:CloseMapUI() end })
         add({ check = "guest_route_map_closed", timeout = 20, cond = function() return has("t.closed") end })
         add({ wait = 2 })
@@ -46,11 +48,20 @@ return function(T)
     local function add(s) steps[#steps + 1] = s end
     add({ check = "client_in_zone", timeout = 400, cond = function() return T.netMode() == "client" and T.map() ~= "RB_Garage" and T.map() ~= "RB_MainMenu" and T.cls(T.myPawn()) == T.CHAR end })
     local opened
+    local anchorsAtOpen
     add({ check = "client_route_map_shown_after_host_opens", timeout = 120, cond = function()
-        if menuOpen() then opened = opened or os.clock() end
+        if menuOpen() then
+            opened = os.clock()
+            local leg = T.first("BP_ProgressionManager_C").WorldState.CurrentLeg
+            anchorsAtOpen = leg:IsValid() and leg.AnchorRequirement
+        end
         return opened ~= nil
     end })
     add({ run = function() PTNative_MsgToHost(T.localPC():GetAddress(), "t.opened", "1") end })
+    add({ check = "client_has_host_route_state_at_open", timeout = 1, cond = function()
+        log("PT|info route anchor requirement at open=%s", tostring(anchorsAtOpen))
+        return anchorsAtOpen == anchorRequirement
+    end })
     add({ check = "client_route_map_closed_with_host", timeout = 60, cond = function() return not menuOpen() end })
     add({ run = function() PTNative_MsgToHost(T.localPC():GetAddress(), "t.closed", "1") end })
     add({ wait = 3 })

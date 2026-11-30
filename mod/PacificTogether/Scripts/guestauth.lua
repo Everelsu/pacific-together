@@ -13,12 +13,12 @@ local log = common.log
 
 local ga = car.ga
 if not ga then return {} end -- car.lua disabled (mutation nocarsync)
--- M.off (guest side): the host simulates the guest's driving as before. Off by default since the owner's hand test 2026-11-12:
--- the host sitting as passenger while the guest simulates launches the car (unsolved, docs/spikes/guestauth.md). The guest
--- turns it on with F9 (7). The guestauth scenario runs with it on. MUT: mutation noguestauth, host side too.
+-- M.off (guest side): when true, the host simulates the guest's driving via g.car.drive.
+-- Enabled by default outside the garage so steering/throttle/brake react with zero network latency;
+-- the guest can toggle it anytime with F9 (7). MUT: mutation noguestauth, host side too.
 local MUT = os.getenv("PT_MUTATE") == "noguestauth"
-local M = { off = MUT or os.getenv("PT_SCENARIO") ~= "guestauth" }
-function M.toggle() M.off = MUT or not M.off; return "Guest drives own car: " .. (M.off and "off (host simulates)" or "on (host: stay out of the passenger seat)") end
+local M = { off = MUT }
+function M.toggle() M.off = MUT or not M.off; return "Guest drives own car: " .. (M.off and "off (host simulates)" or "on (client-side physics)") end
 local NONE = FName("None")
 local TIMEOUT = 1 -- s without a sample: the host takes the car back
 local function valid(o) return o ~= nil and o:IsValid() end
@@ -36,15 +36,13 @@ end
 RegisterLoadMapPreHook(function() ga.mine, ga.host, ga.axis, ga.pc = false, false, nil, nil end)
 
 -- guest -------------------------------------------------------------------------------------------------------------------
-local KEYS = {}
-for _, k in ipairs({ "W", "S", "A", "D", "SpaceBar" }) do KEYS[k] = { KeyName = FName(k) } end
 local test -- { keys, at }: the test bot's g.car.drive intents (it cannot press keys in a headless game)
 if os.getenv("PT_SCENARIO") then
     net.testTap = function(kind, payload) if kind == "g.car.drive" then test = { payload, os.clock() } end end
 end
 local yaw, hooked = nil, false
--- the first second: the guest's car must stay put before the host follows it. In the garage it was thrown on its side the moment
--- its physics came on (carsync 2026-11-12, cause not found): then the host keeps simulating until the guest leaves the wheel.
+-- First ~0.35 s: ensure the guest's car doesn't launch/flip on physics-on before streaming to the host.
+-- Deliberate driving during the probe never counts as an unstable launch; only extreme tilt/vertical pop or uncommanded launch does.
 local probe, blocked, seatedAt = nil, false, nil
 -- shortcut: not in the garage. There the guest's car was thrown about while it sat at the wheel and the host worked on the car
 -- (carsync 2026-11-12: wheel and door removed, handback velocity 4800 uu/s); the host simulates there as before. Find the cause
@@ -55,10 +53,12 @@ local function inGarage()
     return ok and name:find("Garage", 1, true) ~= nil
 end
 local function keys(pc)
-    local function down(k) return pc:IsInputKeyDown(KEYS[k]) and 1 or 0 end
-    local th, br, st, hb = down("W"), down("S"), down("D") - down("A"), down("SpaceBar")
+    local th, br, st, hb = 0, 0, 0, 0
+    if car.readDriveInput then
+        th, br, st, hb = car.readDriveInput(pc)
+    end
     if th + br + math.abs(st) + hb == 0 and test and os.clock() - test[2] < 0.5 then
-        local a, b, c, d = test[1]:match("^(%d) (%d) (%-?%d) (%d)$")
+        local a, b, c, d = test[1]:match("^([%d%.]+) ([%d%.]+) (%-?[%d%.]+) (%d)$")
         if a then th, br, st, hb = tonumber(a), tonumber(b), tonumber(c), tonumber(d) end
     end
     return th, br, st, hb
@@ -72,40 +72,100 @@ local doorsAt = 0
 local function doorsPhysical(c)
     if os.clock() - doorsAt < 0.25 then return end
     doorsAt = os.clock()
-    for _, cls in ipairs({ "BP_CarPart_Door_Base_C", "BP_Panel_Base_C" }) do
-        for _, part in ipairs(FindAllOf(cls) or {}) do
-            pcall(function()
-                if not same(part:GetAttachParentActor(), c) then return end
-                local k, m = part.PhysicsConstraint, part.MainMesh
+    local att = {}
+    pcall(function() c:GetAttachedActors(att, true) end)
+    for _, e in ipairs(att) do
+        pcall(function()
+            local part = e:get()
+            if not valid(part) then return end
+            local cls = part:GetClass():GetFName():ToString()
+            if cls ~= "BP_CarPart_Door_Base_C" and cls ~= "BP_Panel_Base_C" then return end
+            local k, m = part.PhysicsConstraint, part.MainMesh
+            if valid(k) then
                 k:SetLinearBreakable(false, 0)
                 k:SetAngularBreakable(false, 0)
-                if not k:IsBroken() and not m:IsSimulatingPhysics(NONE) then m:SetSimulatePhysics(true) end
-            end)
-        end
+            end
+            if valid(m) then
+                m:SetCollisionResponseToChannel(2, 0) -- ECC_Pawn: never push or snag seated/nearby players
+                if valid(k) and not k:IsBroken() and not m:IsSimulatingPhysics(NONE) then m:SetSimulatePhysics(true) end
+            end
+        end)
     end
 end
--- The other player's body: on the host it is seated with collision off, but its copy here keeps its capsule, and seated in (or
--- walking through) the simulating car it threw the car into the air (owner 2026-11-12, host sat as passenger). Its capsule
--- ignores the chassis while we simulate; given back when we stop.
-local ignored = {} -- capsule lease key -> { lease, channel, response }
+-- Other players' bodies (including the host seated as passenger): on the host a seated passenger has collision off,
+-- but its replicated pawn on the guest kept its capsule/mesh/physics interaction and collided with the simulating car,
+-- doors, and interior (launching the car into the air). Disable chassis channel + actor-vs-actor move collision +
+-- physics interaction on all other pawns, and disable actor collision completely while another player is seated inside c.
+local ignored = {} -- char full name -> { chLease, capLease, movLease, carLease, channel, response, physInt, colOff }
+RegisterLoadMapPreHook(function() ignored = {} end)
 local function ignoreOthers(c, me, on)
     if not on then
         for key, e in pairs(ignored) do
-            local cap = common.resolve(e.lease)
-            if cap then pcall(function() cap:SetCollisionResponseToChannel(e.channel, e.response) end) end
+            local ch = common.resolve(e.chLease)
+            local cap = common.resolve(e.capLease)
+            local mov = common.resolve(e.movLease)
+            local cc = common.resolve(e.carLease)
+            if cap then
+                pcall(function() cap:SetCollisionResponseToChannel(e.channel, e.response) end)
+                if cc then pcall(function() cap:IgnoreActorWhenMoving(cc, false) end) end
+            end
+            if cc and ch then pcall(function() cc.Chassis:IgnoreActorWhenMoving(ch, false) end) end
+            if mov and e.physInt ~= nil then pcall(function() mov.bEnablePhysicsInteraction = e.physInt end) end
+            if ch and e.colOff then pcall(function() ch:SetActorEnableCollision(true) end) end
             ignored[key] = nil
         end
         return
     end
     local channel = c.Chassis:GetCollisionObjectType()
+    local carActors, att = { c }, {}
+    pcall(function() c:GetAttachedActors(att, true) end)
+    for _, x in ipairs(att) do
+        local a = x:get()
+        if valid(a) then carActors[#carActors + 1] = a end
+    end
+    local seenNow = {}
     for _, ch in ipairs(FindAllOf("BaseCharacter") or {}) do
         if valid(ch) and not same(ch, me) and valid(ch.CapsuleComponent) then
-            local cap = ch.CapsuleComponent
+            local cap, mov = ch.CapsuleComponent, ch.CharacterMovement
             local key = ch:GetFullName()
-            if not ignored[key] then
-                ignored[key] = { lease = common.lease(cap), channel = channel, response = cap:GetCollisionResponseToChannel(channel) }
-                cap:SetCollisionResponseToChannel(channel, 0)
+            seenNow[key] = true
+            local e = ignored[key]
+            if not e then
+                e = {
+                    chLease = common.lease(ch),
+                    capLease = common.lease(cap),
+                    movLease = valid(mov) and common.lease(mov) or nil,
+                    carLease = common.lease(c),
+                    channel = channel,
+                    response = cap:GetCollisionResponseToChannel(channel),
+                    physInt = valid(mov) and mov.bEnablePhysicsInteraction or nil,
+                    colOff = false,
+                    attCount = 0,
+                }
+                ignored[key] = e
+                pcall(function() cap:SetCollisionResponseToChannel(channel, 0) end)
+                if valid(mov) then pcall(function() mov.bEnablePhysicsInteraction = false end) end
             end
+            if e.attCount ~= #carActors then
+                e.attCount = #carActors
+                for i = 1, #carActors do pcall(function() cap:IgnoreActorWhenMoving(carActors[i], true) end) end
+                pcall(function() c.Chassis:IgnoreActorWhenMoving(ch, true) end)
+            end
+            local isSeated = same(ch:GetAttachParentActor(), c)
+            if isSeated and not e.colOff then
+                pcall(function() ch:SetActorEnableCollision(false) end)
+                e.colOff = true
+            elseif not isSeated and e.colOff then
+                pcall(function() ch:SetActorEnableCollision(true) end)
+                e.colOff = false
+            end
+        end
+    end
+    for key, e in pairs(ignored) do
+        if not seenNow[key] then
+            local ch = common.resolve(e.chLease)
+            if ch and e.colOff then pcall(function() ch:SetActorEnableCollision(true) end) end
+            ignored[key] = nil
         end
     end
 end
@@ -122,7 +182,7 @@ LoopInGameThreadWithDelay(16, function()
         if want and not ga.mine then
             local m = ga.motion()
             ga.mine, yaw = true, c:K2_GetActorRotation().Yaw
-            probe = { at = os.clock(), p = c:K2_GetActorLocation(), r = c:K2_GetActorRotation() }
+            probe = { at = os.clock(), p = c:K2_GetActorLocation(), r = c:K2_GetActorRotation(), drove = false }
             -- before the chassis simulates: a kinematic hinged door pins it, the other player's capsule throws it
             if os.getenv("PT_MUTATE") ~= "guestauthdoors" then doorsAt = 0; doorsPhysical(c) end
             if os.getenv("PT_MUTATE") ~= "guestauthbodies" then pcall(ignoreOthers, c, me, true) end
@@ -143,15 +203,16 @@ LoopInGameThreadWithDelay(16, function()
         end
         -- the car's own input events, as a seated player's axes call them every frame (car.lua: they smooth throttle and steering)
         local th, br, st, hb = keys(pc)
+        if probe and (th > 0.05 or br > 0.05) then probe.drove = true end
         ga.axis = th - br
         c:AccelerateBrake(th - br)
         c:SteerLeftRight(st)
         c:Handbrake(hb)
-        -- the guest looks where it looked, turned with the car (car.lua's follower does this for a passenger)
+        -- the guest looks where it looked, turned with the car (skip when native car-local FirstPersonCamera is active)
         local y = c:K2_GetActorRotation().Yaw
         local turn = (y - yaw + 180) % 360 - 180
         yaw = y
-        if math.abs(turn) > 0.0001 then
+        if not car.passengerView and math.abs(turn) > 0.0001 then
             local view = pc:GetControlRotation()
             pc:SetControlRotation({ Pitch = view.Pitch, Yaw = view.Yaw + turn, Roll = view.Roll })
         end
@@ -167,21 +228,22 @@ LoopInGameThreadWithDelay(33, function()
     local c = car.theCar(false)
     if not c then return end
     if os.getenv("PT_MUTATE") ~= "guestauthdoors" then doorsPhysical(c) end
-    if os.getenv("PT_MUTATE") ~= "guestauthbodies" and os.clock() - othersAt > 0.25 then
+    if os.getenv("PT_MUTATE") ~= "guestauthbodies" and os.clock() - othersAt > 0.1 then
         othersAt = os.clock()
         pcall(ignoreOthers, c, localPC() and localPC().Pawn, true)
     end
     local p, r, v = c:K2_GetActorLocation(), c:K2_GetActorRotation(), c:GetVelocity()
     if probe then
         local moved = math.sqrt((p.X - probe.p.X) ^ 2 + (p.Y - probe.p.Y) ^ 2 + (p.Z - probe.p.Z) ^ 2)
+        local dz = math.abs(p.Z - probe.p.Z)
         local tilt = math.max(math.abs(r.Pitch - probe.r.Pitch), math.abs((r.Roll - probe.r.Roll + 180) % 360 - 180))
-        if moved > 50 or tilt > 10 or os.getenv("PT_MUTATE") == "guestauthunstable" then
+        if tilt > 15 or dz > 100 or (not probe.drove and moved > 80) or os.getenv("PT_MUTATE") == "guestauthunstable" then
             probe, blocked, ga.mine, ga.axis = nil, true, false, nil
             car.follow(c)
-            log("PT|guestauth unstable start (moved %.0f uu, tilt %.0f deg): the host keeps simulating", moved, tilt)
+            log("PT|guestauth unstable start (moved %.0f uu, dz %.0f, tilt %.0f deg): the host keeps simulating", moved, dz, tilt)
             return
         end
-        if os.clock() - probe.at < 1 then return end
+        if os.clock() - probe.at < 0.35 then return end
         probe = nil
         log("PT|guestauth guest car steady: streaming to the host")
     end

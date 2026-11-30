@@ -135,16 +135,19 @@ local function pre(self, msg)
     end
 end
 
-local hooked = false
+local hooked, hookTryAt = false, 0
 LoopInGameThreadWithDelay(200, function()
     if not guest() then acc, held = {}, {}; return end
     -- only once a health component of the run map exists (a hook set while the menu is up did not survive the map load)
-    if not hooked and valid(FindFirstOf("BP_HealthComponent_C")) and valid(car.theCar(false)) then
-        hooked = pcall(RegisterHook, COMP .. "BP_HealthComponent.BP_HealthComponent_C:Process Damage Message", function(...)
-            local ok, err = pcall(pre, ...)
-            if not ok then log("PT|error guestparts pre %s", tostring(err)) end
-        end, function() end)
-        if hooked then log("PT|guestparts hooked") end
+    if not hooked and os.clock() - hookTryAt >= 1 and valid(car.theCar(false)) then
+        hookTryAt = os.clock()
+        if valid(FindFirstOf("BP_HealthComponent_C")) then
+            hooked = pcall(RegisterHook, COMP .. "BP_HealthComponent.BP_HealthComponent_C:Process Damage Message", function(...)
+                local ok, err = pcall(pre, ...)
+                if not ok then log("PT|error guestparts pre %s", tostring(err)) end
+            end, function() end)
+            if hooked then log("PT|guestparts hooked") end
+        end
     end
     -- only undo our lift: a host-synced health that arrived meanwhile stays
     for _, h in pairs(held) do

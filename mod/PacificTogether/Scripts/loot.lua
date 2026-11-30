@@ -231,7 +231,10 @@ RegisterLoadMapPreHook(function() filling, pendingDrops = {}, {} end) -- their c
 local function applyState(e, s)
     if e.kind=="W" then
         if not NOITEMSTATE and net.hostSupports('item-state') and entityAlive(e) and alive(e.actor.Instance)
-            and validItemSpec(s,ids.path(e.actor.Instance.Archetype)) then ids.setProps(e.actor.Instance,s) end
+            and validItemSpec(s,ids.path(e.actor.Instance.Archetype)) then
+            ids.setProps(e.actor.Instance,s)
+            require("itemmesh").applyActor(e.actor, s, e.actor.Instance)
+        end
         return
     end
     if e.kind == "R" then
@@ -370,10 +373,12 @@ validItemSpec=function(spec, path)
     while rest ~= "" do
         local field, tail = rest:match("^:([^:]+)(.*)$")
         if not field then return false end
-        local key, raw = field:match("^([dfbhpctl])(.*)$")
+        local key, raw = field:match("^([dfbhpctlm])(.*)$")
         if not key or seen[key] then return false end
         if key=="p" or key=="c" then
             if raw~="-" and (#raw>1024 or not raw:match("^/Game/BaseArt/Palettes/[%w_/%.-]+$")) then return false end
+        elseif key=="m" then
+            if #raw>512 or not raw:match("^/Game/[%w_/%.-]+$") then return false end
         elseif key=="t" or key=="l" then if raw~="0" and raw~="1" then return false end
         else
             if not raw:match("^[%d%.%+%-eE]+$") then return false end
@@ -410,7 +415,7 @@ local function line(e)
     elseif e.kind == "R" then what, state = ids.path2(a:GetClass()), brokenOf(a) and "br" or "-"
     elseif e.kind == "B" then what, state = ids.path2(a:GetClass()), "-"
     elseif e.kind == "P" then what, state = ids.path2(a:GetClass()), partState(a)
-    else what, state = ids.path(a.Instance.Archetype), ids.spec(a.Instance);e.itemState=state end
+    else require("itemmesh").rememberActor(a); what, state = ids.path(a.Instance.Archetype), ids.spec(a.Instance);e.itemState=state end
     local add = string.format("A|%s|%s|%.0f|%.0f|%.0f|%.0f|%s", e.id, what, l.X, l.Y, l.Z, r.Yaw, state)
     if e.kind == "W" and not NOROTATE and not NOFALL then
         add = add .. string.format("\nM|%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f", e.id, l.X, l.Y, l.Z, r.Yaw, r.Pitch, r.Roll)
@@ -698,7 +703,10 @@ local function onAdd(id, what, x, y, z, yaw, state)
     if not a then log("PT|loot could not make %s %s", id, what); return end
     e = register(id, kind, a)
     if kind == "W" then
-        if not NOITEMSTATE and alive(a.Instance) and validItemSpec(state, what) then ids.setProps(a.Instance, state) end
+        if not NOITEMSTATE and alive(a.Instance) and validItemSpec(state, what) then
+            ids.setProps(a.Instance, state)
+            require("itemmesh").applyActor(a, state, a.Instance)
+        end
         freezeItem(a)
     end
     if kind == "L" then applyState(e, state) end
@@ -801,7 +809,12 @@ local function scanDrops()
                     dropKey = dropKey + 1
                     pendingDrops[tostring(dropKey)] = common.lease(a)
                     drop = drop .. "|" .. dropKey
-                    if not NOITEMSTATE and DROPVEL and net.hostSupports("drop-velocity") and net.hostSupports("item-state") then drop = drop .. "|" .. ids.spec(a.Instance) end
+                    if not NOITEMSTATE and DROPVEL and net.hostSupports("drop-velocity") and net.hostSupports("item-state") then
+                        local imesh = require("itemmesh")
+                        imesh.enforce(a)
+                        imesh.rememberActor(a)
+                        drop = drop .. "|" .. ids.spec(a.Instance)
+                    end
                 end
                 say(drop)
                 log("PT|loot guest drop %s told the host", ids.path(a.Instance.Archetype):match("[^/]+$"))
@@ -954,6 +967,7 @@ local function scanChanges()
             if due and not e.near then farW=farW-1 end
             if due and listening and entityAlive(e) and alive(e.actor.Instance) then
                 e.stateAt=now
+                require("itemmesh").rememberActor(e.actor)
                 local s=ids.spec(e.actor.Instance)
                 if s~=e.itemState then
                     e.itemState=s
@@ -977,20 +991,26 @@ local function scanChanges()
                 end
             end
         elseif not e.busy and not e.pending and (listening or e.last ~= nil) and ((e.box and dirty[e.box]) or now >= (e.nextAt or 0)) then
-            -- an untouched container is read every ~5 s; its slot events (dirty) bring it in at once (all of them each tick
-            -- held host frames 30-40 ms, playtest 2026-10-31)
+            -- An untouched container only checks its item count + flags cheaply every ~5 s; full stateOf(e) (80-145 ms
+            -- on big garage lockers) runs immediately on slot hooks (dirty), open menus, count/flag changes, or every 30-45 s.
+            local wasDirty = e.box and dirty[e.box]
             e.nextAt = now + 4 + math.random() * 2
             local c = e.get()
             if alive(c) then e.box = c:GetAddress() end
             local r = alive(c) and flagsOf(e) or nil
             if alive(c) then
                 dirty[e.box] = nil
-                e.n, e.rolled = ids.numItems(c), r
-                local s = stateOf(e)
-                if s and s ~= e.last then
-                    e.last = s
-                    log("PT|loot send S %s", id)
-                    say("S|" .. id .. "|" .. s)
+                local num = ids.numItems(c)
+                local needFull = wasDirty or (e.box == menuBox) or e.last == nil or num ~= e.n or r ~= e.rolled or now >= (e.fullCheckAt or 0)
+                if needFull then
+                    e.fullCheckAt = now + 30 + math.random() * 15
+                    e.n, e.rolled = num, r
+                    local s = stateOf(e)
+                    if s and s ~= e.last then
+                        e.last = s
+                        log("PT|loot send S %s", id)
+                        say("S|" .. id .. "|" .. s)
+                    end
                 end
             end
         end
@@ -1126,7 +1146,10 @@ local function handle(l, guest, pc)
             if not v or v ~= v or math.abs(v) > (i <= 5 and 1e8 or 100000) then return end
         end
         local w = spawnItem(f[2], tonumber(f[3]), tonumber(f[4]), tonumber(f[5]), tonumber(f[6]))
-        if w and itemSpec and alive(w.Instance) then ids.setProps(w.Instance, itemSpec) end
+        if w and itemSpec and alive(w.Instance) then
+            ids.setProps(w.Instance, itemSpec)
+            require("itemmesh").applyActor(w, itemSpec, w.Instance)
+        end
         if w and count == 14 then
             w:K2_SetActorRotation({ Pitch = tonumber(f[7]), Yaw = tonumber(f[6]), Roll = tonumber(f[8]) }, true)
             local v, av = { X = tonumber(f[9]), Y = tonumber(f[10]), Z = tonumber(f[11]) }, { X = tonumber(f[12]), Y = tonumber(f[13]), Z = tonumber(f[14]) }
@@ -1142,6 +1165,7 @@ local function handle(l, guest, pc)
         if w and key then -- Adoption keys follow the optional velocity fields; pitch is never an actor key.
             local e = register("W" .. nextId, "W", w)
             nextId, byName[w:GetAddress()] = nextId + 1, e.id
+            if itemSpec then e.itemState = itemSpec end
             e.hotUntil = os.clock() + 5
             -- to the dropper only: each guest counts its own keys, another guest's same key is a different drop (3-4 players)
             if pc then net.toGuest(pc, "g.loot.b", "K|" .. e.id .. "|" .. key) end
