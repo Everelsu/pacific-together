@@ -60,6 +60,7 @@ return function(ctx)
         end
         if not wantBin and not wantTxt then return end
         local staged = false
+        local fallback = {}
         for _, entry in pairs(cosmeticBodies) do
             local body, part = common.resolve(entry.body), common.resolve(entry.part)
             if body and part then
@@ -70,19 +71,23 @@ return function(ctx)
                 if wantBin and slot then
                     if PTNative_CosmeticMotionStage(slot, p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll) then staged = true end
                 end
-                if wantTxt then
-                    cosmeticSerial = cosmeticSerial + 1
-                    local data = string.format("%s|%d|%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), cosmeticSerial, entry.kind, entry.class, p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll)
-                    local feature = entry.kind == "AntenaeDummyActor" and "antenna-motion" or "cosmetic-motion"
-                    for _, pc in ipairs(guests) do
-                        if not (wantBin and net.peerSupports(pc, "cosmetic-motion-bin")) and net.peerSupports(pc, feature) then
-                            net.toGuest(pc, "g.motion.cosmetic." .. cosmeticStream[entry.kind], data)
-                        end
+                fallback[#fallback + 1] = { entry = entry, p = p, r = r }
+            end
+        end
+        local binSent = staged and PTNative_CosmeticMotionFlush(net.worldToken()) or false
+        if wantTxt or (wantBin and not binSent) then
+            for _, item in ipairs(fallback) do
+                local entry, p, r = item.entry, item.p, item.r
+                cosmeticSerial = cosmeticSerial + 1
+                local data = string.format("%s|%d|%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), cosmeticSerial, entry.kind, entry.class, p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll)
+                local feature = entry.kind == "AntenaeDummyActor" and "antenna-motion" or "cosmetic-motion"
+                for _, pc in ipairs(guests) do
+                    if (not binSent or not net.peerSupports(pc, "cosmetic-motion-bin")) and net.peerSupports(pc, feature) then
+                        net.toGuest(pc, "g.motion.cosmetic." .. cosmeticStream[entry.kind], data)
                     end
                 end
             end
         end
-        if staged then PTNative_CosmeticMotionFlush(net.worldToken()) end
     end)
 
     local function receiveCosmetic(_, data)
@@ -144,11 +149,12 @@ return function(ctx)
 
     local function carryBefore(car)
         local pose = {}
+        local useBin = PTNative_CosmeticMotionSample ~= nil and net.hostSupports("cosmetic-motion-bin")
         local before = car:GetTransform()
         for key, entry in pairs(cosmeticBodies) do
             local body = common.resolve(entry.body)
             if not body or not common.resolve(entry.car) then cosmeticBodies[key] = nil
-            elseif same(common.resolve(entry.car), car) and not cosmeticBuffers[entry.kind] then
+            elseif same(common.resolve(entry.car), car) and not (useBin or cosmeticBuffers[entry.kind]) then
                 pose[#pose + 1] = { body = body, relative = kml():MakeRelativeTransform(body:K2_GetComponentToWorld(), before) }
             end
         end

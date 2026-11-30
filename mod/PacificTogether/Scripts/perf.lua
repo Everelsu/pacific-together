@@ -46,30 +46,71 @@ end
 
 -- the scene captures that draw every frame (the mirror, the rain simulation on the car, the rain occlusion camera)
 local SLOW = { ScenecaptureMirror = true, Capture_RainSim = true, rainOcclusionCamera_Blueprint_C = true }
-local slowed, slowAt, slowOn = {}, -99, false
+local slowed, slowAt, slowOn, farMuted = {}, -99, false, false
+local function validObj(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
+local function refreshCaptures()
+    slowAt, slowed = os.clock(), {}
+    for _, c in ipairs(FindAllOf("SceneCaptureComponent2D") or {}) do
+        if validObj(c) and c:IsActive() then
+            local o = c:GetOwner()
+            if validObj(o) and (SLOW[c:GetFName():ToString()] or SLOW[o:GetClass():GetFName():ToString()]) then slowed[#slowed + 1] = c end
+        end
+    end
+end
 local function slowCaptures(on)
     slowOn = on
-    if not on then
-        for _, c in ipairs(slowed) do pcall(function() if c:IsValid() then c.bCaptureEveryFrame = true end end) end
+    if not on and not farMuted then
+        for _, c in ipairs(slowed) do pcall(function() if validObj(c) then c.bCaptureEveryFrame = true end end) end
         slowed = {}
     end
 end
 LoopInGameThreadWithDelay(100, function()
     if not slowOn then return end
     pcall(function()
-        if os.clock() - slowAt > 5 then -- a new car or map: look again
-            slowAt, slowed = os.clock(), {}
-            for _, c in ipairs(FindAllOf("SceneCaptureComponent2D") or {}) do
-                if c:IsValid() and c:IsActive() then
-                    local o = c:GetOwner()
-                    if SLOW[c:GetFName():ToString()] or (o:IsValid() and SLOW[o:GetClass():GetFName():ToString()]) then slowed[#slowed + 1] = c end
+        if os.clock() - slowAt > 5 then refreshCaptures() end
+        for _, c in ipairs(slowed) do
+            if validObj(c) then
+                if c.bCaptureEveryFrame then c.bCaptureEveryFrame = false end
+                c:CaptureScene()
+            end
+        end
+    end)
+end)
+-- Smart distance culling: when on foot >12 m from the car, throttle car mirror/rain SceneCaptures to 2 Hz (+10-15 FPS in zones)
+LoopInGameThreadWithDelay(500, function()
+    if slowOn or os.getenv("PT_MUTATE") == "nofarcull" then return end
+    pcall(function()
+        local pc = UEHelpers.GetPlayerController()
+        local pawn = pc and validObj(pc) and pc.Pawn
+        if not validObj(pawn) then return end
+        local parent = pawn:GetAttachParentActor()
+        -- Host driving natively possesses BP_PlayerCarNew_C directly (parent is nil!), so check pawn class too
+        local inCar = validObj(parent) or pawn:GetClass():GetFName():ToString() == "BP_PlayerCarNew_C"
+        local far = false
+        if not inCar then
+            if os.clock() - slowAt > 5 or #slowed == 0 then refreshCaptures() end
+            local p = pawn:K2_GetActorLocation()
+            for _, c in ipairs(slowed) do
+                if validObj(c) and validObj(c:GetOwner()) then
+                    local cl = c:K2_GetComponentLocation()
+                    local dx, dy, dz = p.X - cl.X, p.Y - cl.Y, p.Z - cl.Z
+                    if dx * dx + dy * dy + dz * dz > 1200 * 1200 then far = true end
+                    break
                 end
             end
         end
-        for _, c in ipairs(slowed) do
-            if c:IsValid() then
-                if c.bCaptureEveryFrame then c.bCaptureEveryFrame = false end
-                c:CaptureScene()
+        if far then
+            farMuted = true
+            for _, c in ipairs(slowed) do
+                if validObj(c) then
+                    if c.bCaptureEveryFrame then c.bCaptureEveryFrame = false end
+                    c:CaptureScene()
+                end
+            end
+        elseif farMuted then
+            farMuted = false
+            for _, c in ipairs(slowed) do
+                if validObj(c) then c.bCaptureEveryFrame = true end
             end
         end
     end)

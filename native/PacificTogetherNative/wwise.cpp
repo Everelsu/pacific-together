@@ -91,13 +91,15 @@ auto pt_register_wwise(const Lua& lua) -> void
     // PTNative_AkSeek(eventId, akComponentAddr, ms[, pid]) -> akResult (1 = AK_Success)
     lua.register_function("PTNative_AkSeek", [](const Lua& l) -> int {
         resolve_wwise();
-        if (!g_seek || l.get_stack_size() < 3)
+        if (!g_seek || l.get_stack_size() < 3 || !l.is_number())
         {
             l.set_integer(-1);
             return 1;
         }
         auto ev = static_cast<uint32_t>(l.get_integer());
+        if (!l.is_number()) { l.set_integer(-1); return 1; }
         auto go = static_cast<uint64_t>(l.get_integer());
+        if (!l.is_number()) { l.set_integer(-1); return 1; }
         auto ms = static_cast<int32_t>(l.get_integer());
         auto pid = (l.get_stack_size() >= 1 && l.is_number()) ? static_cast<uint32_t>(l.get_integer()) : 0u;
         l.set_integer(go ? g_seek(ev, go, ms, false, pid) : -1);

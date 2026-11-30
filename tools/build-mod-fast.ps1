@@ -5,7 +5,7 @@ Usage: powershell -File tools/build-mod-fast.ps1 [-MainBuild <dir>] [-Out <main.
 -Public: defines PT_PUBLIC (no test-only natives, T08) in its own build-fast-public folder; tools/package builds this one.
 #>
 param(
-    [string]$MainBuild = 'C:\Users\ikeepcalm\Documents\PacificTogether\native\build',
+    [string]$MainBuild = "$PSScriptRoot\..\native\build",
     [string]$Out,
     [string]$Root,
     [switch]$Public

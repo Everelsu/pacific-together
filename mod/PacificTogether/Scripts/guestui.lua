@@ -143,8 +143,7 @@ local function update()
     local me = pc.Pawn
     local isSeated = valid(me) and seated(me) or false
     show(ui.msg, "msg", message(pc, me, mapName, isSeated))
-    -- no seat hint (owner 2026-11-04): the dashboard has the game's own outlines and the passenger door is the way out
-    if wasSeated ~= nil and wasSeated ~= isSeated and mapName ~= MENU then fade(pc) end
+    -- Native EnterCarTimeline / ExitCarTimeline + SetViewTargetWithBlend handle car transitions smoothly without a black fade.
     wasSeated = isSeated
 end
 

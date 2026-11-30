@@ -132,6 +132,8 @@ local function guestInCar()
     if os.getenv("PT_MUTATE") == "noincar" then return end
     local pawn = UEHelpers.GetPlayerController().Pawn
     if not valid(pawn) then return end
+    local car = package.loaded.car
+    if car and car.gliding and car.gliding(pawn) then return end -- let entry/exit glide animate PercentInCar smoothly
     local pct = seatedIn(pawn) and 1 or 0
     if pawn.PercentInCar ~= pct then
         pawn.PercentInCar = pct
