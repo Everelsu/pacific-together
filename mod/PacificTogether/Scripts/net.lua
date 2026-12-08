@@ -28,6 +28,7 @@ if os.getenv("PT_MUTATE") ~= "nocarteleport" then offered = offered .. ",car-tel
 if os.getenv("PT_MUTATE") ~= "noprog" and os.getenv("PT_MUTATE") ~= "noroutestate" then offered = offered .. ",route-map-state" end
 if PTNative_CarMotionSend and os.getenv("PT_MUTATE") ~= "nobincarmotion" then offered = offered .. ",car-motion-bin" end
 if PTNative_WheelMotionSend and os.getenv("PT_MUTATE") ~= "nobinmotion" then offered = offered .. ",wheel-motion-bin,cosmetic-motion-bin,entity-motion-bin,door-motion-bin" end
+if PTNative_TunnelDirect and os.getenv("PT_MUTATE") ~= "nodirectudp" and os.getenv("PT_MUTATE") ~= "nodgramlane" then offered = offered .. ",direct-udp" end
 local hostFeatures, hostEpoch, hostTicket, serial, baselineComplete = {}, nil, nil, 0, false
 local held = {} -- guest intents waiting for the baseline (M.toHost)
 local peers = {}
@@ -44,6 +45,11 @@ function M.hostSupports(feature) return hostFeatures[feature] == true end
 function M.peerSupports(pc, feature)
     local p = peers[pc:GetAddress()]
     return p and common.resolve(p.lease) and p.name == pc:GetFullName() and p.features[feature] == true or false
+end
+function M.peerHasBinMotion(pc, feature)
+    if not M.peerSupports(pc, feature) then return false end
+    if PTNative_TunnelLink and PTNative_TunnelLink() == "direct" then return M.peerSupports(pc, "direct-udp") end
+    return true
 end
 local function protected(kind)
     return kind == "g.heap.intent" or kind:find("^g%.parts%.") or kind == "g.rescue.do" or kind == "g.story.task"
@@ -70,6 +76,8 @@ RegisterLoadMapPreHook(function()
     if PTNative_CosmeticMotionReset then PTNative_CosmeticMotionReset(worldEpoch) end
     if PTNative_EntityMotionReset then PTNative_EntityMotionReset(worldEpoch) end
     if PTNative_DoorMotionReset then PTNative_DoorMotionReset(worldEpoch) end
+    -- Client always turns off direct-udp across map transitions/rejoins so no sideband probes fire before the new handshake.
+    if PTNative_TunnelDirect and common.netMode() ~= "listen" then PTNative_TunnelDirect(false) end
 end)
 
 function M.on(kind, fn) handlers[kind] = fn end
@@ -302,13 +310,17 @@ M.on("g.net.cap", function(pc, data)
         end
         if hostEpoch ~= epoch or hostTicket ~= ticket then serial, baselineComplete, held = 0, false, {} end
         hostEpoch, hostTicket, hostFeatures = epoch, ticket, features(list)
+        if hostFeatures["direct-udp"] and PTNative_TunnelDirect and os.getenv("PT_MUTATE") ~= "nodirectudp" and os.getenv("PT_MUTATE") ~= "nodgramlane" then
+            PTNative_TunnelDirect(true, true) -- host already enabled passive receive before sending g.net.cap
+        end
         M.toHost("g.net.cap", epoch .. "|" .. offered .. "|" .. ticket)
         M.baselineComplete()
     elseif common.netMode() == "listen" and epoch == worldEpoch then
         local info = require("session").guestInfo(pc)
         if info and info.caps == "mv" and flowFor(pc).ticket == ticket then
             local previous = peers[pc:GetAddress()]
-            peers[pc:GetAddress()] = { name = pc:GetFullName(), lease = common.lease(pc), features = features(list), ticket = ticket, pawnLease = flowFor(pc).pawnLease,
+            local fset = features(list)
+            peers[pc:GetAddress()] = { name = pc:GetFullName(), lease = common.lease(pc), features = fset, ticket = ticket, pawnLease = flowFor(pc).pawnLease,
                 serial = previous and previous.ticket == ticket and previous.name == pc:GetFullName() and previous.serial or 0 }
         end
     end
@@ -370,6 +382,10 @@ M.on("g.net.ack", function(pc, data)
         end
         local peer = peers[pc:GetAddress()]
         if not M.peerSupports(pc, "intents") or peer.ticket ~= f.ticket then
+            -- Enable passive direct-udp sideband receive BEFORE advertising direct-udp to the guest.
+            if PTNative_TunnelDirect and os.getenv("PT_MUTATE") ~= "nodirectudp" and os.getenv("PT_MUTATE") ~= "nodgramlane" then
+                PTNative_TunnelDirect(true, false)
+            end
             M.toGuest(pc, "g.net.cap", worldEpoch .. "|" .. offered .. "|" .. f.ticket)
         end
     end

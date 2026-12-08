@@ -19,7 +19,7 @@ Olympic Exclusion Zone.
 > **Early access.** The mod is fully playable, but it is still being polished - expect the odd glitch, and see
 > [Known issues](#known-issues). If something breaks mid-run, press **F9** for the rescue menu.
 
-Unreleased development changes use protocol **6**; both players need the same development build.
+Unreleased development changes use protocol **10**; both players need the same development build.
 
 ## Features
 
@@ -74,18 +74,14 @@ Windows may warn that the launcher is from an unknown publisher: click **More in
 | **E** on the passenger door, from the seat | Get out of the car (guest) |
 | **E** on the key, the shifter or the radio | Start/stop the engine, switch P/D or turn the radio on/off from the passenger seat |
 | **Middle mouse** | Ping a spot for your friend (**G** if the mouse button does not work) |
-| **F9** | Rescue menu: teleport to your friend, resync, unstick controls, or complete a stuck story task |
+| **F9** | Rescue & session menu: teleport to your friend, resync, unstick controls, complete a stuck story task, toggle performance/weather, or manage the session (status, kick, close/reopen) |
 | **End** or **F8** | Unstick the guest's controls (seated, it also gets the guest out) |
 | **Esc** (host) | Pauses the game for both players |
 
 ## Known issues
 
-- Only the host can drive and plan the route. Detailing and buying quirk hints are host-only, and the Chrono Dilator is
-  turned off in co-op.
-- An anchor picked up by the guest can sometimes be deposited twice.
-- A few anomalies are not visible to the guest yet, and weather or time of day can differ between the two players.
-- Tutorial steps done by the guest alone do not count for the host.
-- Playing with different DLC between host and guest has not been tested.
+- Route planning is host-only, and the Chrono Dilator is turned off in co-op.
+- Playing with different DLC between host and guest has not been verified for DLC zones (the host now gets a warning on join if installed Steam DLCs differ).
 
 Found something else? Please [open an issue](https://github.com/ikeepcalm/pacific-together/issues). Click **Collect logs**
 in the launcher on **both** PCs and attach the zips, plus what you were doing when it happened. Do this before restarting

@@ -18,6 +18,8 @@ if os.getenv("PT_MUTATE") == "nosteamjoin" or not wanted() then
     function M.identity() end
     function M.pendingJoin() end
     function M.joinLobby() end
+    function M.dlcs() end
+    function M.lobbyId() end
     return M
 end
 
@@ -53,6 +55,11 @@ end
 function M.identity()
     if enable() and id and persona ~= "" then return id, persona end
 end
+-- S4/W10: installed Steam DLC AppIDs ("id1,id2", "" if none, nil if Steam/ISteamApps unavailable)
+function M.dlcs()
+    if enable() and PTNative_SteamDlcs then return PTNative_SteamDlcs() end
+end
+function M.lobbyId() return lobby end
 
 -- the lobby id Steam started the game for ("Join game" while the game is closed), read once
 function M.pendingJoin()
@@ -109,6 +116,13 @@ local function hostTick()
         return
     end
     notListening = 0
+    if session().isClosed and session().isClosed() then
+        if lobby or creating then
+            log("PT|steam lobby %s closed (host closed session)", tostring(lobby))
+            leaveLobby()
+        end
+        return
+    end
     pcall(nameHost)
     if lobby then
         if not published then publish() end

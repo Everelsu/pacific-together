@@ -47,7 +47,11 @@ end
 -- the scene captures that draw every frame (the mirror, the rain simulation on the car, the rain occlusion camera)
 local SLOW = { ScenecaptureMirror = true, Capture_RainSim = true, rainOcclusionCamera_Blueprint_C = true }
 local slowed, slowAt, slowOn, farMuted = {}, -99, false, false
-local function validObj(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
+local UNSAFE = EInternalObjectFlags.PendingKill
+if EInternalObjectFlags.Unreachable then UNSAFE = UNSAFE | EInternalObjectFlags.Unreachable end
+if EInternalObjectFlags.AsyncLoading then UNSAFE = UNSAFE | EInternalObjectFlags.AsyncLoading end
+local function validObj(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(UNSAFE) end
+RegisterLoadMapPreHook(function() slowed, slowAt, farMuted = {}, -99, false end)
 local function refreshCaptures()
     slowAt, slowed = os.clock(), {}
     for _, c in ipairs(FindAllOf("SceneCaptureComponent2D") or {}) do

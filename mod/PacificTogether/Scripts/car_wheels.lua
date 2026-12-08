@@ -62,7 +62,7 @@ return function(ctx)
         local wantBin, wantTxt = false, false
         local allowBin = PTNative_WheelMotionSend ~= nil and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
         for _, pc in ipairs(guests) do
-            if allowBin and net.peerSupports(pc, "wheel-motion-bin") then wantBin = true else wantTxt = true end
+            if allowBin and net.peerHasBinMotion(pc, "wheel-motion-bin") then wantBin = true else wantTxt = true end
         end
         local ct, vals, lines = car:GetTransform(), {}, {}
         for i, mesh in ipairs(wheelMeshesOf(car)) do
@@ -98,7 +98,7 @@ return function(ctx)
             if rows ~= wheelLast or os.clock() - wheelSentAt > 1 then
                 local data = string.format("%s|%.6f\n%s", car:GetFName():ToString(), os.clock(), rows)
                 for _, pc in ipairs(guests) do
-                    if not binSent or not net.peerSupports(pc, "wheel-motion-bin") then net.toGuest(pc, "g.motion.wheels", data) end
+                    if not binSent or not net.peerHasBinMotion(pc, "wheel-motion-bin") then net.toGuest(pc, "g.motion.wheels", data) end
                 end
                 wheelLast, wheelSentAt = rows, os.clock()
             end

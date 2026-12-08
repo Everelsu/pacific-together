@@ -31,7 +31,7 @@ auto transport_pump_now() -> void;
 auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter_ms) -> void;
 // Binary car motion frame (type 4) + native Hermite interpolation buffer (car_motion.cpp)
 auto car_motion_register(const RC::LuaMadeSimple::Lua& lua) -> void;
-auto car_motion_on_packet(uint64_t from_key, const uint8_t* payload, uint32_t size) -> void;
+auto car_motion_on_packet(uint64_t from_key, const uint8_t* payload, uint32_t size, double jitter_s) -> void;
 // Binary wheel (type 5), cosmetic batch (type 6), and entity motion (type 7) buffers (motion_bin.cpp)
 auto motion_bin_register(const RC::LuaMadeSimple::Lua& lua) -> void;
 auto motion_bin_on_packet(uint8_t frame_type, uint64_t from_key, const uint8_t* payload, uint32_t size) -> void;

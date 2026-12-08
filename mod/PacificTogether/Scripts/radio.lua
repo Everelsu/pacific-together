@@ -569,6 +569,7 @@ local function tick()
         -- no radio dialogues of the guest's own: the host's are not shared, and the guest's game went on with its own music after
         -- one (live test 2026-11-01)
         pcall(function() mm.NextNaturalInterstitialCounter, mm.NextManualInterstitialCounter = 999, 999 end)
+        pcall(function() mm.NextInterstitialTimer = 9999 end)
         local okf, ef = pcall(guestFollow, mm)
         if not okf then log("PT|error radio follow %s", tostring(ef)) end
         local oke, ee = pcall(guestExterior)

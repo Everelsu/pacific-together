@@ -68,6 +68,15 @@ local function gameVersion()
     return StaticFindObject("/Script/EngineSettings.Default__GeneralProjectSettings").ProjectVersion:ToString()
 end
 local function gameBuild() return PTNative_GameBuild and PTNative_GameBuild() or 0 end
+-- S4/W10: installed Steam DLC AppIDs (comma-separated sorted list, "" if none, nil if unavailable).
+-- PT_TEST_DLCS allows automated tests to exercise DLC handshake/mismatch without altering Steam ownership.
+local function localDlcs()
+    if os.getenv("PT_MUTATE") == "nodlc" then return nil end
+    local env = os.getenv("PT_TEST_DLCS")
+    if env ~= nil then return env end
+    if steam and steam.dlcs then return steam.dlcs() end
+    return nil
+end
 -- a guest without Steam keeps its backpack by this id (player_id.txt next to join.txt, made once; updates keep it).
 -- Off in test runs: their checks find the backpack by the login name.
 local function playerId()
@@ -93,6 +102,8 @@ local function hello()
     if sid then s = s .. " sid=" .. sid .. " name=" .. persona:gsub("[^%w]", function(c) return string.format("%%%02X", c:byte()) end) end
     local pid = playerId()
     if pid then s = s .. " pid=" .. pid end
+    local dlc = localDlcs()
+    if dlc ~= nil then s = s .. " dlc=" .. dlc end
     return s .. " caps=mv" -- Optional; original protocol-5 peers ignore unknown hello fields.
 end
 local function parseHello(s)
@@ -174,7 +185,8 @@ end
 -- host --------------------------------------------------------------------------------------------------------------
 
 local greeted = {} -- remote PC full name -> true once its hello was accepted
-local guests = {} -- remote PC full name -> { login = name it came with, sid = SteamID or nil, pid = player_id.txt or nil }
+local guests = {} -- remote PC full name -> { login = name it came with, sid = SteamID or nil, pid = player_id.txt or nil, dlc = string or nil }
+local sessionClosed = false -- S8: host closed the session to new joins
 
 -- for backpack.lua: who a guest is as the host's hello learned it
 function M.guestInfo(pc)
@@ -182,11 +194,88 @@ function M.guestInfo(pc)
     return info and common.resolve(info.lease) and info or nil
 end
 
+function M.isClosed() return sessionClosed end
+function M.setClosed(closed)
+    sessionClosed = not not closed
+    log("PT|session %s", sessionClosed and "closed" or "open")
+    return sessionClosed and "Session closed to new joins" or "Session open for joins"
+end
+
 local function refuse(pc, reason)
     log("PT|session refused %s: %s", fullName(pc), reason)
     local text = FText("Pacific Together: " .. reason)
     pc:ClientWasKicked(text)
     pc:ClientReturnToMainMenuWithTextReason(text)
+end
+
+-- S8: ordered list of currently connected guests on the host
+local function connectedGuests()
+    local w = world()
+    local list = {}
+    if not listening(w) then return list end
+    for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
+        if inWorld(pc, w) and not pc:IsLocalController() then
+            local key = pc:GetFullName()
+            local info = guests[key]
+            local ps = pc.PlayerState
+            local display = (valid(ps) and ps:GetPlayerName():ToString()) or (info and info.login) or "Guest"
+            list[#list + 1] = {
+                key = key,
+                pc = pc,
+                name = display,
+                sid = info and info.sid or nil,
+                dlc = info and info.dlc or nil,
+            }
+        end
+    end
+    table.sort(list, function(a, b) return a.key < b.key end)
+    return list
+end
+
+-- S8: host kicks a connected guest (by 1-based index or PlayerController)
+function M.kick(target)
+    if common.netMode() ~= "listen" then return "Host only" end
+    local entry
+    if type(target) == "number" then
+        entry = connectedGuests()[target]
+    elseif valid(target) then
+        for _, g in ipairs(connectedGuests()) do
+            if same(g.pc, target) then entry = g; break end
+        end
+    end
+    if not entry or not valid(entry.pc) then return "No guest " .. tostring(target) end
+    local pc, key, name = entry.pc, entry.key, entry.name
+    if valid(pc.Pawn) then
+        local p = pc.Pawn
+        pcall(function() pc:UnPossess() end)
+        pcall(function() p:K2_DestroyActor() end)
+    end
+    greeted[key] = nil
+    guests[key] = nil
+    refuse(pc, "kicked by host")
+    log("PT|session kicked %s (%s)", name, key)
+    return "Kicked " .. name
+end
+
+-- S8: snapshot of session status for the F9 menu and diagnostics
+function M.status()
+    local mode = common.netMode()
+    local rttAvg, rttJit
+    if PTNative_TunnelRtt then
+        local ok, _, avg, jit = pcall(PTNative_TunnelRtt)
+        if ok and avg and avg > 0 then rttAvg, rttJit = avg, jit or 0 end
+    end
+    return {
+        role = mode == "listen" and "Host" or (mode == "client" and "Guest" or "Solo"),
+        mode = mode,
+        closed = sessionClosed,
+        join = M.join,
+        lobby = steam and steam.lobbyId and steam.lobbyId() or nil,
+        dlcs = localDlcs(),
+        rttAvg = rttAvg,
+        rttJit = rttJit,
+        guests = mode == "listen" and connectedGuests() or {},
+    }
 end
 
 -- returns false while there is nothing to spawn next to yet and last is not set
@@ -260,12 +349,26 @@ local function onHello(pc, s)
             return
         end
     end
+    if sessionClosed then
+        refuse(pc, "host closed the session to new players.")
+        return
+    end
     greeted[key] = true
     -- S2: a guest with Steam is named by its persona and keyed by its SteamID; the login name stays as the backpack's old key
-    guests[key] = { lease = common.lease(pc), caps = h.caps, login = name, sid = h.sid and h.sid:match("^%d+$"), pid = h.pid and h.pid:match("^%x+$") }
-    log("PT|session guest %s login=%s sid=%s pid=%s", key, name, tostring(guests[key].sid), tostring(guests[key].pid))
+    guests[key] = { lease = common.lease(pc), caps = h.caps, login = name, sid = h.sid and h.sid:match("^%d+$"), pid = h.pid and h.pid:match("^%x+$"), dlc = h.dlc }
+    log("PT|session guest %s login=%s sid=%s pid=%s dlc=%s", key, name, tostring(guests[key].sid), tostring(guests[key].pid), tostring(h.dlc))
     if guests[key].sid and h.name then
         name = h.name:gsub("%%(%x%x)", function(x) return string.char(tonumber(x, 16)) end)
+    end
+    -- S4/W10: warn host when host and guest have different installed Steam DLCs
+    local hostDlc = localDlcs()
+    if hostDlc ~= nil and h.dlc ~= nil and hostDlc ~= h.dlc then
+        local hLabel = hostDlc == "" and "base" or hostDlc
+        local gLabel = h.dlc == "" and "base" or h.dlc
+        log("PT|session dlc mismatch guest=%s host=%s guest_dlc=%s", name, hLabel, gLabel)
+        pcall(function()
+            require("overlay").post(string.format("DLC mismatch with %s (host: %s, guest: %s) - avoid DLC zones", name, hLabel, gLabel), "warn", "dlcmismatch")
+        end)
     end
     -- outside the RPC's hook, so the spawn's own hooks and Blueprint events do not run nested in it. A guest that
     -- connects while the host still loads a zone logs in before the host's own character exists: look again each second.
@@ -383,6 +486,7 @@ local function hookAll()
         if not self:get():IsLocalController() then return end
         guestActive = false
         if PTNative_SetRejoin then PTNative_SetRejoin("") end
+        if PTNative_TunnelDirect then PTNative_TunnelDirect(false) end
         log("PT|session refused by host: %s", reason:get():ToString())
     end)
     hook("/Script/Engine.PlayerController:ClientRestart", function(self, pawn)
@@ -407,6 +511,7 @@ local function hookAll()
             if f == "QuitToMenu" and common.netMode() == "client" and guestActive then
                 guestActive = false
                 if PTNative_SetRejoin then PTNative_SetRejoin("") end
+                if PTNative_TunnelDirect then PTNative_TunnelDirect(false) end
                 log("PT|session left")
             end
         end)

@@ -122,7 +122,7 @@ return function(ctx)
                 and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
             local wantBin, wantTxt = false, false
             for _, pc in ipairs(guests) do
-                if allowBin and net.peerSupports(pc, "door-motion-bin") then wantBin = true
+                if allowBin and net.peerHasBinMotion(pc, "door-motion-bin") then wantBin = true
                 elseif net.peerSupports(pc, "door-motion") then wantTxt = true end
             end
             local rows, ct, fallback = {}, car:GetTransform(), {}
@@ -143,7 +143,7 @@ return function(ctx)
                     rows[#rows + 1] = string.format("%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f", item[1], item[2], item[3], item[4], item[5], item[6], item[7])
                 end
                 for _, pc in ipairs(guests) do
-                    if (not binSent or not net.peerSupports(pc, "door-motion-bin")) and net.peerSupports(pc, "door-motion") then
+                    if (not binSent or not net.peerHasBinMotion(pc, "door-motion-bin")) and net.peerSupports(pc, "door-motion") then
                         net.toGuest(pc, "g.motion.doors", net.worldToken() .. "\n" .. car:GetFName():ToString() .. "\n" .. table.concat(rows, "\n"))
                     end
                 end

@@ -190,6 +190,7 @@ LoopInGameThreadWithDelay(16, function()
             log("PT|guestauth guest simulates the car it drives")
         elseif not want and ga.mine then
             ga.mine, ga.axis = false, nil
+            ga.reset()
             if c then car.follow(c) end
             log("PT|guestauth guest left the wheel: following the host's car again")
         end
@@ -254,7 +255,8 @@ LoopInGameThreadWithDelay(33, function()
     -- When binary datagrams carry the 30 Hz pose stream, keep a lightweight 4 Hz RPC heartbeat for seat ownership & fallback.
     if not binSent or nowT - gaRpcAt >= 0.25 then
         gaRpcAt = nowT
-        net.toHost("g.guestauth.car", string.format("%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), nowT,
+        local qpcT = PTNative_QpcNow and PTNative_QpcNow() or nowT
+        net.toHost("g.guestauth.car", string.format("%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), qpcT,
             p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll, v.X, v.Y, v.Z))
     end
 end)
@@ -267,7 +269,11 @@ net.on("g.guestauth.car", function(pc, data)
     -- only the guest at the wheel while the host is not driving (car.lua seats the host's driver-door entry at the wheel)
     if not (c and m and m.PlayerCarState == 0 and atWheel(pc.Pawn, c)) then return end
     if ga.host and ga.pc ~= pc:GetAddress() then return end
-    if not ga.take(data) then return end
+    -- When the 30 Hz unreliable binary stream is actively delivering fresh frames, do not push the 4 Hz RPC heartbeat
+    -- into C++ CarMotionEngine (avoiding out-of-order/mixed-latency samples).
+    local binAge = PTNative_CarMotionLastRx and (PTNative_CarMotionLastRx()) or nil
+    local skipNative = ga.host and binAge ~= nil and binAge < 0.25
+    if not ga.take(data, skipNative) and not skipNative then return end
     ga.host, ga.at, ga.pc = true, os.clock(), pc:GetAddress() -- host: the follower reads the guest's samples
     car.follow(c)
 end)

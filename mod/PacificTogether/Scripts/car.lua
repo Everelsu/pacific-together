@@ -50,7 +50,7 @@ end
 
 -- helpers -------------------------------------------------------------------------------------------------------------
 
-local function valid(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
+local function valid(o) return o ~= nil and type(o) ~= "boolean" and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
 local function fname(o) return valid(o) and o:GetFullName() or "none" end
 local function same(a, b) return valid(a) and valid(b) and a:GetFullName() == b:GetFullName() end
 local function world() return UEHelpers.GetWorld() end
@@ -1104,7 +1104,7 @@ net.on("g.motion.car",function(_,data)
     M.ga.take(data)
 end)
 -- one motion sample (g.motion.car; on the host the guest driver's g.guestauth.car) into the follower's carMotion
-function M.ga.take(data)
+function M.ga.take(data, skipNative)
     if #data>1024 then return end
     local fields={}
     for f in data:gmatch('[^|]+')do fields[#fields+1]=f end
@@ -1116,11 +1116,17 @@ function M.ga.take(data)
     if carMotion and fields[2]<=carMotion.source then return end
     local t=os.clock();local offset=t-fields[2]
     if not carClock then log('PT|car host-timed motion active') end
-    -- Follow clock drift slowly; a delayed packet must not move the presentation clock abruptly.
-    carClock=carClock and carClock+math.max(-0.0005,math.min(0.0005,(offset-carClock)*0.01)) or offset
+    -- Asymmetric min-filter PLL + pause re-anchor on Lua fallback clock as well.
+    if not carClock or math.abs(offset - carClock) > 0.5 then
+        carClock = offset
+    else
+        local diff = offset - carClock
+        local step = diff < 0 and math.max(-0.005, diff * 0.08) or math.min(0.0005, diff * 0.005)
+        carClock = carClock + step
+    end
     carMotion={source=fields[2],tm=fields[2]+carClock,t=t,
         p=vec(fields[3],fields[4],fields[5]),r={Pitch=fields[6],Yaw=fields[7],Roll=fields[8]},v=vec(fields[9],fields[10],fields[11])}
-    if PTNative_CarMotionPush then
+    if not skipNative and PTNative_CarMotionPush then
         PTNative_CarMotionPush(fields[2],fields[3],fields[4],fields[5],fields[6],fields[7],fields[8],fields[9],fields[10],fields[11])
     end
     return true
@@ -1137,7 +1143,7 @@ LoopInGameThreadWithDelay(33,function()
     local wantBin, wantTxt = false, false
     local allowBin = PTNative_CarMotionSend ~= nil and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobincarmotion"
     for _,pc in ipairs(guests) do
-        if allowBin and net.peerSupports(pc,"car-motion-bin") then wantBin=true
+        if allowBin and net.peerHasBinMotion(pc,"car-motion-bin") then wantBin=true
         elseif net.peerSupports(pc,"car-motion") then wantTxt=true end
     end
     if not wantBin and not wantTxt then return end
@@ -1154,6 +1160,14 @@ LoopInGameThreadWithDelay(33,function()
     if not doBin and not doTxt then return end
     local car=theCar(true);if not car then return end
     local p,r,v=car:K2_GetActorLocation(),car:K2_GetActorRotation(),car:GetVelocity()
+    -- When the host is kinematically following a guest driver (3-4P relay), GetVelocity() is (0,0,0);
+    -- forward the guest driver's real velocity so other passengers' Hermite splines do not stutter.
+    if M.ga.host then
+        local binAge, bvx, bvy, bvz
+        if PTNative_CarMotionLastRx then binAge, bvx, bvy, bvz = PTNative_CarMotionLastRx() end
+        if binAge and binAge < 0.5 then v = vec(bvx, bvy, bvz)
+        elseif carMotion and carMotion.v then v = carMotion.v end
+    end
     local binSent = false
     if doBin then
         binSent = PTNative_CarMotionSend(net.worldToken(),p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll,v.X,v.Y,v.Z)
@@ -1161,9 +1175,10 @@ LoopInGameThreadWithDelay(33,function()
     end
     if doTxt then
         M.txtLastAt = nowT
-        local data=string.format('%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),nowT,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll,v.X,v.Y,v.Z)
+        local qpcT = PTNative_QpcNow and PTNative_QpcNow() or nowT
+        local data=string.format('%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f',net.worldToken(),qpcT,p.X,p.Y,p.Z,r.Pitch,r.Yaw,r.Roll,v.X,v.Y,v.Z)
         for _,pc in ipairs(guests) do
-            if (not binSent or not net.peerSupports(pc,"car-motion-bin")) and net.peerSupports(pc,"car-motion") then
+            if (not binSent or not net.peerHasBinMotion(pc,"car-motion-bin")) and net.peerSupports(pc,"car-motion") then
                 net.toGuest(pc,"g.motion.car",data)
             end
         end

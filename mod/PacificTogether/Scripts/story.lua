@@ -127,8 +127,12 @@ end
 
 -- a task only the guest can do (it holds the item, stands at the place): the guest says so, the host completes it for the story
 GUEST_TASKS = { BPMT_HasItem_PlayerInventory_C = true, BPMT_HasItem_HandSlot_C = true, BPMT_InRangeOfTag_C = true }
--- UI-only steps the guest does on its own screen (the host never sees them): open the route planner, the mechanic view
-UI_TASKS = { BPMT_RoutePlannerOpen_C = true, BPMT_MechanicModeChanged_C = true, BPMT_MechanicModeSlotsViewed_C = true }
+-- UI-only and guest-performed tutorial steps (the host never sees them or the guest doesn't tick bCompleted):
+-- route planner, mechanic view, entering the car, scanning a log entry, crafting, installing a car part.
+UI_TASKS = {
+    BPMT_RoutePlannerOpen_C = true, BPMT_MechanicModeChanged_C = true, BPMT_MechanicModeSlotsViewed_C = true,
+    BPMT_PlayerInCar_C = true, BPMT_HasLogEntryBeenScanned_C = true, BPMT_CraftedItem_C = true, BPMT_CarPartInstalled_C = true,
+}
 if os.getenv("PT_MUTATE") ~= "nostorytask" then
     for k in pairs(UI_TASKS) do GUEST_TASKS[k] = true end
 end
@@ -275,9 +279,20 @@ local function reportTasks()
             for j = 1, ms.TaskStates:GetArrayNum() do
                 local t = ms.Tasks[j]
                 local cn = live(t) and t:GetClass():GetFName():ToString()
-                -- a UI-only task on the guest is not always ticked to bCompleted (the game polls only the active task): ask its own check
+                -- a UI-only / guest tutorial task is not always ticked to bCompleted (the game polls only the active task): ask its own check
                 local done = ms.TaskStates[j].bCompleted
-                if not done and cn and UI_TASKS[cn] and GUEST_TASKS[cn] then done = select(2, pcall(function() return t:K2_CheckCompletion() == true end)) == true end
+                if not done and cn and UI_TASKS[cn] and GUEST_TASKS[cn] then
+                    done = select(2, pcall(function() return t:K2_CheckCompletion() == true end)) == true
+                    if not done and cn == "BPMT_PlayerInCar_C" then
+                        local okc, inCar = pcall(function()
+                            local pc = require("UEHelpers").GetPlayerController()
+                            local p = live(pc) and pc.Pawn
+                            local par = live(p) and p:GetAttachParentActor()
+                            return live(par) and par:GetClass():GetFName():ToString() == "BP_PlayerCarNew_C"
+                        end)
+                        if okc and inCar then done = true end
+                    end
+                end
                 if done and mask:sub(j, j) == "0" and cn and GUEST_TASKS[cn] then
                     -- those two read the shared trunk: not the guest's doing. == true: a class without them returns a truthy TrivialObject
                     local ok, car = pcall(function() return t.CheckCar == true or t.CheckZETI == true end)

@@ -55,7 +55,7 @@ return function(ctx)
             and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
         local wantBin, wantTxt = false, false
         for _, pc in ipairs(guests) do
-            if allowBin and net.peerSupports(pc, "cosmetic-motion-bin") then wantBin = true
+            if allowBin and net.peerHasBinMotion(pc, "cosmetic-motion-bin") then wantBin = true
             elseif net.peerSupports(pc, "cosmetic-motion") or net.peerSupports(pc, "antenna-motion") then wantTxt = true end
         end
         if not wantBin and not wantTxt then return end
@@ -82,7 +82,7 @@ return function(ctx)
                 local data = string.format("%s|%d|%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), cosmeticSerial, entry.kind, entry.class, p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll)
                 local feature = entry.kind == "AntenaeDummyActor" and "antenna-motion" or "cosmetic-motion"
                 for _, pc in ipairs(guests) do
-                    if (not binSent or not net.peerSupports(pc, "cosmetic-motion-bin")) and net.peerSupports(pc, feature) then
+                    if (not binSent or not net.peerHasBinMotion(pc, "cosmetic-motion-bin")) and net.peerSupports(pc, feature) then
                         net.toGuest(pc, "g.motion.cosmetic." .. cosmeticStream[entry.kind], data)
                     end
                 end

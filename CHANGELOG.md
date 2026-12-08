@@ -11,8 +11,19 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 - Native C++ binary wheel & suspension lane (frame type 5, 144 bytes, `wheel-motion-bin`), batched cosmetics & antenna lane (frame type 6, 113 bytes for all 4 bodies, `cosmetic-motion-bin`), universal entity motion interpolator (frame type 7, `entity-motion-bin` for moving anomalies and thrown/falling items in `loot.lua`), and batched car doors/hood/trunk lane (frame type 8, 161 bytes, `door-motion-bin`).
 - Dedicated 2 ms background C++ network pump thread in `transport.cpp` for accurate QPC arrival timestamps and uninterrupted keepalive/RTT probes during map loads.
 - Native Wwise `AK::SoundEngine` query & seek (`wwise.cpp`: `PTNative_AkPlaying`, `PTNative_AkPos`, `PTNative_AkSeek`) for millisecond-accurate built-in radio track synchronization in `radio.lua`.
+- Direct-IP unreliable UDP sideband (`Link::Direct` in `transport.cpp`, negotiated `direct-udp` in `net.lua`): multiplexes all binary motion frames (car, wheels, cosmetics/antenna, entities, doors) and 1 Hz RTT/jitter probes onto the game's existing UDP socket with an 8-byte magic header (no extra ports to forward), eliminating reliable-channel head-of-line blocking on direct IP connections.
+- In-game session management in the **F9** menu (`[9] Session`): view role, transport/Steam lobby, tunnel ping/jitter, connected guests, kick a guest cleanly, and close/reopen the session to new joins (`session.lua`, `steam.lua`, `rescue.lua`, scenario `sessionctl`).
+- Native Steam DLC query (`steam.cpp`: `PTNative_SteamDlcs` via optional `ISteamApps`) and optional `dlc=` handshake field in `session.lua`, warning the host on join when installed DLCs differ.
+- Expanded guest tutorial task reporting in `story.lua` to cover `BPMT_PlayerInCar_C`, `BPMT_HasLogEntryBeenScanned_C`, `BPMT_CraftedItem_C`, and `BPMT_CarPartInstalled_C`.
 
 ### Fixed
+
+- Fixed `car.lua` host tick throwing `attempt to index a boolean value` every 250 ms after a guest disconnects or is kicked (`valid(o)` now rejects booleans).
+- Upgraded `CarMotionEngine` (`car_motion.cpp`) and `WheelMotionEngine` (`motion_bin.cpp`): passed real `rtt_jitter` into binary packet ingestion, switched to an asymmetric min-filter clock PLL with immediate >0.5 s pause/hitch re-anchoring, FPS-independent fast-attack/slow-release jitter buffer, anti-overshoot clamped Hermite splines, teleport snap protection, damped extrapolation, and smooth 85 ms error-decay recovery.
+- Unified car motion timestamps onto native QPC (`PTNative_QpcNow`) across binary, text fallback, and `guestauth.lua`, stopped the 4 Hz `g.guestauth.car` RPC heartbeat from polluting active 30 Hz binary streams, and forwarded the guest driver's real velocity when the host relays to 3rd/4th players (`car.lua`).
+- Fixed guest death-latch edge case in `health.lua`: a healing item jump (`>= 1.5` in one tick) inside the 8 s arrival grace now clears the lethal latch without breaking passive-regen death detection.
+- Suppressed `NextInterstitialTimer` on guests in `radio.lua` alongside the interstitial counters so local radio dialogues do not desync playback.
+- Hardened `perf.lua` against streaming/map-unload crashes by clearing cached `SceneCaptureComponent2D` references on `RegisterLoadMapPreHook` and rejecting `Unreachable`/`AsyncLoading` objects.
 
 - Unreliable motion datagrams now broadcast to all mapped peers (fixing 3–4 player lobbies where `g_key_to_fake.size() != 1` previously dropped datagrams).
 - Lit flares and the crude flashlight show their light and burning effects to the other player, including after being dropped and when they burn out.

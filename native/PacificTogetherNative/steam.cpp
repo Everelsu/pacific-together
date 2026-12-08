@@ -5,10 +5,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <deque>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "transport.hpp"
 
@@ -97,8 +99,13 @@ static struct
     void (*InitRelayNetworkAccess)(void*);
     const char* (*GetPersonaName)(void*);
     void (*RegisterCallback)(void*, int);
+    // Optional ISteamApps (S4/T10/W10 DLC ownership reporting)
+    void* (*SteamApps)();
+    int (*GetDLCCount)(void*);
+    bool (*BGetDLCDataByIndex)(void*, int, uint32_t*, bool*, char*, int);
+    bool (*BIsDlcInstalled)(void*, uint32_t);
 } s;
-static void *g_user{}, *g_friends{}, *g_mm{}, *g_utils{}, *g_msgs{}, *g_netutils{};
+static void *g_user{}, *g_friends{}, *g_mm{}, *g_utils{}, *g_msgs{}, *g_netutils{}, *g_apps{};
 static bool g_on{}, g_resolved{};
 static uint64_t g_call{}, g_lobby{};
 static int g_call_kind{};
@@ -177,10 +184,16 @@ static auto resolve_all() -> bool
     ok &= resolve(dll, s.GetPersonaName, "SteamAPI_ISteamFriends_GetPersonaName");
     ok &= resolve(dll, s.RegisterCallback, "SteamAPI_RegisterCallback");
     if (!ok) return false;
+    // Optional: DLC queries do not block Steam join if an older/custom wrapper omits ISteamApps
+    s.SteamApps = reinterpret_cast<decltype(s.SteamApps)>(GetProcAddress(dll, "SteamAPI_SteamApps_v008"));
+    s.GetDLCCount = reinterpret_cast<decltype(s.GetDLCCount)>(GetProcAddress(dll, "SteamAPI_ISteamApps_GetDLCCount"));
+    s.BGetDLCDataByIndex = reinterpret_cast<decltype(s.BGetDLCDataByIndex)>(GetProcAddress(dll, "SteamAPI_ISteamApps_BGetDLCDataByIndex"));
+    s.BIsDlcInstalled = reinterpret_cast<decltype(s.BIsDlcInstalled)>(GetProcAddress(dll, "SteamAPI_ISteamApps_BIsDlcInstalled"));
     g_user = s.SteamUser(), g_friends = s.SteamFriends(), g_mm = s.SteamMatchmaking();
     g_utils = s.SteamUtils(), g_msgs = s.SteamNetworkingMessages(), g_netutils = s.SteamNetworkingUtils();
-    pt_log("PT|native steam interfaces user=%p friends=%p matchmaking=%p utils=%p messages=%p netutils=%p", g_user, g_friends, g_mm, g_utils,
-           g_msgs, g_netutils);
+    if (s.SteamApps && s.GetDLCCount && s.BGetDLCDataByIndex && s.BIsDlcInstalled) g_apps = s.SteamApps();
+    pt_log("PT|native steam interfaces user=%p friends=%p matchmaking=%p utils=%p messages=%p netutils=%p apps=%p", g_user, g_friends, g_mm, g_utils,
+           g_msgs, g_netutils, g_apps);
     return g_user && g_friends && g_mm && g_utils && g_msgs && g_netutils;
 }
 
@@ -429,6 +442,34 @@ auto steam_register(const Lua& lua) -> void
         STEAM_ON();
         auto who = identity(id_arg(l));
         l.set_bool(s.AcceptSessionWithUser(g_msgs, &who));
+        return 1;
+    });
+    // PTNative_SteamDlcs() -> comma-separated sorted installed DLC AppIDs, "" if none, or nil if ISteamApps is unavailable
+    lua.register_function("PTNative_SteamDlcs", [](const Lua& l) -> int {
+        STEAM_ON();
+        if (!g_apps)
+        {
+            l.set_nil();
+            return 1;
+        }
+        int n = s.GetDLCCount(g_apps);
+        if (n < 0) n = 0;
+        if (n > 128) n = 128;
+        std::vector<uint32_t> installed;
+        for (int i = 0; i < n; ++i)
+        {
+            uint32_t app_id = 0;
+            bool avail = false;
+            char name[128]{};
+            if (s.BGetDLCDataByIndex(g_apps, i, &app_id, &avail, name, sizeof(name)) && app_id != 0 && s.BIsDlcInstalled(g_apps, app_id))
+                installed.push_back(app_id);
+        }
+        std::sort(installed.begin(), installed.end());
+        installed.erase(std::unique(installed.begin(), installed.end()), installed.end());
+        std::string out;
+        for (size_t i = 0; i < installed.size(); ++i)
+            out += (i ? "," : "") + std::to_string(installed[i]);
+        l.set_string(out);
         return 1;
     });
 }

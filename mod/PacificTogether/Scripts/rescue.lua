@@ -268,37 +268,73 @@ end
 
 -- menu -----------------------------------------------------------------------------------------------------------------------
 
-local page, tasks, armed = nil, {}, nil -- nil | "main" | "tasks"; the host's open task rows; the task number pressed once
+local page, tasks, armed = nil, {}, nil -- nil | "main" | "tasks" | "session"; the host's open task rows; the task/guest number pressed once
+
+local function sessionLines()
+    local sess = package.loaded.session
+    local st = sess and sess.status and sess.status() or { role = safety.guest() and "Guest" or "Host", closed = false, guests = {} }
+    local L = { "Session" }
+    local linkKind = PTNative_TunnelLink and PTNative_TunnelLink() or "none"
+    local directN = (linkKind == "direct" and PTNative_TunnelDirectPeers) and PTNative_TunnelDirectPeers() or 0
+    local netDesc = st.lobby and ("Steam lobby " .. tostring(st.lobby))
+        or (linkKind == "direct" and string.format("Direct UDP (%d fast-lane peer%s)", directN, directN == 1 and "" or "s"))
+        or (st.join and ("Join: " .. tostring(st.join)) or "Direct / LAN")
+    L[#L + 1] = string.format("Role: %s  |  %s", st.role, st.role == "Host" and (st.closed and "Closed" or "Open") or netDesc)
+    if st.role == "Host" then L[#L + 1] = "Transport: " .. netDesc end
+    if st.rttAvg then L[#L + 1] = string.format("Ping: %.0f ms (jitter %.0f ms)", st.rttAvg, st.rttJit or 0) end
+    if st.role == "Host" then
+        if #st.guests == 0 then
+            L[#L + 1] = "No guests connected"
+        else
+            for i, g in ipairs(st.guests) do
+                if i > 7 then break end
+                local dlcTag = (g.dlc and g.dlc ~= "" and g.dlc ~= st.dlcs) and (" [DLC:" .. g.dlc .. "]") or ""
+                L[#L + 1] = string.format("[%d]  Kick %s%s", i, g.name, dlcTag)
+            end
+        end
+        L[#L + 1] = "[8]  " .. (st.closed and "Reopen session for new joins" or "Close session to new joins")
+        L[#L + 1] = armed and string.format("Press %d again to kick that guest", armed) or "Press a guest number twice to kick.  0 back"
+    else
+        L[#L + 1] = "[0]  Back"
+    end
+    return L
+end
 
 local function show(note)
     if page == nil then ov.panel(nil) return end
-    local L = { page == "main" and "Rescue" or "Story tasks" } -- the card's title (overlay.lua)
-    if page == "main" then
-        L[#L + 1] = "[1]  Teleport to partner"
-        L[#L + 1] = "[2]  Resync with host"
-        L[#L + 1] = "[3]  Reset controls"
-        L[#L + 1] = "[4]  Story tasks: fix a stuck objective"
-        L[#L + 1] = "[5]  Performance mode: " .. require("perf").label()
-        L[#L + 1] = "[6]  Performance check (10 s)"
-        local ga = package.loaded.guestauth
-        -- guest only: the host switching it off would ignore a guest that still simulates
-        if safety.guest() and type(ga) == "table" and ga.toggle then
-            L[#L + 1] = "[7]  Guest drives own car: " .. (ga.off and "off" or "on")
-        end
-        local world = package.loaded.world
-        if not safety.guest() and type(world) == "table" and world.toggleWeather then -- the host owns the weather, the guest follows
-            L[#L + 1] = "[8]  Co-op weather (dark, storms): " .. (world.coopWeather and "on" or "off")
-        end
-        L[#L + 1] = " "
-        L[#L + 1] = "[F9]  Close"
+    local L
+    if page == "session" then
+        L = sessionLines()
     else
-        if #tasks == 0 then L[#L + 1] = "No open story tasks (waiting for the host...)" end
-        for i, r in ipairs(tasks) do
-            if i > 9 then break end
-            local _, mis, _, name, cls = r:match("^([^\t]+)\t([^\t]+)\t(%d+)\t([^\t]+)\t([^\t]+)$")
-            L[#L + 1] = string.format("%d  %s  (%s, %s)", i, name or "?", cls or "?", mis and short(mis) or "?")
+        L = { page == "main" and "Rescue" or "Story tasks" } -- the card's title (overlay.lua)
+        if page == "main" then
+            L[#L + 1] = "[1]  Teleport to partner"
+            L[#L + 1] = "[2]  Resync with host"
+            L[#L + 1] = "[3]  Reset controls"
+            L[#L + 1] = "[4]  Story tasks: fix a stuck objective"
+            L[#L + 1] = "[5]  Performance mode: " .. require("perf").label()
+            L[#L + 1] = "[6]  Performance check (10 s)"
+            local ga = package.loaded.guestauth
+            -- guest only: the host switching it off would ignore a guest that still simulates
+            if safety.guest() and type(ga) == "table" and ga.toggle then
+                L[#L + 1] = "[7]  Guest drives own car: " .. (ga.off and "off" or "on")
+            end
+            local world = package.loaded.world
+            if not safety.guest() and type(world) == "table" and world.toggleWeather then -- the host owns the weather, the guest follows
+                L[#L + 1] = "[8]  Co-op weather (dark, storms): " .. (world.coopWeather and "on" or "off")
+            end
+            L[#L + 1] = safety.guest() and "[9]  Session status" or "[9]  Session: status / kick / close"
+            L[#L + 1] = " "
+            L[#L + 1] = "[F9]  Close"
+        else
+            if #tasks == 0 then L[#L + 1] = "No open story tasks (waiting for the host...)" end
+            for i, r in ipairs(tasks) do
+                if i > 9 then break end
+                local _, mis, _, name, cls = r:match("^([^\t]+)\t([^\t]+)\t(%d+)\t([^\t]+)\t([^\t]+)$")
+                L[#L + 1] = string.format("%d  %s  (%s, %s)", i, name or "?", cls or "?", mis and short(mis) or "?")
+            end
+            L[#L + 1] = armed and string.format("Press %d again to complete it for both", armed) or "A number twice completes that task.  0 back"
         end
-        L[#L + 1] = armed and string.format("Press %d again to complete it for both", armed) or "A number twice completes that task.  0 back"
     end
     if note then L[#L + 1] = note end
     ov.panel(table.concat(L, "\n"))
@@ -343,11 +379,23 @@ local ACTIONS = { teleport, resync, unstick, nil, function() return require("per
 local function press(n)
     if page == "main" then
         if ACTIONS[n] then show(ACTIONS[n]())
-        elseif n == 4 then page, armed = "tasks", nil; askTasks(); show() end
+        elseif n == 4 then page, armed = "tasks", nil; askTasks(); show()
+        elseif n == 9 then page, armed = "session", nil; show() end
     elseif page == "tasks" then
         if n == 0 then page, armed = "main", nil; show()
         elseif armed == n then armed = nil; show(doTask(n))
         elseif tasks[n] then armed = n; show() end
+    elseif page == "session" then
+        local sess = package.loaded.session
+        if n == 0 then page, armed = "main", nil; show()
+        elseif not safety.guest() and sess then
+            if n == 8 and sess.setClosed then armed = nil; show(sess.setClosed(not sess.isClosed()))
+            elseif n >= 1 and n <= 7 and sess.kick then
+                local st = sess.status and sess.status()
+                if armed == n then armed = nil; show(sess.kick(n))
+                elseif st and st.guests and st.guests[n] then armed = n; show() end
+            end
+        end
     end
 end
 
@@ -383,6 +431,17 @@ local function run(w)
             local n = tonumber(arg)
             if not n then for i, t in ipairs(tasks) do if select(4, t:match("^([^\t]+)\t([^\t]+)\t(%d+)\t([^\t]+)")) == arg then n = i break end end end
             r = n and doTask(n) or ("no task " .. arg)
+        elseif cmd == "session" then
+            page, armed = "session", nil; show(); r = "session"
+        elseif cmd == "close" then
+            local sess = package.loaded.session
+            r = (not safety.guest() and sess and sess.setClosed) and sess.setClosed(true) or "host only"
+        elseif cmd == "open" then
+            local sess = package.loaded.session
+            r = (not safety.guest() and sess and sess.setClosed) and sess.setClosed(false) or "host only"
+        elseif cmd == "kick" then
+            local sess = package.loaded.session
+            r = (not safety.guest() and sess and sess.kick) and sess.kick(tonumber(arg) or 1) or "host only"
         end
         log("PT|rescue console %s -> %s", w, tostring(r))
     end
@@ -392,9 +451,12 @@ end
 -- more, "no open task"; rendered host 2026-10-30); the next-quest row shows up the same way
 local refreshAt = 0
 LoopInGameThreadWithDelay(100, function()
-    if page == "tasks" and not armed and os.clock() - refreshAt >= 1 and M.enabled and safety.active() then
+    if (page == "tasks" or page == "session") and not armed and os.clock() - refreshAt >= 1 and M.enabled and safety.active() then
         refreshAt = os.clock()
-        local ok, err = pcall(function() askTasks(); if not safety.guest() then show() end end)
+        local ok, err = pcall(function()
+            if page == "tasks" then askTasks(); if not safety.guest() then show() end
+            else show() end
+        end)
         if not ok then log("PT|error rescue refresh %s", tostring(err)) end
     end
     if wokeAt and os.clock() - wokeAt < 10 and M.enabled and safety.active() then

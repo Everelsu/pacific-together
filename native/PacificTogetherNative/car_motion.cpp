@@ -54,10 +54,16 @@ struct CarPose
 
 static constexpr size_t BUF_CAP = 64;
 static constexpr size_t GAP_CAP = 60;
-static constexpr double MIN_DELAY = 0.06;
-static constexpr double MAX_DELAY = 0.25;
+static constexpr double MIN_DELAY = 0.055;
+static constexpr double MAX_DELAY = 0.30;
 static constexpr double MAX_EXTRAP = 0.25;
+static constexpr double EXTRAP_TAU = 0.14;
 static constexpr double SETTLE_AFTER = 0.30;
+static constexpr double CLOCK_REANCHOR = 0.50;
+static constexpr double TELEPORT_DIST = 1500.0;
+static constexpr double ERR_SNAP_MIN = 20.0;
+static constexpr double ERR_SNAP_MAX = 800.0;
+static constexpr double ERR_TAU = 0.085;
 static constexpr double MAX_COORD = 1e8;
 
 static auto fnv1a_32(const char* s, size_t len) -> uint32_t
@@ -113,6 +119,16 @@ class CarMotionEngine
         last_host_time_ = 0.0;
         delay_ = 0.10;
         target_delay_ = 0.10;
+        has_sample_now_ = false;
+        last_sample_now_ = 0.0;
+        has_last_out_ = false;
+        was_extrapolating_ = false;
+        reanchored_ = false;
+        err_x_ = err_y_ = err_z_ = 0.0;
+        err_pitch_ = err_yaw_ = err_roll_ = 0.0;
+        last_out_x_ = last_out_y_ = last_out_z_ = 0.0;
+        last_out_pitch_ = last_out_yaw_ = last_out_roll_ = 0.0;
+        last_vx_ = last_vy_ = last_vz_ = 0.0;
     }
 
     auto set_world_hash(uint32_t world_hash) -> void
@@ -195,10 +211,24 @@ class CarMotionEngine
             has_clock_ = true;
             delay_ = target_delay_;
         }
+        else if (std::fabs(offset - clock_offset_) > CLOCK_REANCHOR)
+        {
+            // Large discontinuity (e.g. host paused with Esc, loading hitch, or route shift): re-anchor immediately.
+            clock_offset_ = offset;
+            buf_count_ = 0;
+            buf_head_ = 0;
+            gap_count_ = 0;
+            gap_head_ = 0;
+            reanchored_ = true;
+        }
         else
         {
-            // Follow clock drift slowly; a delayed packet must not move the presentation clock abruptly.
-            const double step = std::clamp((offset - clock_offset_) * 0.01, -0.0005, 0.0005);
+            // Asymmetric min-filter PLL: an earlier-than-expected packet proves our offset is biased high,
+            // so converge downward faster; late packets are jitter spikes, so pull upward very slowly.
+            const double diff = offset - clock_offset_;
+            const double step = diff < 0.0
+                ? std::clamp(diff * 0.08, -0.005, 0.0)
+                : std::clamp(diff * 0.005, 0.0, 0.0005);
             clock_offset_ += step;
         }
         last_host_time_ = host_time;
@@ -207,7 +237,7 @@ class CarMotionEngine
         if (buf_count_ > 0)
         {
             const CarSample& prev = at(buf_count_ - 1);
-            const double gap = std::max(0.0, recv_time - prev.recv_time);
+            const double gap = std::clamp(recv_time - prev.recv_time, 0.0, 0.50);
             gaps_[gap_head_] = gap;
             gap_head_ = (gap_head_ + 1) % GAP_CAP;
             if (gap_count_ < GAP_CAP) ++gap_count_;
@@ -217,8 +247,8 @@ class CarMotionEngine
             size_t p95_idx = std::min(gap_count_ - 1, static_cast<size_t>(std::ceil(gap_count_ * 0.95)) - 1);
             std::nth_element(tmp, tmp + p95_idx, tmp + gap_count_);
             const double p95 = tmp[p95_idx];
-            const double jitter_floor = std::max(0.0, jitter_s) * 1.5;
-            target_delay_ = std::clamp(std::max(1.5 * p95 + 0.015, jitter_floor + 0.06), MIN_DELAY, MAX_DELAY);
+            const double jitter_floor = std::max(0.0, jitter_s) * 2.0;
+            target_delay_ = std::clamp(std::max(1.5 * p95 + 0.015, jitter_floor + MIN_DELAY), MIN_DELAY, MAX_DELAY);
 
             if (motion_time <= prev.motion_time) motion_time = prev.motion_time + 1e-4;
         }
@@ -242,8 +272,29 @@ class CarMotionEngine
         CarPose out{};
         if (buf_count_ == 0) return out;
 
-        delay_ += (target_delay_ - delay_) * 0.01;
+        // FPS-independent asymmetric delay smoothing: fast attack on jitter spikes, slow release to avoid speedup feel.
+        const double frame_dt = has_sample_now_ ? std::clamp(now - last_sample_now_, 0.0, 0.1) : 0.016;
+        last_sample_now_ = now;
+        has_sample_now_ = true;
+        const double delay_tau = (target_delay_ > delay_) ? 0.30 : 3.5;
+        const double delay_alpha = 1.0 - std::exp(-frame_dt / delay_tau);
+        delay_ += (target_delay_ - delay_) * delay_alpha;
         const double r = now - delay_;
+
+        double raw_x = 0.0, raw_y = 0.0, raw_z = 0.0;
+        double raw_pitch = 0.0, raw_yaw = 0.0, raw_roll = 0.0;
+        double raw_vx = 0.0, raw_vy = 0.0, raw_vz = 0.0;
+        bool extrapolating = false;
+        bool teleported = false;
+        bool raw_settled = false;
+        bool found = false;
+
+        auto clamp_tangent = [](double m, double chord) -> double {
+            const double ad = std::fabs(chord);
+            if (ad > 5.0 && (m * chord) < 0.0) return 0.0;
+            const double lim = 1.5 * ad + 15.0;
+            return std::clamp(m, -lim, lim);
+        };
 
         for (size_t i = buf_count_ - 1; i > 0; --i)
         {
@@ -253,36 +304,145 @@ class CarMotionEngine
             {
                 const double h = b.motion_time - a.motion_time;
                 const double s = h > 1e-9 ? (r - a.motion_time) / h : 0.0;
-                const double s2 = s * s;
-                const double s3 = s2 * s;
-                const double h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
-                const double h10 = s3 - 2.0 * s2 + s;
-                const double h01 = -2.0 * s3 + 3.0 * s2;
-                const double h11 = s3 - s2;
-                out.x = h00 * a.x + h10 * h * a.vx + h01 * b.x + h11 * h * b.vx;
-                out.y = h00 * a.y + h10 * h * a.vy + h01 * b.y + h11 * h * b.vy;
-                out.z = h00 * a.z + h10 * h * a.vz + h01 * b.z + h11 * h * b.vz;
-                out.pitch = a.pitch + wrap_deg(b.pitch - a.pitch) * s;
-                out.yaw = a.yaw + wrap_deg(b.yaw - a.yaw) * s;
-                out.roll = a.roll + wrap_deg(b.roll - a.roll) * s;
-                out.settled = false;
-                out.valid = true;
-                return out;
+                const double dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                const double dist2 = dx * dx + dy * dy + dz * dz;
+                if (dist2 > TELEPORT_DIST * TELEPORT_DIST)
+                {
+                    raw_x = b.x;
+                    raw_y = b.y;
+                    raw_z = b.z;
+                    raw_pitch = b.pitch;
+                    raw_yaw = b.yaw;
+                    raw_roll = b.roll;
+                    raw_vx = b.vx;
+                    raw_vy = b.vy;
+                    raw_vz = b.vz;
+                    teleported = true;
+                }
+                else if (h > 0.30)
+                {
+                    raw_x = a.x + dx * s;
+                    raw_y = a.y + dy * s;
+                    raw_z = a.z + dz * s;
+                    raw_pitch = a.pitch + wrap_deg(b.pitch - a.pitch) * s;
+                    raw_yaw = a.yaw + wrap_deg(b.yaw - a.yaw) * s;
+                    raw_roll = a.roll + wrap_deg(b.roll - a.roll) * s;
+                    raw_vx = dx / h;
+                    raw_vy = dy / h;
+                    raw_vz = dz / h;
+                }
+                else
+                {
+                    const double s2 = s * s;
+                    const double s3 = s2 * s;
+                    const double h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                    const double h10 = s3 - 2.0 * s2 + s;
+                    const double h01 = -2.0 * s3 + 3.0 * s2;
+                    const double h11 = s3 - s2;
+                    const double mx0 = clamp_tangent(h * a.vx, dx), mx1 = clamp_tangent(h * b.vx, dx);
+                    const double my0 = clamp_tangent(h * a.vy, dy), my1 = clamp_tangent(h * b.vy, dy);
+                    const double mz0 = clamp_tangent(h * a.vz, dz), mz1 = clamp_tangent(h * b.vz, dz);
+                    raw_x = h00 * a.x + h10 * mx0 + h01 * b.x + h11 * mx1;
+                    raw_y = h00 * a.y + h10 * my0 + h01 * b.y + h11 * my1;
+                    raw_z = h00 * a.z + h10 * mz0 + h01 * b.z + h11 * mz1;
+                    raw_pitch = a.pitch + wrap_deg(b.pitch - a.pitch) * s;
+                    raw_yaw = a.yaw + wrap_deg(b.yaw - a.yaw) * s;
+                    raw_roll = a.roll + wrap_deg(b.roll - a.roll) * s;
+                    raw_vx = a.vx + (b.vx - a.vx) * s;
+                    raw_vy = a.vy + (b.vy - a.vy) * s;
+                    raw_vz = a.vz + (b.vz - a.vz) * s;
+                }
+                found = true;
+                break;
             }
         }
 
-        const CarSample& first = at(0);
-        const CarSample& last = at(buf_count_ - 1);
-        const CarSample& z = (r < first.motion_time) ? first : last;
-        const double dt = std::clamp(r - z.motion_time, 0.0, MAX_EXTRAP);
-        out.x = z.x + z.vx * dt;
-        out.y = z.y + z.vy * dt;
-        out.z = z.z + z.vz * dt;
-        out.pitch = z.pitch;
-        out.yaw = z.yaw;
-        out.roll = z.roll;
-        out.settled = (r > last.motion_time + SETTLE_AFTER);
+        if (!found)
+        {
+            const CarSample& first = at(0);
+            const CarSample& last = at(buf_count_ - 1);
+            const CarSample& z = (r < first.motion_time) ? first : last;
+            const double raw_dt = std::clamp(r - z.motion_time, 0.0, MAX_EXTRAP);
+            // Exponentially damped extrapolation prevents flying through obstacles on packet loss.
+            const double dt_eff = raw_dt > 0.0 ? EXTRAP_TAU * (1.0 - std::exp(-raw_dt / EXTRAP_TAU)) : 0.0;
+            const double vel_scale = raw_dt > 0.0 ? std::exp(-raw_dt / EXTRAP_TAU) : 1.0;
+            raw_x = z.x + z.vx * dt_eff;
+            raw_y = z.y + z.vy * dt_eff;
+            raw_z = z.z + z.vz * dt_eff;
+            raw_pitch = z.pitch;
+            raw_yaw = z.yaw;
+            raw_roll = z.roll;
+            raw_vx = z.vx * vel_scale;
+            raw_vy = z.vy * vel_scale;
+            raw_vz = z.vz * vel_scale;
+            extrapolating = (r > last.motion_time);
+            raw_settled = (r > last.motion_time + SETTLE_AFTER);
+        }
+
+        // Smooth error-decay blending when recovering from extrapolation, pause re-anchor, or mid-size discontinuities.
+        if (teleported)
+        {
+            err_x_ = err_y_ = err_z_ = 0.0;
+            err_pitch_ = err_yaw_ = err_roll_ = 0.0;
+            reanchored_ = false;
+        }
+        else if (has_last_out_ && frame_dt > 0.0)
+        {
+            const double pred_x = last_out_x_ + last_vx_ * frame_dt;
+            const double pred_y = last_out_y_ + last_vy_ * frame_dt;
+            const double pred_z = last_out_z_ + last_vz_ * frame_dt;
+            const double jx = raw_x - pred_x, jy = raw_y - pred_y, jz = raw_z - pred_z;
+            const double jump = std::sqrt(jx * jx + jy * jy + jz * jz);
+            if (jump >= ERR_SNAP_MAX)
+            {
+                err_x_ = err_y_ = err_z_ = 0.0;
+                err_pitch_ = err_yaw_ = err_roll_ = 0.0;
+                reanchored_ = false;
+            }
+            else if ((was_extrapolating_ && !extrapolating) || reanchored_ || jump > ERR_SNAP_MIN)
+            {
+                err_x_ = std::clamp(last_out_x_ - raw_x, -ERR_SNAP_MAX, ERR_SNAP_MAX);
+                err_y_ = std::clamp(last_out_y_ - raw_y, -ERR_SNAP_MAX, ERR_SNAP_MAX);
+                err_z_ = std::clamp(last_out_z_ - raw_z, -ERR_SNAP_MAX, ERR_SNAP_MAX);
+                err_pitch_ = wrap_deg(last_out_pitch_ - raw_pitch);
+                err_yaw_ = wrap_deg(last_out_yaw_ - raw_yaw);
+                err_roll_ = wrap_deg(last_out_roll_ - raw_roll);
+                reanchored_ = false;
+            }
+            const double decay = std::exp(-frame_dt / ERR_TAU);
+            err_x_ *= decay;
+            err_y_ *= decay;
+            err_z_ *= decay;
+            err_pitch_ *= decay;
+            err_yaw_ *= decay;
+            err_roll_ *= decay;
+            if (std::fabs(err_x_) < 0.05 && std::fabs(err_y_) < 0.05 && std::fabs(err_z_) < 0.05)
+                err_x_ = err_y_ = err_z_ = 0.0;
+            if (std::fabs(err_pitch_) < 0.02 && std::fabs(err_yaw_) < 0.02 && std::fabs(err_roll_) < 0.02)
+                err_pitch_ = err_yaw_ = err_roll_ = 0.0;
+        }
+
+        out.x = raw_x + err_x_;
+        out.y = raw_y + err_y_;
+        out.z = raw_z + err_z_;
+        out.pitch = raw_pitch + err_pitch_;
+        out.yaw = raw_yaw + err_yaw_;
+        out.roll = raw_roll + err_roll_;
+        const bool err_active = (err_x_ != 0.0 || err_y_ != 0.0 || err_z_ != 0.0 || err_pitch_ != 0.0 || err_yaw_ != 0.0 || err_roll_ != 0.0);
+        out.settled = raw_settled && !err_active;
         out.valid = true;
+
+        last_out_x_ = out.x;
+        last_out_y_ = out.y;
+        last_out_z_ = out.z;
+        last_out_pitch_ = out.pitch;
+        last_out_yaw_ = out.yaw;
+        last_out_roll_ = out.roll;
+        last_vx_ = raw_vx;
+        last_vy_ = raw_vy;
+        last_vz_ = raw_vz;
+        was_extrapolating_ = extrapolating;
+        has_last_out_ = true;
         return out;
     }
 
@@ -327,6 +487,16 @@ class CarMotionEngine
     double last_host_time_{};
     double delay_{0.10};
     double target_delay_{0.10};
+    bool has_sample_now_{};
+    double last_sample_now_{};
+    bool has_last_out_{};
+    bool was_extrapolating_{};
+    bool reanchored_{};
+    double last_out_x_{}, last_out_y_{}, last_out_z_{};
+    double last_out_pitch_{}, last_out_yaw_{}, last_out_roll_{};
+    double last_vx_{}, last_vy_{}, last_vz_{};
+    double err_x_{}, err_y_{}, err_z_{};
+    double err_pitch_{}, err_yaw_{}, err_roll_{};
     uint64_t stat_sent_{};
     uint64_t stat_recv_{};
     uint64_t stat_dropped_{};
@@ -349,23 +519,23 @@ static auto lua_num_arg(const Lua& l, bool& ok) -> double
     return l.get_number();
 }
 
-auto car_motion_on_packet(uint64_t /*from_key*/, const uint8_t* payload, uint32_t size) -> void
+auto car_motion_on_packet(uint64_t /*from_key*/, const uint8_t* payload, uint32_t size, double jitter_s) -> void
 {
     if (!payload || size != sizeof(CarMotionWire)) return;
     CarMotionWire pkt{};
     memcpy(&pkt, payload, sizeof(pkt));
-    uint64_t rtt = 0, avg = 0, jitter = 0;
-    // Note: called from transport.cpp::deliver() while transport mutex is held; do not re-enter transport_rtt_info here.
-    (void)rtt;
-    (void)avg;
-    (void)jitter;
     const double now = qpc_seconds();
     std::lock_guard lock(g_car_mx);
-    g_car.ingest_wire(pkt, now, 0.0);
+    g_car.ingest_wire(pkt, now, jitter_s);
 }
 
 auto car_motion_register(const Lua& lua) -> void
 {
+    // PTNative_QpcNow() -> monotonic high-precision seconds (matches C++ CarMotionEngine / WheelMotionEngine clock)
+    lua.register_function("PTNative_QpcNow", [](const Lua& l) -> int {
+        l.set_number(qpc_seconds());
+        return 1;
+    });
     // PTNative_CarMotionReset([worldToken]): clear Hermite buffer and bind expected world token hash
     lua.register_function("PTNative_CarMotionReset", [](const Lua& l) -> int {
         auto tok = lua_str_arg(l);
@@ -498,15 +668,51 @@ int main()
     // Shortest arc between 179 and -179 passes through +-180 (not 0!)
     assert(std::fabs(std::fabs(mid.yaw) - 180.0) < 2.0);
 
-    // 2. Extrapolation cap at 0.25s and settled flag after 0.30s
+    // 2. Damped extrapolation cap and settled flag after 0.30s
     CarPose ext = eng.sample(21.00);
     assert(ext.valid && ext.settled);
-    // Last sample at x=10, vx=100; max extrap 0.25s -> x=35
-    assert(std::fabs(ext.x - 35.0) < 1e-3);
+    // Last sample at x=10, vx=100; damped extrap dt_eff = 0.14*(1 - exp(-0.25/0.14)) ~= 0.1165s -> x ~= 21.65
+    assert(ext.x > 21.0 && ext.x < 22.5);
 
     // 3. NaN rejection
     auto nan_pkt = eng.next_tx_packet(world, 10.20, NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     assert(!eng.ingest_wire(nan_pkt, 20.20));
+
+    // 4. Anti-overshoot clamped Hermite on sudden hard stop (high incoming vx, short chord)
+    CarMotionEngine brake_eng;
+    brake_eng.reset(world);
+    auto b1 = brake_eng.next_tx_packet(world, 1.00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1500.0, 0.0, 0.0);
+    auto b2 = brake_eng.next_tx_packet(world, 1.05, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, -200.0, 0.0, 0.0);
+    assert(brake_eng.ingest_wire(b1, 10.00));
+    assert(brake_eng.ingest_wire(b2, 10.05));
+    for (int i = 1; i < 10; ++i)
+    {
+        CarPose bp = brake_eng.sample(10.10 + 0.005 * i);
+        assert(bp.valid && bp.x >= -1.0 && bp.x <= 15.0); // no massive cubic overshoot
+    }
+
+    // 5. Teleport snap (distance > 1500 uu) does not interpolate mid-air
+    CarMotionEngine tp_eng;
+    tp_eng.reset(world);
+    auto t1 = tp_eng.next_tx_packet(world, 1.00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    auto t2 = tp_eng.next_tx_packet(world, 1.05, 5000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    assert(tp_eng.ingest_wire(t1, 10.00));
+    assert(tp_eng.ingest_wire(t2, 10.05));
+    CarPose tp = tp_eng.sample(10.125);
+    assert(tp.valid && std::fabs(tp.x - 5000.0) < 1.0);
+
+    // 6. Pause discontinuity (> 0.5 s jump) re-anchors immediately instead of stalling for 30 s
+    CarMotionEngine pause_eng;
+    pause_eng.reset(world);
+    auto ps1 = pause_eng.next_tx_packet(world, 1.00, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    assert(pause_eng.ingest_wire(ps1, 10.00));
+    // Host paused for 5 seconds: recv_time advances by 5.0s, host_time advances by 0.05s
+    auto ps2 = pause_eng.next_tx_packet(world, 1.05, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    auto ps3 = pause_eng.next_tx_packet(world, 1.10, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    assert(pause_eng.ingest_wire(ps2, 15.05));
+    assert(pause_eng.ingest_wire(ps3, 15.10));
+    CarPose pp = pause_eng.sample(15.175);
+    assert(pp.valid && pp.x > 19.0 && pp.x < 26.0);
 
     std::cout << "PASS car_motion self-test: " << eng.stats_str() << "\n";
     return 0;

@@ -165,9 +165,20 @@ class WheelMotionEngine
             clock_offset_ = offset;
             has_clock_ = true;
         }
+        else if (std::fabs(offset - clock_offset_) > 0.50)
+        {
+            // Recover immediately after host pause or long hitch instead of freezing wheels for 30 s.
+            clock_offset_ = offset;
+            count_ = 0;
+            head_ = 0;
+        }
         else
         {
-            clock_offset_ += std::clamp((offset - clock_offset_) * 0.01, -0.0005, 0.0005);
+            const double diff = offset - clock_offset_;
+            const double step = diff < 0.0
+                ? std::clamp(diff * 0.08, -0.005, 0.0)
+                : std::clamp(diff * 0.005, 0.0, 0.0005);
+            clock_offset_ += step;
         }
         last_host_time_ = pkt.host_time;
         double mt = pkt.host_time + clock_offset_;
