@@ -28,6 +28,7 @@ inline std::string lua_str_arg(const RC::LuaMadeSimple::Lua& l)
 auto transport_register(const RC::LuaMadeSimple::Lua& lua) -> void;
 auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payload, size_t size) -> bool;
 auto transport_pump_now() -> void;
+auto transport_direct_reset() -> void;
 auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter_ms) -> void;
 // Binary car motion frame (type 4) + native Hermite interpolation buffer (car_motion.cpp)
 auto car_motion_register(const RC::LuaMadeSimple::Lua& lua) -> void;

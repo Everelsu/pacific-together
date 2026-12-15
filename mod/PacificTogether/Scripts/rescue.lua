@@ -275,8 +275,10 @@ local function sessionLines()
     local st = sess and sess.status and sess.status() or { role = safety.guest() and "Guest" or "Host", closed = false, guests = {} }
     local L = { "Session" }
     local linkKind = PTNative_TunnelLink and PTNative_TunnelLink() or "none"
-    local directN = (linkKind == "direct" and PTNative_TunnelDirectPeers) and PTNative_TunnelDirectPeers() or 0
-    local netDesc = st.lobby and ("Steam lobby " .. tostring(st.lobby))
+    local directN = PTNative_TunnelDirectPeers and PTNative_TunnelDirectPeers() or 0
+    local netDesc = (st.lobby and directN > 0)
+        and string.format("Steam lobby %s + %d Direct UDP", tostring(st.lobby), directN)
+        or (st.lobby and ("Steam lobby " .. tostring(st.lobby)))
         or (linkKind == "direct" and string.format("Direct UDP (%d fast-lane peer%s)", directN, directN == 1 and "" or "s"))
         or (st.join and ("Join: " .. tostring(st.join)) or "Direct / LAN")
     L[#L + 1] = string.format("Role: %s  |  %s", st.role, st.role == "Host" and (st.closed and "Closed" or "Open") or netDesc)

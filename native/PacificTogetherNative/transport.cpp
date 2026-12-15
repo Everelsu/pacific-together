@@ -30,7 +30,7 @@ using RecvFromFn = int(WSAAPI*)(SOCKET, char*, int, int, sockaddr*, int*);
 static SendToFn g_sendto{};
 static RecvFromFn g_recvfrom{};
 
-enum class Link { None, Udp, Steam, Direct };
+enum class Link { None, Udp, Steam };
 struct DirectPeer
 {
     SOCKET sock = INVALID_SOCKET;
@@ -57,6 +57,7 @@ static constexpr uint64_t INBOX_TTL_MS = 2000;
 
 static std::mutex g_mx;
 static std::atomic<Link> g_link{Link::None};
+static std::atomic<bool> g_direct_enabled{false}; // orthogonal to g_link so a Steam host can also serve direct-IP guests
 static SOCKET g_udp = INVALID_SOCKET;
 static int g_channel{};
 static std::unordered_map<uint32_t, uint64_t> g_fake_to_key;
@@ -108,10 +109,10 @@ static auto ensure_pump_thread() -> void
     g_pump_thread = std::thread([] {
         while (g_pump_run.load(std::memory_order_relaxed))
         {
-            if (g_link.load(std::memory_order_relaxed) != Link::None)
+            if (g_link.load(std::memory_order_relaxed) != Link::None || g_direct_enabled.load(std::memory_order_relaxed))
             {
                 std::lock_guard lock(g_mx);
-                if (g_link.load(std::memory_order_relaxed) != Link::None) pump();
+                if (g_link.load(std::memory_order_relaxed) != Link::None || g_direct_enabled.load(std::memory_order_relaxed)) pump();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -354,7 +355,7 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
 static auto pump() -> void
 {
     uint64_t now = GetTickCount64();
-    if (g_link == Link::Direct)
+    if (g_direct_enabled.load(std::memory_order_relaxed))
     {
         for (auto it = g_direct_peers.begin(); it != g_direct_peers.end();)
         {
@@ -382,19 +383,26 @@ static auto pump() -> void
             }
             ++it;
         }
-        for (auto& [kind, motion] : g_motion_out)
+        if (!g_motion_out.empty() && direct_verified_count() > 0)
         {
-            std::vector<uint8_t> payload(9 + kind.size() + motion.data.size());
-            memcpy(payload.data(), &motion.sequence, sizeof(motion.sequence));
-            payload[8] = static_cast<uint8_t>(kind.size());
-            memcpy(payload.data() + 9, kind.data(), kind.size());
-            memcpy(payload.data() + 9 + kind.size(), motion.data.data(), motion.data.size());
-            for (auto& [peer_key, peer] : g_direct_peers)
+            for (auto& [kind, motion] : g_motion_out)
             {
-                if (peer.verified && send_direct_raw(peer.sock, peer_key, FRAME_MOTION_TEXT, payload.data(), payload.size()))
-                    ++g_motion_sent;
+                std::vector<uint8_t> payload(9 + kind.size() + motion.data.size());
+                memcpy(payload.data(), &motion.sequence, sizeof(motion.sequence));
+                payload[8] = static_cast<uint8_t>(kind.size());
+                memcpy(payload.data() + 9, kind.data(), kind.size());
+                memcpy(payload.data() + 9 + kind.size(), motion.data.data(), motion.data.size());
+                for (auto& [peer_key, peer] : g_direct_peers)
+                {
+                    if (peer.verified && send_direct_raw(peer.sock, peer_key, FRAME_MOTION_TEXT, payload.data(), payload.size()))
+                        ++g_motion_sent;
+                }
             }
         }
+    }
+    const Link link = g_link.load(std::memory_order_relaxed);
+    if (link == Link::None)
+    {
         g_motion_out.clear();
         return;
     }
@@ -420,7 +428,7 @@ static auto pump() -> void
         g_last_probe = now;
         for (auto& [key, fake] : g_key_to_fake) send_probe(key, PROBE_PING, now), ++g_stats.probes;
     }
-    if (g_link == Link::Udp)
+    if (link == Link::Udp)
     {
         static uint8_t buf[65536];
         sockaddr_in from{};
@@ -439,80 +447,33 @@ static auto pump() -> void
 
 static auto WSAAPI hook_sendto(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) -> int
 {
+    if (!to || tolen < int(sizeof(sockaddr_in)) || to->sa_family != AF_INET)
+        return g_sendto(s, buf, len, flags, to, tolen);
     auto in = reinterpret_cast<const sockaddr_in*>(to);
+    const uint32_t ip = ntohl(in->sin_addr.s_addr);
+    const uint16_t port = ntohs(in->sin_port);
     const Link link = g_link.load(std::memory_order_relaxed);
-    if (link == Link::Direct && to && tolen >= int(sizeof(sockaddr_in)) && to->sa_family == AF_INET)
+    if (link != Link::None && (ip & FAKE_MASK) == FAKE_NET)
     {
-        uint32_t ip = ntohl(in->sin_addr.s_addr);
-        uint16_t port = ntohs(in->sin_port);
-        if (ip && port && (ip >> 24) < 224 && (ip & FAKE_MASK) != FAKE_NET)
-        {
-            std::lock_guard lock(g_mx);
-            if (g_link == Link::Direct) touch_direct_peer(s, udp_key(ip, port), GetTickCount64(), false);
-        }
-        return g_sendto(s, buf, len, flags, to, tolen);
+        std::lock_guard lock(g_mx);
+        auto it = g_fake_to_key.find(ip);
+        // like UDP: an unknown or dropped destination still "sends"
+        if (it == g_fake_to_key.end()) return ++g_stats.unmapped, len;
+        queue_send(it->second, local_port(s), port, reinterpret_cast<const uint8_t*>(buf), size_t(len));
+        return len;
     }
-    if (link == Link::None || link == Link::Direct || !to || tolen < int(sizeof(sockaddr_in)) || to->sa_family != AF_INET ||
-        (ntohl(in->sin_addr.s_addr) & FAKE_MASK) != FAKE_NET)
-        return g_sendto(s, buf, len, flags, to, tolen);
-    std::lock_guard lock(g_mx);
-    auto it = g_fake_to_key.find(ntohl(in->sin_addr.s_addr));
-    // like UDP: an unknown or dropped destination still "sends"
-    if (it == g_fake_to_key.end()) return ++g_stats.unmapped, len;
-    queue_send(it->second, local_port(s), ntohs(in->sin_port), reinterpret_cast<const uint8_t*>(buf), size_t(len));
-    return len;
+    if (g_direct_enabled.load(std::memory_order_relaxed) && ip && port && (ip >> 24) < 224 && (ip & FAKE_MASK) != FAKE_NET)
+    {
+        std::lock_guard lock(g_mx);
+        if (g_direct_enabled.load(std::memory_order_relaxed))
+            touch_direct_peer(s, udp_key(ip, port), GetTickCount64(), false);
+    }
+    return g_sendto(s, buf, len, flags, to, tolen);
 }
 
 static auto WSAAPI hook_recvfrom(SOCKET s, char* buf, int len, int flags, sockaddr* from, int* fromlen) -> int
 {
     const Link link = g_link.load(std::memory_order_relaxed);
-    if (link == Link::Direct)
-    {
-        for (int guard = 0; guard < 128; ++guard)
-        {
-            sockaddr_in local_from{};
-            int local_len = sizeof(local_from);
-            const bool caller_from = (from && fromlen && *fromlen >= int(sizeof(sockaddr_in)));
-            sockaddr* use_from = caller_from ? from : reinterpret_cast<sockaddr*>(&local_from);
-            int* use_len = caller_from ? fromlen : &local_len;
-            const int orig_len = *use_len;
-            int r = g_recvfrom(s, buf, len, flags, use_from, use_len);
-            if (r <= 0) return r;
-            if (r >= 9 && memcmp(buf, DIRECT_MAGIC, sizeof(DIRECT_MAGIC)) == 0 && use_from->sa_family == AF_INET)
-            {
-                if (flags & MSG_PEEK)
-                {
-                    char discard[1200];
-                    sockaddr_in dfrom{};
-                    int dlen = sizeof(dfrom);
-                    g_recvfrom(s, discard, sizeof(discard), flags & ~MSG_PEEK, reinterpret_cast<sockaddr*>(&dfrom), &dlen);
-                }
-                auto* in = reinterpret_cast<const sockaddr_in*>(use_from);
-                uint64_t key = udp_key(ntohl(in->sin_addr.s_addr), ntohs(in->sin_port));
-                {
-                    std::lock_guard lock(g_mx);
-                    if (g_link == Link::Direct)
-                        handle_direct_rx(s, key, static_cast<uint8_t>(buf[8]), reinterpret_cast<const uint8_t*>(buf + 9), static_cast<uint32_t>(r - 9));
-                }
-                *use_len = orig_len;
-                continue;
-            }
-            if (use_from->sa_family == AF_INET)
-            {
-                auto* in = reinterpret_cast<const sockaddr_in*>(use_from);
-                uint32_t ip = ntohl(in->sin_addr.s_addr);
-                uint16_t port = ntohs(in->sin_port);
-                if (ip && port && (ip >> 24) < 224 && (ip & FAKE_MASK) != FAKE_NET)
-                {
-                    std::lock_guard lock(g_mx);
-                    if (g_link == Link::Direct) touch_direct_peer(s, udp_key(ip, port), GetTickCount64(), false);
-                }
-            }
-            return r;
-        }
-        WSASetLastError(WSAEWOULDBLOCK);
-        return SOCKET_ERROR;
-    }
     if (link != Link::None)
     {
         std::lock_guard lock(g_mx);
@@ -540,7 +501,54 @@ static auto WSAAPI hook_recvfrom(SOCKET s, char* buf, int len, int flags, sockad
             }
         }
     }
-    return g_recvfrom(s, buf, len, flags, from, fromlen);
+    // Always filter DIRECT_MAGIC sideband frames out before returning to UE's IpNetDriver so a late or hybrid-host
+    // PTM0 datagram can NEVER reach UE's PacketHandler and trigger Malformed_Packet disconnects.
+    for (int guard = 0; guard < 128; ++guard)
+    {
+        sockaddr_in local_from{};
+        int local_len = sizeof(local_from);
+        const bool caller_from = (from && fromlen && *fromlen >= int(sizeof(sockaddr_in)));
+        sockaddr* use_from = caller_from ? from : reinterpret_cast<sockaddr*>(&local_from);
+        int* use_len = caller_from ? fromlen : &local_len;
+        const int orig_len = *use_len;
+        int r = g_recvfrom(s, buf, len, flags, use_from, use_len);
+        if (r <= 0) return r;
+        if (r >= 9 && memcmp(buf, DIRECT_MAGIC, sizeof(DIRECT_MAGIC)) == 0 && use_from->sa_family == AF_INET)
+        {
+            if (flags & MSG_PEEK)
+            {
+                char discard[1200];
+                sockaddr_in dfrom{};
+                int dlen = sizeof(dfrom);
+                g_recvfrom(s, discard, sizeof(discard), flags & ~MSG_PEEK, reinterpret_cast<sockaddr*>(&dfrom), &dlen);
+            }
+            if (g_direct_enabled.load(std::memory_order_relaxed))
+            {
+                auto* in = reinterpret_cast<const sockaddr_in*>(use_from);
+                uint64_t key = udp_key(ntohl(in->sin_addr.s_addr), ntohs(in->sin_port));
+                std::lock_guard lock(g_mx);
+                if (g_direct_enabled.load(std::memory_order_relaxed))
+                    handle_direct_rx(s, key, static_cast<uint8_t>(buf[8]), reinterpret_cast<const uint8_t*>(buf + 9), static_cast<uint32_t>(r - 9));
+            }
+            *use_len = orig_len;
+            continue;
+        }
+        if (g_direct_enabled.load(std::memory_order_relaxed) && use_from->sa_family == AF_INET)
+        {
+            auto* in = reinterpret_cast<const sockaddr_in*>(use_from);
+            uint32_t ip = ntohl(in->sin_addr.s_addr);
+            uint16_t port = ntohs(in->sin_port);
+            if (ip && port && (ip >> 24) < 224 && (ip & FAKE_MASK) != FAKE_NET)
+            {
+                std::lock_guard lock(g_mx);
+                if (g_direct_enabled.load(std::memory_order_relaxed))
+                    touch_direct_peer(s, udp_key(ip, port), GetTickCount64(), false);
+            }
+        }
+        return r;
+    }
+    WSASetLastError(WSAEWOULDBLOCK);
+    return SOCKET_ERROR;
 }
 
 // swaps every slot of the game exe's import table that holds `real`; our DLL's own socket calls keep the real functions
@@ -608,8 +616,13 @@ static auto open_udp(int port) -> bool
 static auto stats() -> std::string
 {
     std::lock_guard lock(g_mx);
-    const char* link_s = g_link == Link::Udp ? "udp" : g_link == Link::Steam ? "steam" : g_link == Link::Direct ? "direct" : "none";
-    const size_t peer_n = g_link == Link::Direct ? direct_verified_count() : g_key_to_fake.size();
+    const Link link = g_link.load(std::memory_order_relaxed);
+    const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
+    const size_t direct_n = direct_on ? direct_verified_count() : 0;
+    const char* link_s = link == Link::Udp ? "udp"
+        : link == Link::Steam ? (direct_n > 0 && g_key_to_fake.empty() ? "direct" : "steam")
+        : direct_on ? "direct" : "none";
+    const size_t peer_n = g_key_to_fake.size() + direct_n;
     char b[640];
     snprintf(b, sizeof(b), "link=%s out=%llu outBytes=%llu in=%llu inBytes=%llu dropped=%llu unmapped=%llu expired=%llu linkErrors=%llu probes=%llu pongs=%llu rtt=%llu rttAvg=%llu rttMax=%llu rttMin=%llu rttJitter=%llu peers=%zu inbox=%zu delayed=%zu lag=%u loss=%.1f",
              link_s, g_stats.out, g_stats.out_bytes, g_stats.in, g_stats.in_bytes,
@@ -622,9 +635,9 @@ auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payloa
 {
     std::lock_guard lock(g_mx);
     if (!payload || size == 0 || size > 1100) return false;
-    if (g_link == Link::Direct)
+    bool any = false;
+    if (g_direct_enabled.load(std::memory_order_relaxed))
     {
-        bool any = false;
         for (auto it = g_direct_peers.begin(); it != g_direct_peers.end();)
         {
             if (it->second.verified && it->second.sock != INVALID_SOCKET)
@@ -641,24 +654,33 @@ auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payloa
             }
             ++it;
         }
-        return any;
     }
-    if (g_link == Link::None || g_key_to_fake.empty()) return false;
-    uint8_t frame[1104];
-    frame[0] = frame_type;
-    memcpy(frame + 1, payload, size);
-    for (auto& [peer_key, fake] : g_key_to_fake)
+    if (g_link.load(std::memory_order_relaxed) != Link::None && !g_key_to_fake.empty())
     {
-        queue_send(peer_key, 0, 0, frame, size + 1);
+        uint8_t frame[1104];
+        frame[0] = frame_type;
+        memcpy(frame + 1, payload, size);
+        for (auto& [peer_key, fake] : g_key_to_fake)
+        {
+            queue_send(peer_key, 0, 0, frame, size + 1);
+            any = true;
+        }
     }
-    return true;
+    return any;
 }
 
 auto transport_pump_now() -> void
 {
-    if (g_link == Link::None) return;
+    if (g_link.load(std::memory_order_relaxed) == Link::None && !g_direct_enabled.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(g_mx);
-    if (g_link != Link::None) pump();
+    if (g_link.load(std::memory_order_relaxed) != Link::None || g_direct_enabled.load(std::memory_order_relaxed)) pump();
+}
+
+auto transport_direct_reset() -> void
+{
+    std::lock_guard lock(g_mx);
+    g_direct_active_probe = false;
+    g_direct_peers.clear();
 }
 
 auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter_ms) -> void
@@ -675,8 +697,10 @@ auto transport_register(const Lua& lua) -> void
     lua.register_function("PTNative_TunnelMotionSend", [](const Lua& l) -> int {
         auto kind = lua_str_arg(l), data = lua_str_arg(l);
         std::lock_guard lock(g_mx);
-        const bool has_peers = g_link == Link::Direct ? (direct_verified_count() > 0) : !g_key_to_fake.empty();
-        const bool ok = g_link != Link::None && has_peers && data.size() <= 1050 && kind.size() <= 32 &&
+        const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
+        const bool link_on = g_link.load(std::memory_order_relaxed) != Link::None;
+        const bool has_peers = (direct_on && direct_verified_count() > 0) || (link_on && !g_key_to_fake.empty());
+        const bool ok = (link_on || direct_on) && has_peers && data.size() <= 1050 && kind.size() <= 32 &&
             (kind.starts_with("g.motion.") || kind.starts_with("t.motion."));
         if (ok)
         {
@@ -689,8 +713,10 @@ auto transport_register(const Lua& lua) -> void
     lua.register_function("PTNative_TunnelMotionPoll", [](const Lua& l) -> int {
         auto prefix = lua_str_arg(l);
         std::lock_guard lock(g_mx);
-        const bool has_peers = g_link == Link::Direct ? (direct_verified_count() > 0) : !g_key_to_fake.empty();
-        if (g_link == Link::None || !has_peers) return 0;
+        const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
+        const bool link_on = g_link.load(std::memory_order_relaxed) != Link::None;
+        const bool has_peers = (direct_on && direct_verified_count() > 0) || (link_on && !g_key_to_fake.empty());
+        if ((!link_on && !direct_on) || !has_peers) return 0;
         pump();
         for (auto it = g_motion_in.begin(); it != g_motion_in.end(); ++it)
         {
@@ -712,20 +738,23 @@ auto transport_register(const Lua& lua) -> void
         std::lock_guard lock(g_mx);
         g_motion_in.clear();
         g_motion_out.clear();
-        if (g_link == Link::Direct) g_direct_peers.clear();
+        g_direct_peers.clear();
         return 0;
     });
-    // PTNative_TunnelDirect(enable[, activeProbe]): enables/disables passive UDP sideband on the game's own socket for direct-IP sessions.
-    // activeProbe=false (host): intercepts incoming sideband frames and replies, never sends unsolicited probes to unverified peers.
-    // activeProbe=true (client, after receiving host's direct-udp cap): initiates PROBE_PING to verify the direct UDP lane.
-    // Never overrides an active Steam or test UDP tunnel.
+    // PTNative_TunnelDirect(enable[, activeProbe]): enables/disables direct-IP UDP sideband on the game's own socket.
+    // Runs orthogonally alongside Link::Steam so a Steam-hosted session can seamlessly accept direct-IP guests too.
     lua.register_function("PTNative_TunnelDirect", [](const Lua& l) -> int {
         bool want = l.get_stack_size() >= 1 && l.get_bool();
         bool active_probe = l.get_stack_size() >= 1 && l.get_bool();
         if (want)
         {
-            if (g_link == Link::Udp || g_link == Link::Steam) { l.set_bool(false); return 1; }
-            if (g_link == Link::Direct)
+            // Do not activate direct active probing on a client that is already tunneling via Steam/UDP.
+            if (active_probe && g_link.load(std::memory_order_relaxed) != Link::None)
+            {
+                l.set_bool(false);
+                return 1;
+            }
+            if (g_direct_enabled.load(std::memory_order_relaxed))
             {
                 std::lock_guard lock(g_mx);
                 g_direct_active_probe = active_probe;
@@ -737,23 +766,20 @@ auto transport_register(const Lua& lua) -> void
             {
                 {
                     std::lock_guard lock(g_mx);
-                    if (g_link == Link::None)
-                    {
-                        g_direct_peers.clear();
-                        g_direct_active_probe = active_probe;
-                        g_link = Link::Direct;
-                        pt_log("PT|native tunnel direct-udp sideband enabled probe=%d", active_probe ? 1 : 0);
-                    }
+                    g_direct_peers.clear();
+                    g_direct_active_probe = active_probe;
+                    g_direct_enabled.store(true, std::memory_order_relaxed);
+                    pt_log("PT|native tunnel direct-udp sideband enabled probe=%d", active_probe ? 1 : 0);
                 }
                 ensure_pump_thread();
             }
-            l.set_bool(ok && g_link == Link::Direct);
+            l.set_bool(ok && g_direct_enabled.load(std::memory_order_relaxed));
             return 1;
         }
         std::lock_guard lock(g_mx);
-        if (g_link == Link::Direct)
+        if (g_direct_enabled.load(std::memory_order_relaxed) || g_direct_active_probe || !g_direct_peers.empty())
         {
-            g_link = Link::None;
+            g_direct_enabled.store(false, std::memory_order_relaxed);
             g_direct_active_probe = false;
             g_direct_peers.clear();
             pt_log("PT|native tunnel direct-udp sideband disabled");
@@ -762,8 +788,13 @@ auto transport_register(const Lua& lua) -> void
         return 1;
     });
     lua.register_function("PTNative_TunnelLink", [](const Lua& l) -> int {
+        std::lock_guard lock(g_mx);
         const Link link = g_link.load(std::memory_order_relaxed);
-        l.set_string(link == Link::Udp ? "udp" : link == Link::Steam ? "steam" : link == Link::Direct ? "direct" : "none");
+        const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
+        const char* s = link == Link::Udp ? "udp"
+            : link == Link::Steam ? (direct_on && direct_verified_count() > 0 && g_key_to_fake.empty() ? "direct" : "steam")
+            : direct_on ? "direct" : "none";
+        l.set_string(s);
         return 1;
     });
     lua.register_function("PTNative_TunnelDirectPeers", [](const Lua& l) -> int {
@@ -789,7 +820,6 @@ auto transport_register(const Lua& lua) -> void
         if (ok)
         {
             std::lock_guard lock(g_mx);
-            g_direct_peers.clear();
             g_channel = channel, g_link = Link::Steam;
             pt_log("PT|native tunnel steam link channel=%d", channel);
         }

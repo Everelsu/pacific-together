@@ -311,7 +311,10 @@ M.on("g.net.cap", function(pc, data)
         if hostEpoch ~= epoch or hostTicket ~= ticket then serial, baselineComplete, held = 0, false, {} end
         hostEpoch, hostTicket, hostFeatures = epoch, ticket, features(list)
         if hostFeatures["direct-udp"] and PTNative_TunnelDirect and os.getenv("PT_MUTATE") ~= "nodirectudp" and os.getenv("PT_MUTATE") ~= "nodgramlane" then
-            PTNative_TunnelDirect(true, true) -- host already enabled passive receive before sending g.net.cap
+            local curLink = PTNative_TunnelLink and PTNative_TunnelLink() or "none"
+            if curLink ~= "steam" and curLink ~= "udp" then
+                PTNative_TunnelDirect(true, true) -- host already enabled passive receive before sending g.net.cap
+            end
         end
         M.toHost("g.net.cap", epoch .. "|" .. offered .. "|" .. ticket)
         M.baselineComplete()
@@ -383,10 +386,15 @@ M.on("g.net.ack", function(pc, data)
         local peer = peers[pc:GetAddress()]
         if not M.peerSupports(pc, "intents") or peer.ticket ~= f.ticket then
             -- Enable passive direct-udp sideband receive BEFORE advertising direct-udp to the guest.
+            -- If enabling fails for any reason, strip direct-udp from the advertised capabilities so the guest
+            -- never sends PTM0 datagrams to a host that is not intercepting them.
+            local capOffered = offered
             if PTNative_TunnelDirect and os.getenv("PT_MUTATE") ~= "nodirectudp" and os.getenv("PT_MUTATE") ~= "nodgramlane" then
-                PTNative_TunnelDirect(true, false)
+                if not PTNative_TunnelDirect(true, false) then
+                    capOffered = capOffered:gsub(",direct%-udp", "")
+                end
             end
-            M.toGuest(pc, "g.net.cap", worldEpoch .. "|" .. offered .. "|" .. f.ticket)
+            M.toGuest(pc, "g.net.cap", worldEpoch .. "|" .. capOffered .. "|" .. f.ticket)
         end
     end
     if f.acked == nil or n < f.acked then -- first ack on this connection (or the guest's count restarted): nothing of ours in flight
