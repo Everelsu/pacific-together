@@ -195,6 +195,7 @@ function M.press()
     local line = string.format("%.0f\t%.0f\t%.0f\t%s", h.x, h.y, h.z, h.label or "")
     log("PT|ping press %s", line:gsub("\t", " "))
     if mode == "listen" then everyone("host", nameOf(localPC()), line) else net.toHost("g.ping.send", line) end
+    pcall(function() local g = package.loaded.gestures; if g and g.trigger then g.trigger("point", true) end end)
     return h
 end
 

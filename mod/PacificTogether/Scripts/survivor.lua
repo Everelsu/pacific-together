@@ -41,6 +41,10 @@ local REF = {
 local CHILD = { pelvis = "spine_01", spine_01 = "spine_02", spine_02 = "spine_03", spine_03 = "neck_01", neck_01 = "head",
     clavicle = "upperarm", upperarm = "lowerarm", lowerarm = "hand", hand = "middle_01", thigh = "calf", calf = "foot", foot = "ball" }
 local SITTING = { thigh_l = true, thigh_r = true, calf_l = true, calf_r = true, foot_l = true, foot_r = true, ball_l = true, ball_r = true }
+local ARM_L = { upperarm_l = true, lowerarm_l = true, hand_l = true, middle_01_l = true }
+local ARM_R = { upperarm_r = true, lowerarm_r = true, hand_r = true, middle_01_r = true }
+local ARMS = { upperarm_l = true, lowerarm_l = true, hand_l = true, middle_01_l = true,
+    upperarm_r = true, lowerarm_r = true, hand_r = true, middle_01_r = true }
 -- the part whose placement of the model's joint is where a part starts (survivor_mesh.lua at = the model's joint): neighbouring
 -- parts meet in the reference pose although the two skeletons differ (the game's shoulder sits 7 cm higher on the chest, its
 -- spine is longer: parts hung straight at the game's joints left gaps at the shoulders and waist, hand play 2026-10-31)
@@ -96,6 +100,13 @@ local built
 local seatRig = {}
 local PELVIS = rotOf({ table.unpack(REF.pelvis, 4, 7) })
 local function toPelvis(c) return applyT(PELVIS, sub(c, pos("pelvis"))) end
+-- Hinged arm rig on spine_03 (same pattern as seated legs on pelvis): drives hands-on-steering-wheel pose for a seated driver
+-- and synced procedural co-op gestures (wave / come / point) without needing cooked animation assets.
+local armRig = {}
+local SPINE3 = rotOf({ table.unpack(REF.spine_03, 4, 7) })
+local function toSpine3(c) return applyT(SPINE3, sub(c, pos("spine_03"))) end
+local GESTURE_TIME = 2.2 -- s total duration for wave / come / point
+local GESTURE_BLEND = 0.22 -- s ease in/out
 -- degrees at full sit: thighs a little above level, shins 60 degrees forward of vertical, feet under the dash. The car's hip point is
 -- only ~35 cm above its floor: shins hanging down went through it (hand play 2026-10-31)
 local THIGH_UP, KNEE_BACK = 95, 35
@@ -130,9 +141,12 @@ local function build()
         -- seated legs: the same geometry in the pelvis bone's frame, relative to the hip (thigh) or the knee (shin, foot)
         local hinge = SITTING[bone] and (base == "thigh" and "hip" or "knee") .. sfx
         local h = hinge and toPelvis(pos((base == "thigh" and "thigh" or "calf") .. sfx))
+        -- hinged arms: geometry in spine_03's frame, relative to upperarm (shoulder) or lowerarm (forearm + hand)
+        local ahinge = ARMS[bone] and (base == "upperarm" and "sh" or "el") .. sfx
+        local ah = ahinge and toSpine3(pos((base == "upperarm" and "upperarm" or "lowerarm") .. sfx))
         local T = get(bone)
         for _, s in ipairs(b.sections) do
-            local V, N, SV, SN = {}, {}, {}, {}
+            local V, N, SV, SN, AV, AN = {}, {}, {}, {}, {}, {}
             for i = 1, #s.v, 3 do
                 local c, rmin = T({ s.v[i], s.v[i + 1], s.v[i + 2] })
                 local nc = apply(rmin, { s.n[i], s.n[i + 1], s.n[i + 2] })
@@ -145,11 +159,20 @@ local function build()
                     SV[#SV + 1] = { X = pc[1] - h[1], Y = pc[2] - h[2], Z = pc[3] - h[3] }
                     SN[#SN + 1] = { X = m[1], Y = m[2], Z = m[3] }
                 end
+                if ahinge then
+                    local sc, m = toSpine3(c), applyT(SPINE3, nc)
+                    AV[#AV + 1] = { X = sc[1] - ah[1], Y = sc[2] - ah[2], Z = sc[3] - ah[3] }
+                    AN[#AN + 1] = { X = m[1], Y = m[2], Z = m[3] }
+                end
             end
             secs[#secs + 1] = { mat = s.mat, part = s.part, v = V, n = N, t = s.t }
             if hinge then
                 seatRig[hinge] = seatRig[hinge] or { at = h, secs = {} }
                 table.insert(seatRig[hinge].secs, { mat = s.mat, part = s.part, v = SV, n = SN, t = s.t })
+            end
+            if ahinge then
+                armRig[ahinge] = armRig[ahinge] or { at = ah, secs = {} }
+                table.insert(armRig[ahinge].secs, { mat = s.mat, part = s.part, v = AV, n = AN, t = s.t })
             end
         end
         built[bone] = secs
@@ -233,17 +256,41 @@ local function attachRig(char, b, base, va)
     end
 end
 
+-- hinged arms on spine_03 (hidden unless driving or playing a gesture); b.armRig = { sh_l, el_l, sh_r, el_r }
+local function attachArmRig(char, b, base, va)
+    b.armRig = {}
+    for _, sfx in ipairs({ "_l", "_r" }) do
+        local sh, el = armRig["sh" .. sfx], armRig["el" .. sfx]
+        local upper = sh and attach(char, b.comps.spine_03, "None", sh.secs, base, va)
+        local lower = upper and el and attach(char, upper, "None", el.secs, base, va)
+        if lower then
+            b.armRig["sh" .. sfx], b.armRig["el" .. sfx] = upper, lower
+            upper:SetVisibility(false, true)
+        end
+    end
+end
+
 local function destroy(b)
+    for _, c in pairs(b.armRig or {}) do if valid(c) then c:DestroyComponent() end end
     for _, c in pairs(b.rig or {}) do if valid(c) then c:DestroyComponent() end end
     for _, c in pairs(b.comps) do if valid(c) then c:DestroyComponent() end end
 end
 
--- in a car seat: attached to the car (the host driving is attached by the game, a seated guest by car.lua); M.set checks it every
--- refresh (session.lua, 2 s) because nothing told the guest's side that the host sat down (its legs stood through the floor)
-local function inCar(char)
+-- in a car seat: attached to the car (host driving is attached by the game, seated guest by car.lua).
+-- returns (car, isDriver): driver seat is front-left (car-local X > 0, Y < 0).
+local function carSeat(char)
     local ok, p = pcall(function() return char:GetAttachParentActor() end)
-    return ok and valid(p) and p:GetClass():GetFName():ToString() == "BP_PlayerCarNew_C"
+    if not (ok and valid(p) and p:GetClass():GetFName():ToString() == "BP_PlayerCarNew_C") then return nil, false end
+    local ok2, drv = pcall(function()
+        local cl, pl = char:K2_GetActorLocation(), p:K2_GetActorLocation()
+        local dx, dy, dz = cl.X - pl.X, cl.Y - pl.Y, cl.Z - pl.Z
+        local fwd, rt = p:GetActorForwardVector(), p:GetActorRightVector()
+        return (dx * fwd.X + dy * fwd.Y + dz * fwd.Z) > 0 and (dx * rt.X + dy * rt.Y + dz * rt.Z) < 0
+    end)
+    return p, ok2 and drv or false
 end
+
+local function inCar(char) local p = carSeat(char); return p ~= nil end
 
 -- Gives (remote = true) or takes away the survivor parts of one character; true when the parts are on it.
 function M.set(char, remote)
@@ -260,7 +307,12 @@ function M.set(char, remote)
     end
     if b then
         for _, c in pairs(b.comps) do if not valid(c) then bodies[key], b = nil, nil; break end end
-        if b then M.sit(char, inCar(char)); return true end
+        if b then
+            local car, drv = carSeat(char)
+            M.sit(char, car ~= nil)
+            M.drive(char, drv, car)
+            return true
+        end
     end
     if not valid(char.Mesh) then return false end
     if not built then
@@ -268,7 +320,7 @@ function M.set(char, remote)
         if not ok then log("PT|error survivor build %s", tostring(err)); M.enabled = function() return false end; return false end
     end
     local base, va = baseMaterial(), variant()
-    b = { char = char, comps = {}, sit = 0, goal = 0 }
+    b = { char = char, comps = {}, sit = 0, goal = 0, drv = false, drvCar = nil, armVis = { _l = false, _r = false } }
     local n = 0
     for bone, secs in pairs(built) do
         local ok, comp = pcall(attach, char, char.Mesh, bone, secs, base, va)
@@ -278,8 +330,14 @@ function M.set(char, remote)
         local ok, err = pcall(attachRig, char, b, base, va)
         if not ok then log("PT|error survivor seat rig %s", tostring(err)) end
     end
+    if b.comps.spine_03 then
+        local ok, err = pcall(attachArmRig, char, b, base, va)
+        if not ok then log("PT|error survivor arm rig %s", tostring(err)) end
+    end
     bodies[key] = b
-    M.sit(char, inCar(char))
+    local car, drv = carSeat(char)
+    M.sit(char, car ~= nil)
+    M.drive(char, drv, car)
     log("PT|survivor on %s parts=%d variant=%d", key, n, va == VARIANTS[1] and 1 or 2)
     return true
 end
@@ -298,6 +356,88 @@ local function swing(deg)
     return { X = AXIS[1] * math.sin(h), Y = AXIS[2] * math.sin(h), Z = AXIS[3] * math.sin(h), W = math.cos(h) }
 end
 local function vecOf(a) return { X = a[1], Y = a[2], Z = a[3] } end
+local function qmul(a, b)
+    return {
+        X = a.W * b.X + a.X * b.W + a.Y * b.Z - a.Z * b.Y,
+        Y = a.W * b.Y - a.X * b.Z + a.Y * b.W + a.Z * b.X,
+        Z = a.W * b.Z + a.X * b.Y - a.Y * b.X + a.Z * b.W,
+        W = a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z,
+    }
+end
+local function axisQ(ax, deg)
+    local h = math.rad(deg) / 2
+    local s = math.sin(h)
+    return { X = ax[1] * s, Y = ax[2] * s, Z = ax[3] * s, W = math.cos(h) }
+end
+-- spine_03 local axes corresponding to component Left (+X), Forward (+Y), Up (+Z)
+local SP_L = applyT(SPINE3, { 1, 0, 0 })
+local SP_F = applyT(SPINE3, { 0, 1, 0 })
+local SP_U = applyT(SPINE3, { 0, 0, 1 })
+
+-- show/hide one arm side ("_l" or "_r") between bone-hung ALS meshes and our hinged arm rig
+local function showArm(b, sfx, on)
+    if not b.armRig or not b.armVis then return end
+    if b.armVis[sfx] == on then return end
+    b.armVis[sfx] = on
+    local set = sfx == "_l" and ARM_L or ARM_R
+    for bone, c in pairs(b.comps) do
+        if set[bone] and valid(c) then c:SetVisibility(not on, false) end
+    end
+    local sh, el = b.armRig["sh" .. sfx], b.armRig["el" .. sfx]
+    if valid(sh) then sh:SetVisibility(on, false) end
+    if valid(el) then el:SetVisibility(on, false) end
+end
+
+local function setArmPose(b, sfx, shRot, elRot)
+    if not b.armRig then return end
+    local sh, el = b.armRig["sh" .. sfx], b.armRig["el" .. sfx]
+    if not (valid(sh) and valid(el)) then return end
+    local shAt, elAt = armRig["sh" .. sfx].at, armRig["el" .. sfx].at
+    sh:K2_SetRelativeTransform({ Rotation = shRot, Translation = vecOf(shAt), Scale3D = ID.Scale3D }, false, {}, true)
+    el:K2_SetRelativeTransform({ Rotation = elRot, Translation = vecOf(sub(elAt, shAt)), Scale3D = ID.Scale3D }, false, {}, true)
+end
+
+local function steerOf(car)
+    if not valid(car) then return 0 end
+    local ok, s = pcall(function() return car.SteeringWheelRotationTarget end)
+    if not ok or type(s) ~= "number" then return 0 end
+    if math.abs(s) > 1.5 then s = s / 90 end
+    return math.max(-1, math.min(1, s))
+end
+
+local function poseDriverArms(b)
+    local st = steerOf(b.drvCar)
+    -- left arm: tuck +30 deg inward, pitch forward onto wheel rim (+58 + steer*14), bend elbow +24
+    local shL = qmul(axisQ(SP_L, 58 + st * 14), axisQ(SP_F, 30))
+    local elL = qmul(axisQ(SP_L, 24), axisQ(SP_U, -12))
+    setArmPose(b, "_l", shL, elL)
+    -- right arm: mirror (-30 deg inward, pitch +58 - steer*14)
+    local shR = qmul(axisQ(SP_L, 58 - st * 14), axisQ(SP_F, -30))
+    local elR = qmul(axisQ(SP_L, 24), axisQ(SP_U, 12))
+    setArmPose(b, "_r", shR, elR)
+end
+
+local function poseGesture(b, kind, elapsed)
+    local u = 1
+    if elapsed < GESTURE_BLEND then u = elapsed / GESTURE_BLEND
+    elseif elapsed > GESTURE_TIME - GESTURE_BLEND then u = math.max(0, (GESTURE_TIME - elapsed) / GESTURE_BLEND) end
+    u = u * u * (3 - 2 * u)
+    local shR, elR
+    if kind == "wave" then
+        -- abduct right upper arm outward/upward and wave forearm left-right
+        shR = qmul(axisQ(SP_L, 22 * u), axisQ(SP_F, 64 * u))
+        elR = axisQ(SP_F, (62 + 26 * math.sin(elapsed * 11)) * u)
+    elseif kind == "come" then
+        -- reach forward and beckon with forearm
+        shR = qmul(axisQ(SP_L, 66 * u), axisQ(SP_F, -30 * u))
+        elR = axisQ(SP_L, (22 + 36 * (0.5 + 0.5 * math.sin(elapsed * 9))) * u)
+    else -- "point"
+        -- straight arm aimed forward
+        shR = qmul(axisQ(SP_L, 86 * u), axisQ(SP_F, -34 * u))
+        elR = axisQ(SP_L, 6 * u)
+    end
+    setArmPose(b, "_r", shR, elR)
+end
 
 -- poses the seated legs at u (0 standing .. 1 seated)
 local function pose(b, u)
@@ -323,22 +463,61 @@ local function show(b, seated)
 end
 
 local moving = {} -- character full name -> body while its legs fold or unfold
+local armActive = {} -- character full name -> body while driving or gesturing
 LoopInGameThreadWithDelay(16, function()
-    if not next(moving) then return end
-    for key, b in pairs(moving) do
-        local ok = pcall(function()
-            if not valid(b.char) then moving[key] = nil; return end
-            local now = os.clock()
-            local step = (now - (b.last or now)) / SIT_TIME
-            b.last = now
-            b.sit = b.goal > b.sit and math.min(b.goal, b.sit + step) or math.max(b.goal, b.sit - step)
-            pose(b, b.sit)
-            if b.sit == b.goal then
-                moving[key] = nil
-                if b.sit == 0 then show(b, false) end
-            end
-        end)
-        if not ok then moving[key] = nil end
+    if next(moving) then
+        for key, b in pairs(moving) do
+            local ok = pcall(function()
+                if not valid(b.char) then moving[key] = nil; return end
+                local now = os.clock()
+                local step = (now - (b.last or now)) / SIT_TIME
+                b.last = now
+                b.sit = b.goal > b.sit and math.min(b.goal, b.sit + step) or math.max(b.goal, b.sit - step)
+                pose(b, b.sit)
+                if b.sit == b.goal then
+                    moving[key] = nil
+                    if b.sit == 0 then show(b, false) end
+                end
+            end)
+            if not ok then moving[key] = nil end
+        end
+    end
+    if next(armActive) then
+        local now = os.clock()
+        for key, b in pairs(armActive) do
+            local ok = pcall(function()
+                if not valid(b.char) or not b.armRig then armActive[key] = nil; return end
+                -- re-check driver attachment if driving
+                if b.drv and not valid(b.drvCar) then
+                    local car, drv = carSeat(b.char)
+                    b.drv, b.drvCar = drv, car
+                end
+                local g = b.gest
+                if g and now - g.t0 >= GESTURE_TIME then b.gest, g = nil, nil end
+                if g then
+                    if b.drv then
+                        -- left hand keeps holding wheel, right arm plays gesture
+                        showArm(b, "_l", true)
+                        showArm(b, "_r", true)
+                        poseDriverArms(b)
+                        poseGesture(b, g.kind, now - g.t0)
+                    else
+                        showArm(b, "_l", false)
+                        showArm(b, "_r", true)
+                        poseGesture(b, g.kind, now - g.t0)
+                    end
+                elseif b.drv then
+                    showArm(b, "_l", true)
+                    showArm(b, "_r", true)
+                    poseDriverArms(b)
+                else
+                    showArm(b, "_l", false)
+                    showArm(b, "_r", false)
+                    armActive[key] = nil
+                end
+            end)
+            if not ok then armActive[key] = nil end
+        end
     end
 end)
 
@@ -353,6 +532,46 @@ function M.sit(char, on)
     end
     b.last = os.clock()
     moving[char:GetFullName()] = b
+    if on then
+        local car, drv = carSeat(char)
+        if drv then M.drive(char, true, car) end
+    elseif b.drv then
+        M.drive(char, false)
+    end
+end
+
+-- driver steering hands pose: active whenever a remote survivor sits in the driver seat
+function M.drive(char, on, car)
+    local key = char:GetFullName()
+    local b = bodies[key]
+    if not b or not b.armRig then return end
+    local want = on and true or false
+    if b.drv == want and (not want or b.drvCar == car) then return end
+    b.drv = want
+    b.drvCar = want and (car or (carSeat(char))) or nil
+    if want then
+        showArm(b, "_l", true)
+        showArm(b, "_r", true)
+        poseDriverArms(b)
+        armActive[key] = b
+    elseif not b.gest then
+        showArm(b, "_l", false)
+        showArm(b, "_r", false)
+        armActive[key] = nil
+    end
+end
+
+-- synced procedural gesture on a remote survivor ("wave", "come", "point")
+function M.gesture(char, kind)
+    if not valid(char) then return false end
+    local key = char:GetFullName()
+    local b = bodies[key]
+    if not b or not b.armRig then return false end
+    b.gest = { kind = kind or "wave", t0 = os.clock() }
+    showArm(b, "_r", true)
+    poseGesture(b, b.gest.kind, 0)
+    armActive[key] = b
+    return true
 end
 
 -- for the scenario: the part components of a character by bone

@@ -44,6 +44,11 @@ local function press()
     if left > 0 then ov.post(string.format("You can heal %s again in %d s", ov.nameOf(target), math.ceil(left)), "warn", "heal"); return end
     local id = net.idOf(target)
     if id < 0 then return end -- its PlayerState has not arrived yet
+    local hl = package.loaded.health
+    if hl and hl.isDown and hl.isDown(id) then
+        ov.post("Hold [E] near " .. ov.nameOf(target) .. " to revive them!", "info", "heal")
+        return
+    end
     readyAt = os.clock() + M.COOLDOWN
     net.sendTo(id, "g.heal.give", "")
     ov.post("You patched up " .. ov.nameOf(target), "good", "heal")
@@ -56,10 +61,13 @@ if os.getenv("PT_SCENARIO") == "healhint" then net.on("g.heal.testpress", press)
 -- (the hint would otherwise tell a player to press H when it only answers "again in N s"). Mutation healhintalways: always shown.
 local ALWAYS = os.getenv("PT_MUTATE") == "healhintalways"
 LoopInGameThreadWithDelay(150, function()
+    local hl = package.loaded.health
+    if hl and hl.localDown and hl.localDown() then return end
     local want = nil
     if safety.active() or ALWAYS then
         local pc = UEHelpers.GetPlayerController()
         local target = valid(pc) and os.clock() >= readyAt and partnerInReach(pc)
+        if target and hl and hl.isDown and hl.isDown(net.idOf(target)) then return end
         if ALWAYS or target then want = "[H] Patch up " .. (target and ov.nameOf(target) or ov.other()) end
     end
     ov.hint(want)

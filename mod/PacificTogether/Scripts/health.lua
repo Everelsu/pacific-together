@@ -14,7 +14,9 @@ local log = common.log
 local OFF = os.getenv("PT_MUTATE") == "nohealth"
 local SLOW = os.getenv("PT_MUTATE") == "slowdeath" -- the old threshold (1.01): a guest regenerating from the minimum is not detected
 
-local M = { DEAD_MS = 3000, FALLBACK_MS = 8000, STALE = 8 }
+local M = { DEAD_MS = 3000, FALLBACK_MS = 8000, STALE = 8, DOWN_S = 60, REVIVE_S = 5.0, REVIVE_REACH = 350 }
+local NO_DOWN = os.getenv("PT_MUTATE") == "nodown" or os.getenv("PT_SCENARIO") ~= nil -- keep legacy test scenarios on direct death
+local ov = require("overlay")
 
 local function valid(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
 
@@ -25,15 +27,21 @@ local function health()
     return valid(h) and h or nil
 end
 
--- the other players' last reports: PlayerState.PlayerId -> { pct, t }
+-- the other players' last reports: PlayerState.PlayerId -> { pct, t, down, left }
 local others, lastSent, lastAt, clamped = {}, "", 0, false
 
 function M.pct(cur, max) return cur <= 1.01 and 0 or math.floor(cur / max * 100 + 0.5) end
+function M.isDown(id)
+    local o = others[id]
+    return o ~= nil and o.down == true and os.time() - o.t <= M.STALE
+end
 
--- "70%" for the name tag of the player with that PlayerId, nil when we have no fresh report
+-- "70%" or "DOWN 42s" for the name tag of the player with that PlayerId, nil when we have no fresh report
 function M.label(id)
     local other = others[id]
-    return other and os.time() - other.t <= M.STALE and (other.pct .. "%") or nil
+    if not (other and os.time() - other.t <= M.STALE) then return nil end
+    if other.down then return string.format("DOWN %ds", math.max(0, math.ceil(other.left or 0))) end
+    return other.pct .. "%"
 end
 
 local function localPC()
@@ -46,10 +54,51 @@ if OFF then return M end
 -- guest: dead until the host has moved us (or the fallback timer ran out) -------------------------------------------
 
 local dying = false
+local downed = false
+local downUntil, downReportAt, giveUpHeld = 0, 0, 0
 local loadedAt = 0 -- os.clock() of the last map load
 local seenAlive = false -- health above 1 seen in this level: a fresh level starts at the minimum until the game fills it, that is no death
 local lethal = false -- the minimum was reached while alive and health has not been healed since
 local prevCur = nil -- previous tick's Current: detects a deliberate heal jump (>= 1.5) inside the arrival grace
+
+function M.localDown() return downed end
+
+local function broadcastDown(on, left)
+    net.send("g.health.down", on and string.format("1|%.0f", math.max(0, left or 0)) or "0|0")
+end
+
+local function standUp(share, by)
+    if not downed then return end
+    downed, downUntil, giveUpHeld, lethal = false, 0, 0, false
+    local h, pc = health(), localPC()
+    if h then
+        local target = math.max(h.Maximum * (share or 0.25), 10)
+        if h.Current < target then h:Adjust(manager, target - h.Current) end
+    end
+    if pc then
+        pcall(function() pc:SetIgnoreMoveInput(false); pc:SetIgnoreLookInput(false) end)
+        local cam = pc.PlayerCameraManager
+        if valid(cam) then pcall(function() cam:StartCameraFade(0.45, 0, 0.6, { R = 0.25, G = 0, B = 0, A = 1 }, false, false) end) end
+    end
+    broadcastDown(false, 0)
+    ov.hint(nil)
+    if by then ov.post(ov.nameOf(by) .. " revived you!", "good", "down") end
+    log("PT|health revived from down (share=%.2f)", share or 0.25)
+end
+
+local function enterDown(why)
+    if downed or dying then return end
+    downed, downUntil, downReportAt, giveUpHeld = true, os.clock() + M.DOWN_S, 0, 0
+    local pc = localPC()
+    if pc then
+        pcall(function() pc:SetIgnoreMoveInput(true) end)
+        local cam = pc.PlayerCameraManager
+        if valid(cam) then pcall(function() cam:StartCameraFade(0, 0.45, 0.6, { R = 0.25, G = 0, B = 0, A = 1 }, false, true) end) end
+    end
+    broadcastDown(true, M.DOWN_S)
+    ov.post(string.format("You are DOWN (%ds)! Wait for revival or hold [R] to give up", M.DOWN_S), "warn", "down")
+    log("PT|health entered downed state (%s)", tostring(why))
+end
 
 local function revive()
     if not dying then return end
@@ -66,6 +115,11 @@ local function revive()
 end
 
 local function die(h, pre, why)
+    if downed then
+        downed, downUntil, giveUpHeld = false, 0, 0
+        broadcastDown(false, 0)
+        ov.hint(nil)
+    end
     dying = true
     log("PT|health guest died (%s)", why)
     local okb, bp = pcall(require, "backpack") -- D6: the backpack drops as a bag at this spot
@@ -84,7 +138,54 @@ local function die(h, pre, why)
     end)
 end
 
+local function hostBleedOut(teamWipe)
+    downed, downUntil, giveUpHeld, lethal = false, 0, 0, false
+    broadcastDown(false, 0)
+    ov.hint(nil)
+    local h, pc = health(), localPC()
+    if teamWipe then
+        log("PT|health team wipe: triggering host KillPlayer")
+        if h then h.Minimum, clamped = 0, false; h:Adjust(manager, -h.Current) end
+        if pc then pcall(function() pc:SetIgnoreMoveInput(false); pc:SetIgnoreLookInput(false) end) end
+        local cm = FindFirstOf("BP_MainCharacterManager_C")
+        if valid(cm) then pcall(function() cm:KillPlayer() end) end
+        return
+    end
+    -- At least one partner survived: revive host beside the car with 30% HP so the run continues
+    if pc then
+        pcall(function() pc:SetIgnoreMoveInput(false); pc:SetIgnoreLookInput(false) end)
+        local cam = pc.PlayerCameraManager
+        if valid(cam) then pcall(function() cam:StartCameraFade(0.45, 0, 0.8, { R = 0, G = 0, B = 0, A = 1 }, false, false) end) end
+        local me = pc.Pawn
+        local car = FindFirstOf("BP_PlayerCarNew_C")
+        if valid(me) and valid(car) and not valid(me:GetAttachParentActor()) then
+            local l, r = car:K2_GetActorLocation(), car:GetActorRightVector()
+            me:K2_TeleportTo({ X = l.X + r.X * 350, Y = l.Y + r.Y * 350, Z = l.Z + 120 }, me:K2_GetActorRotation())
+        end
+    end
+    if h then h:Adjust(manager, math.max(0, h.Maximum * 0.30 - h.Current)) end
+    ov.post("You bled out and recovered by the car (30% HP)", "warn", "down")
+    log("PT|health host bled out -> recovered by car")
+end
+
 net.on("g.health.revive", function() revive() end)
+net.target("g.health.revived", function(_, data, by)
+    standUp(tonumber(data) or 0.2, by)
+end)
+net.share("g.health.down", function(_, data, from)
+    local on, left = data:match("^([01])|(%d+)$")
+    if not on then return end
+    local o = others[from] or { pct = 0, t = os.time() }
+    local wasDown = o.down == true
+    o.down, o.left, o.t = on == "1", tonumber(left) or 0, os.time()
+    others[from] = o
+    if o.down and not wasDown then
+        ov.post(ov.nameOf(from) .. " is DOWN! Hold [E] near them to revive", "warn", "down." .. tostring(from))
+        log("PT|health peer %s is DOWN", tostring(from))
+    elseif not o.down and wasDown then
+        log("PT|health peer %s is back up", tostring(from))
+    end
+end)
 
 -- the game's own death on the guest (BP_MainCharacterManager:KillPlayer: a door that crushes, CheckForGameOver, ...) would
 -- run the guest's local item penalty, leave PlayerAlive false and wait for a return to the garage. It is our death instead:
@@ -152,7 +253,122 @@ end)
 
 net.share("g.health.hp", function(_, data, from)
     local c, m = data:match("^([%d.]+),([%d.]+)$")
-    if c then others[from] = { pct = M.pct(tonumber(c), tonumber(m)), t = os.time() } end
+    if c then
+        local o = others[from] or {}
+        o.pct, o.t = M.pct(tonumber(c), tonumber(m)), os.time()
+        others[from] = o
+    end
+end)
+
+local function anyPartnerAlive()
+    local nowT, found = os.time(), false
+    for _, o in pairs(others) do
+        if nowT - o.t <= M.STALE then
+            found = true
+            if not o.down then return true end
+        end
+    end
+    return not found -- if no stale-free report yet, assume alive unless all known partners are down
+end
+
+local function consumeMedkit()
+    local im = FindFirstOf("BP_InventoryManager_C")
+    if not valid(im) then return false end
+    for _, box in ipairs({ im.Inventory_PlayerHand, im.Inventory_Player }) do
+        if valid(box) then
+            local items = {}
+            pcall(function() box:GetAllItems(items) end)
+            for _, w in ipairs(items) do
+                local inst = w and w.get and w:get() or w
+                local ok, name = pcall(function() return inst.Archetype:GetFName():ToString() end)
+                if ok and name and (name:find("MedPack", 1, true) or name:find("FirstAid", 1, true)) then
+                    if pcall(function() box:RemoveItem(inst) end) then return true end
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Fast 50 ms loop for Downed countdown, [R] give-up hold, and holding [E] to revive a downed partner
+local KEY_E = { KeyName = FName("E") }
+local KEY_R = { KeyName = FName("R") }
+local revTargetId, revHold, revTickAt = nil, 0, os.clock()
+LoopInGameThreadWithDelay(50, function()
+    local now = os.clock()
+    local dt = math.min(now - revTickAt, 0.25)
+    revTickAt = now
+    if not safety.active() or NO_DOWN then
+        if revTargetId then revTargetId, revHold = nil, 0; ov.hint(nil) end
+        return
+    end
+    local pc = localPC()
+    if not pc then return end
+    if downed then
+        local left = downUntil - now
+        local rDown = false
+        pcall(function() rDown = pc:IsInputKeyDown(KEY_R) == true end)
+        if rDown then
+            giveUpHeld = giveUpHeld + dt
+            ov.hint(string.format("Giving up... %d%% (DOWN %ds)", math.min(100, math.floor(giveUpHeld / 2.0 * 100)), math.max(0, math.ceil(left))))
+        else
+            giveUpHeld = 0
+            ov.hint(string.format("DOWN (%ds) — waiting for partner | Hold [R] to give up", math.max(0, math.ceil(left))))
+        end
+        if now - downReportAt >= 1.0 then
+            downReportAt = now
+            broadcastDown(true, left)
+        end
+        local allDown = next(others) ~= nil and not anyPartnerAlive()
+        if allDown or left <= 0 or giveUpHeld >= 2.0 then
+            if safety.guest() then
+                die(health(), nil, allDown and "team wipe" or (giveUpHeld >= 2.0 and "gave up" or "bled out"))
+            else
+                hostBleedOut(allDown)
+            end
+        end
+        return
+    end
+    -- Living player: look for a downed teammate within REVIVE_REACH
+    local me = pc.Pawn
+    if not valid(me) then return end
+    local myPos = me:K2_GetActorLocation()
+    local bestChar, bestId, bestD2 = nil, nil, M.REVIVE_REACH * M.REVIVE_REACH
+    for _, c in ipairs(FindAllOf("PDP_MainCharacter_C") or {}) do
+        if valid(c) and c:GetAddress() ~= me:GetAddress() then
+            local id = net.idOf(c)
+            if id >= 0 and M.isDown(id) then
+                local p = c:K2_GetActorLocation()
+                local d2 = (p.X - myPos.X) ^ 2 + (p.Y - myPos.Y) ^ 2 + (p.Z - myPos.Z) ^ 2
+                if d2 < bestD2 then bestChar, bestId, bestD2 = c, id, d2 end
+            end
+        end
+    end
+    if not bestChar then
+        if revTargetId then revTargetId, revHold = nil, 0; ov.hint(nil) end
+        return
+    end
+    local eDown = false
+    pcall(function() eDown = pc:IsInputKeyDown(KEY_E) == true end)
+    if eDown then
+        if revTargetId ~= bestId then revTargetId, revHold = bestId, 0 end
+        revHold = revHold + dt
+        local pct = math.min(100, math.floor(revHold / M.REVIVE_S * 100))
+        ov.hint(string.format("Reviving %s... %d%%", ov.nameOf(bestChar), pct))
+        if revHold >= M.REVIVE_S then
+            local usedKit = consumeMedkit()
+            local share = usedKit and 0.60 or 0.20
+            net.sendTo(bestId, "g.health.revived", string.format("%.2f", share))
+            if others[bestId] then others[bestId].down = false end
+            ov.post(string.format("Revived %s (%d%% HP%s)", ov.nameOf(bestChar), math.floor(share * 100), usedKit and ", used medkit" or ""), "good", "down")
+            log("PT|health revived peer %s share=%.2f medkit=%s", tostring(bestId), share, tostring(usedKit))
+            revTargetId, revHold = nil, 0
+            ov.hint(nil)
+        end
+    else
+        revTargetId, revHold = bestId, 0
+        ov.hint(string.format("[Hold E] Revive %s (5s)", ov.nameOf(bestChar)))
+    end
 end)
 
 -- every 500 ms ---------------------------------------------------------------------------------------------------------
@@ -161,28 +377,34 @@ local function tick()
     if not killHooked and valid(FindFirstOf("BP_MainCharacterManager_C")) then hookKill() end
     local h = health()
     if not safety.active() then
+        if downed then standUp(1.0) end
         if next(others) or dying then others, dying, lastSent = {}, false, "" end
         if clamped and h then h.Minimum, clamped = 0, false end -- left the session: single player dies as the game does
         return
     end
     if not h then return end
     local cur, max = h.Current, h.Maximum
-    if safety.guest() then
+    local multiDown = not NO_DOWN and (safety.guest() or #net.guests() > 0)
+    if safety.guest() or multiDown then
         -- the game's death needs Current <= 0: stay above it (a runtime value on the resource, not a saved setting)
         if h.Minimum ~= 1 then h.Minimum, clamped = 1, true end
-        -- the grace runs from the end of the host's transition: the guest waits for the host's go up to a minute after its load,
-        -- and the game drops health to the minimum at the release (false death on every zone arrival, playtest 2026-11-01)
         local tr = package.loaded["transition"]
         if tr and tr.state().phase then loadedAt, seenAlive, lethal, prevCur = os.clock(), false, false, nil end
         if cur > 1.01 then seenAlive = true end
-        -- a level loads its health over the first seconds (seen: 100 then the minimum 0.5 s after arrival): no death then
-        -- the game regenerates a guest hit to the minimum at once (1.0, 1.1 ... 1.5 for ~10 s), so "<= 1.01" at the grace end
-        -- missed the death (up to 80 s, playerhealth 2026-11-18, hosthurt). Latch the hit itself: exactly the minimum while alive.
-        -- A living guest at 2-3% never touched the minimum and is not dead; a heal above 5% or a single-tick heal jump (>= 1.5) clears the latch.
         if seenAlive and cur <= 1.01 then lethal = true
         elseif cur > 5 or (lethal and prevCur and cur - prevCur >= 1.5) then lethal = false end
         prevCur = cur
-        if not dying and os.clock() - loadedAt > 8 and (SLOW and cur <= 1.01 and seenAlive or (not SLOW and lethal and cur <= 5)) then die(h, nil, "health at minimum") end
+        if not dying and not downed and os.clock() - loadedAt > 8 and (SLOW and cur <= 1.01 and seenAlive or (not SLOW and lethal and cur <= 5)) then
+            if multiDown and anyPartnerAlive() then
+                enterDown("health at minimum")
+            elseif safety.guest() then
+                die(h, nil, "health at minimum")
+            else
+                hostBleedOut(true)
+            end
+        end
+    elseif clamped then
+        h.Minimum, clamped = 0, false
     end
     -- on change, else every 2 s so a late joiner and a missed message catch up
     local msg = string.format("%.1f,%.1f", cur, max)
@@ -193,7 +415,14 @@ local function tick()
 end
 
 -- a map change frees the objects we hold
-RegisterLoadMapPreHook(function() manager, seenAlive, prevCur = nil, false, nil end)
+RegisterLoadMapPreHook(function()
+    if downed then
+        downed, downUntil, giveUpHeld = false, 0, 0
+        local pc = localPC()
+        if pc then pcall(function() pc:SetIgnoreMoveInput(false); pc:SetIgnoreLookInput(false) end) end
+    end
+    manager, seenAlive, prevCur, revTargetId, revHold = nil, false, nil, nil, 0
+end)
 RegisterLoadMapPostHook(function() loadedAt, lethal, prevCur = os.clock(), false, nil end)
 
 LoopInGameThreadWithDelay(500, function()
