@@ -30,6 +30,9 @@ auto pt_register_msg(const LuaMadeSimple::Lua& lua) -> void;   // msg.cpp
 auto pt_register_find(const LuaMadeSimple::Lua& lua) -> void;  // find.cpp
 auto pt_register_damage(const LuaMadeSimple::Lua& lua) -> void; // damage.cpp
 auto pt_register_music(const LuaMadeSimple::Lua& lua) -> void; // music.cpp
+auto pt_register_blocklist(const LuaMadeSimple::Lua& lua) -> void; // blocklist.cpp
+auto pt_register_objindex(const LuaMadeSimple::Lua& lua) -> void;  // objindex.cpp
+auto pt_objindex_shutdown() -> void;
 auto pt_blackbox_install() -> void;
 auto pt_blackbox_set_game_thread() -> void;
 auto pt_background_install() -> void; // background.cpp
@@ -103,6 +106,8 @@ static auto rejoin_browse(UEngine* engine, FWorldContext* context, FURL* url, FS
     for (auto& op : url->Op) closed = closed || _wcsicmp(*op, STR("closed")) == 0;
     if (closed && url->Host.Len() == 0 && !g_rejoin_host.empty())
     {
+        // Stop any previous direct-UDP active probes immediately so no PTM0 datagram fires during the new UE handshake.
+        transport_direct_reset();
         auto host = g_rejoin_host;
         int port = 7777;
         if (auto colon = host.rfind(L':'); colon != std::wstring::npos)
@@ -168,6 +173,11 @@ class PacificTogetherNative : public CppUserModBase
         pt_background_install();
     }
 
+    ~PacificTogetherNative() override
+    {
+        pt_objindex_shutdown();
+    }
+
     auto on_unreal_init() -> void override
     {
         pt_blackbox_install();
@@ -204,6 +214,8 @@ class PacificTogetherNative : public CppUserModBase
             pt_register_find(*l);
             pt_register_damage(*l);
             pt_register_music(*l);
+            pt_register_blocklist(*l);
+            pt_register_objindex(*l);
             car_motion_register(*l);
             motion_bin_register(*l);
             pt_register_wwise(*l);

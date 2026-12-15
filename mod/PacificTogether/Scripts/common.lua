@@ -165,11 +165,21 @@ local ALL_TTL = {
     BP_Crash_Complex_Foliage_Base_C = 0.25,
     AC_PlayerHealthReceiverHelper_C = 0.25,
 }
-local allCache = {}
+local allCache, indexed = {}, {}
 local rawAll = FindAllOf
 function FindAllOf(class, ...)
     local ttl = select("#", ...) == 0 and (ALL_TTL[class] or (SINGLE[class] and 0.5))
     if not ttl then return rawAll(class, ...) end
+    -- Prefer the native O(1) FUObjectArray create/delete listener index (objindex.cpp) when available:
+    -- zero full GUObjectArray scans and zero TTL staleness!
+    if PTNative_IndexGet and PTNative_IndexTrack and os.getenv("PT_MUTATE") ~= "noobjindex" then
+        if not indexed[class] then
+            if PTNative_IndexTrack(class) then indexed[class] = true end
+        end
+        if indexed[class] then
+            return PTNative_IndexGet(class)
+        end
+    end
     local t = os.clock()
     local e = allCache[class]
     if e and t - e.at < ttl then
@@ -221,7 +231,10 @@ function M.first(class)
     for _, x in ipairs(FindAllOf(class) or {}) do if live(x) then return x end end
 end
 -- the cached controller and world too: a freed object's address can come back as another object, which IsValid cannot tell
-local function forget() singles, singleMiss, allCache, cachedPC, cachedWorld, pcLease, worldLease = {}, {}, {}, nil, nil, nil, nil end
+local function forget()
+    singles, singleMiss, allCache, cachedPC, cachedWorld, pcLease, worldLease = {}, {}, {}, nil, nil, nil, nil
+    if PTNative_IndexReset then pcall(PTNative_IndexReset) end
+end
 RegisterLoadMapPreHook(forget)
 RegisterLoadMapPostHook(forget)
 

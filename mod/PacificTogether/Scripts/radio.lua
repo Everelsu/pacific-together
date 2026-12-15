@@ -380,17 +380,28 @@ local function lacking(k)
 end
 
 -- Native Wwise AK::SoundEngine query & seek for built-in radio tracks (wwise.cpp).
+-- Keep the latest host Wwise position so newly started tracks seek into millisecond unison immediately (~350 ms threshold + half-RTT).
+local hostWpos, hostWev, hostWposAt, hostWposKey, wseekAt = nil, nil, 0, nil, 0
+local akCache, akOwnerAddr = nil, nil
+RegisterLoadMapPreHook(function() akCache, akOwnerAddr, hostWpos, hostWev, hostWposKey = nil, nil, nil, nil, nil end)
 local function wwiseInfo(mm)
-    if not (PTNative_WwiseAvailable and PTNative_WwiseAvailable()) then return nil end
-    local ak
-    pcall(function()
-        for _, c in ipairs(FindAllOf("AkComponent") or {}) do
-            if valid(c) and valid(c:GetOwner()) and c:GetOwner():GetAddress() == mm:GetAddress() then
-                local list = PTNative_AkPlaying(c:GetAddress())
-                if list and list ~= "" then ak = c; break end
+    if not (PTNative_WwiseAvailable and PTNative_WwiseAvailable()) or not valid(mm) then return nil end
+    local mmAddr = mm:GetAddress()
+    local ak = (akOwnerAddr == mmAddr and valid(akCache)) and akCache or nil
+    if ak then
+        local list = PTNative_AkPlaying(ak:GetAddress())
+        if not list or list == "" then ak = nil end
+    end
+    if not ak then
+        pcall(function()
+            for _, c in ipairs(FindAllOf("AkComponent") or {}) do
+                if valid(c) and valid(c:GetOwner()) and c:GetOwner():GetAddress() == mmAddr then
+                    local list = PTNative_AkPlaying(c:GetAddress())
+                    if list and list ~= "" then ak, akCache, akOwnerAddr = c, c, mmAddr; break end
+                end
             end
-        end
-    end)
+        end)
+    end
     if not ak then return nil end
     local addr = ak:GetAddress()
     local list = PTNative_AkPlaying(addr)
@@ -400,6 +411,23 @@ local function wwiseInfo(mm)
         if ms and ms >= 0 then return ms, e, addr, p end
     end
     return nil
+end
+local function syncWwisePosition(mm, want)
+    if MUT == "noseek" or not PTNative_AkSeek or not hostWpos or not hostWev or hostWposKey ~= want then return end
+    if isCustom(want) or curKey(mm) ~= want or now() - hostWposAt > 12 or now() - wseekAt < 2.0 then return end
+    local localMs, localEv, addr, pid = wwiseInfo(mm)
+    if not (localMs and addr and localEv == hostWev) then return end
+    local rttMs = 0
+    pcall(function()
+        local ov = package.loaded.overlay
+        if ov and ov.rtt then rttMs = tonumber(ov.rtt()) or 0 end
+    end)
+    local targetMs = math.floor(hostWpos + (now() - hostWposAt) * 1000 + rttMs * 0.5)
+    if targetMs >= 0 and math.abs(localMs - targetMs) > 350 then
+        wseekAt = now()
+        local r = PTNative_AkSeek(hostWev, addr, targetMs, pid or 0)
+        if r == 1 then log("PT|radio wwise seek %s %d -> %d ms (drift=%d)", want, localMs, targetMs, localMs - targetMs) end
+    end
 end
 
 local function sendState(s, mm, restartKey, all)
@@ -489,19 +517,21 @@ net.on("g.radio.s", function(_, data)
             end)
             if ok and mine and mine >= 0 then log("PT|radio pos %s drift=%d", t.trk, math.floor(mine - hostPos)) end
         end
-        if t.wpos and t.wev and not isCustom(t.trk) and curKey(mm) == t.trk and PTNative_AkSeek then
-            local targetMs, targetEv = tonumber(t.wpos), tonumber(t.wev)
-            local localMs, localEv, addr, pid = wwiseInfo(mm)
-            if targetMs and targetEv and localMs and addr and localEv == targetEv and math.abs(localMs - targetMs) > 1500 then
-                local r = PTNative_AkSeek(targetEv, addr, targetMs, pid or 0)
-                if r == 1 then log("PT|radio wwise seek %s %d -> %d ms", t.trk, localMs, targetMs) end
-            end
+        if t.wpos and t.wev and not isCustom(t.trk) then
+            hostWpos, hostWev, hostWposAt, hostWposKey = tonumber(t.wpos), tonumber(t.wev), now(), t.trk
+            if curKey(mm) == t.trk then syncWwisePosition(mm, t.trk) end
         end
         if t.r == "1" then
             -- restart: both sides start the track now
-            if isCustom(t.trk) then restartNext = MUT == "radioreopen" elseif not playing then actAt = now(); playTrack(mm, t.trk) end
+            if isCustom(t.trk) then restartNext = MUT == "radioreopen" elseif not playing then actAt = now(); playTrack(mm, t.trk); wseekAt = 0 end
         end
         guestFollow(mm)
+        if not isCustom(t.trk) then
+            common.defer(350, function()
+                local m2 = musicManager()
+                if m2 and hostKey == t.trk then pcall(syncWwisePosition, m2, t.trk) end
+            end)
+        end
     end
 end)
 
