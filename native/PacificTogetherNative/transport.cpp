@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <map>
@@ -56,6 +57,10 @@ static constexpr size_t INBOX_MAX = 4096;
 static constexpr uint64_t INBOX_TTL_MS = 2000;
 
 static std::mutex g_mx;
+static std::mutex g_inbox_mx;
+static std::mutex g_tx_mx;
+static std::condition_variable g_tx_cv;
+static std::deque<Packet> g_tx_pending; // double-buffered immediate sends offloaded from game thread
 static std::atomic<Link> g_link{Link::None};
 static std::atomic<bool> g_direct_enabled{false}; // orthogonal to g_link so a Steam host can also serve direct-IP guests
 static SOCKET g_udp = INVALID_SOCKET;
@@ -97,6 +102,7 @@ struct PumpThreadGuard
     ~PumpThreadGuard()
     {
         g_pump_run = false;
+        g_tx_cv.notify_all();
         if (g_pump_thread.joinable()) g_pump_thread.join();
     }
 };
@@ -114,7 +120,10 @@ static auto ensure_pump_thread() -> void
                 std::lock_guard lock(g_mx);
                 if (g_link.load(std::memory_order_relaxed) != Link::None || g_direct_enabled.load(std::memory_order_relaxed)) pump();
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::unique_lock tx_lk(g_tx_mx);
+            g_tx_cv.wait_for(tx_lk, std::chrono::milliseconds(1), [] {
+                return !g_tx_pending.empty() || !g_pump_run.load(std::memory_order_relaxed);
+            });
         }
     });
 }
@@ -347,14 +356,29 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
         record_pong_rtt(t);
         return;
     }
-    if (g_inbox.size() >= INBOX_MAX) g_inbox.pop_front(), ++g_stats.expired;
-    g_inbox.push_back({key, uint16_t(data[0] << 8 | data[1]), uint16_t(data[2] << 8 | data[3]), {data + 4, data + size}, GetTickCount64()});
+    {
+        std::lock_guard in_lk(g_inbox_mx);
+        if (g_inbox.size() >= INBOX_MAX) g_inbox.pop_front(), ++g_stats.expired;
+        g_inbox.push_back({key, uint16_t(data[0] << 8 | data[1]), uint16_t(data[2] << 8 | data[3]), {data + 4, data + size}, GetTickCount64()});
+    }
 }
 
 // caller holds g_mx: send what the lag emulation released, pull everything waiting on the link
 static auto pump() -> void
 {
     uint64_t now = GetTickCount64();
+    // Flush game-thread double-buffered sends under an ultra-short swap lock
+    std::deque<Packet> pending;
+    {
+        std::lock_guard tx_lk(g_tx_mx);
+        if (!g_tx_pending.empty()) pending.swap(g_tx_pending);
+    }
+    for (auto& p : pending)
+    {
+        if (g_loss_pct > 0 && std::uniform_real_distribution<double>(0, 100)(g_rng) < g_loss_pct) { ++g_stats.dropped; continue; }
+        if (g_lag_ms) { p.at = now + g_lag_ms; g_outbox.push_back(std::move(p)); }
+        else link_send(p);
+    }
     if (g_direct_enabled.load(std::memory_order_relaxed))
     {
         for (auto it = g_direct_peers.begin(); it != g_direct_peers.end();)
@@ -421,7 +445,10 @@ static auto pump() -> void
     }
     g_motion_out.clear();
     while (!g_outbox.empty() && g_outbox.front().at <= now) link_send(g_outbox.front()), g_outbox.pop_front();
-    while (!g_inbox.empty() && now - g_inbox.front().at > INBOX_TTL_MS) g_inbox.pop_front(), ++g_stats.expired;
+    {
+        std::lock_guard in_lk(g_inbox_mx);
+        while (!g_inbox.empty() && now - g_inbox.front().at > INBOX_TTL_MS) g_inbox.pop_front(), ++g_stats.expired;
+    }
     // round trip and keep-alive per peer (Steam messages have no close notification)
     if (now - g_last_probe >= PROBE_MS)
     {
@@ -455,11 +482,27 @@ static auto WSAAPI hook_sendto(SOCKET s, const char* buf, int len, int flags, co
     const Link link = g_link.load(std::memory_order_relaxed);
     if (link != Link::None && (ip & FAKE_MASK) == FAKE_NET)
     {
-        std::lock_guard lock(g_mx);
-        auto it = g_fake_to_key.find(ip);
-        // like UDP: an unknown or dropped destination still "sends"
-        if (it == g_fake_to_key.end()) return ++g_stats.unmapped, len;
-        queue_send(it->second, local_port(s), port, reinterpret_cast<const uint8_t*>(buf), size_t(len));
+        uint64_t peer_key = 0;
+        {
+            std::lock_guard lock(g_mx);
+            auto it = g_fake_to_key.find(ip);
+            // like UDP: an unknown or dropped destination still "sends"
+            if (it == g_fake_to_key.end()) return ++g_stats.unmapped, len;
+            peer_key = it->second;
+        }
+        if (g_pump_run.load(std::memory_order_relaxed))
+        {
+            {
+                std::lock_guard tx_lk(g_tx_mx);
+                g_tx_pending.push_back({peer_key, local_port(s), port, {reinterpret_cast<const uint8_t*>(buf), reinterpret_cast<const uint8_t*>(buf) + size_t(len)}, 0});
+            }
+            g_tx_cv.notify_one();
+        }
+        else
+        {
+            std::lock_guard lock(g_mx);
+            queue_send(peer_key, local_port(s), port, reinterpret_cast<const uint8_t*>(buf), size_t(len));
+        }
         return len;
     }
     if (g_direct_enabled.load(std::memory_order_relaxed) && ip && port && (ip >> 24) < 224 && (ip & FAKE_MASK) != FAKE_NET)
@@ -476,29 +519,52 @@ static auto WSAAPI hook_recvfrom(SOCKET s, char* buf, int len, int flags, sockad
     const Link link = g_link.load(std::memory_order_relaxed);
     if (link != Link::None)
     {
-        std::lock_guard lock(g_mx);
-        pump();
-        if (!g_inbox.empty())
+        if (!g_pump_run.load(std::memory_order_relaxed))
         {
-            uint16_t port = local_port(s);
-            auto it = std::find_if(g_inbox.begin(), g_inbox.end(), [port](const Packet& p) { return p.dst == port; });
-            if (it != g_inbox.end())
+            std::lock_guard lock(g_mx);
+            pump();
+        }
+        Packet pkt{};
+        bool got = false;
+        uint16_t port = local_port(s);
+        {
+            std::lock_guard in_lk(g_inbox_mx);
+            if (!g_inbox.empty())
             {
-                int n = int(std::min<size_t>(it->data.size(), size_t(std::max(len, 0))));
-                memcpy(buf, it->data.data(), n);
-                if (from && fromlen && *fromlen >= int(sizeof(sockaddr_in)))
+                auto it = std::find_if(g_inbox.begin(), g_inbox.end(), [port](const Packet& p) { return p.dst == port; });
+                if (it != g_inbox.end())
                 {
-                    sockaddr_in a{};
-                    a.sin_family = AF_INET;
-                    a.sin_port = htons(it->src);
-                    a.sin_addr.s_addr = htonl(g_key_to_fake[it->key]);
-                    memcpy(from, &a, sizeof(a));
-                    *fromlen = sizeof(a);
+                    pkt = std::move(*it);
+                    g_inbox.erase(it);
+                    got = true;
                 }
-                ++g_stats.in, g_stats.in_bytes += n;
-                g_inbox.erase(it);
-                return n;
             }
+        }
+        if (got)
+        {
+            int n = int(std::min<size_t>(pkt.data.size(), size_t(std::max(len, 0))));
+            memcpy(buf, pkt.data.data(), n);
+            if (from && fromlen && *fromlen >= int(sizeof(sockaddr_in)))
+            {
+                uint32_t fake_ip = 0;
+                {
+                    std::lock_guard lock(g_mx);
+                    fake_ip = g_key_to_fake[pkt.key];
+                    ++g_stats.in, g_stats.in_bytes += n;
+                }
+                sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(pkt.src);
+                a.sin_addr.s_addr = htonl(fake_ip);
+                memcpy(from, &a, sizeof(a));
+                *fromlen = sizeof(a);
+            }
+            else
+            {
+                std::lock_guard lock(g_mx);
+                ++g_stats.in, g_stats.in_bytes += n;
+            }
+            return n;
         }
     }
     // Always filter DIRECT_MAGIC sideband frames out before returning to UE's IpNetDriver so a late or hybrid-host
@@ -623,11 +689,16 @@ static auto stats() -> std::string
         : link == Link::Steam ? (direct_n > 0 && g_key_to_fake.empty() ? "direct" : "steam")
         : direct_on ? "direct" : "none";
     const size_t peer_n = g_key_to_fake.size() + direct_n;
+    size_t inbox_sz = 0;
+    {
+        std::lock_guard in_lk(g_inbox_mx);
+        inbox_sz = g_inbox.size();
+    }
     char b[640];
     snprintf(b, sizeof(b), "link=%s out=%llu outBytes=%llu in=%llu inBytes=%llu dropped=%llu unmapped=%llu expired=%llu linkErrors=%llu probes=%llu pongs=%llu rtt=%llu rttAvg=%llu rttMax=%llu rttMin=%llu rttJitter=%llu peers=%zu inbox=%zu delayed=%zu lag=%u loss=%.1f",
              link_s, g_stats.out, g_stats.out_bytes, g_stats.in, g_stats.in_bytes,
              g_stats.dropped, g_stats.unmapped, g_stats.expired, g_stats.link_errors, g_stats.probes,
-             g_stats.pongs, g_stats.rtt, g_stats.rtt_avg, g_stats.rtt_max, g_stats.rtt_min, g_stats.rtt_jitter, peer_n, g_inbox.size(), g_outbox.size(), g_lag_ms, g_loss_pct);
+             g_stats.pongs, g_stats.rtt, g_stats.rtt_avg, g_stats.rtt_max, g_stats.rtt_min, g_stats.rtt_jitter, peer_n, inbox_sz, g_outbox.size(), g_lag_ms, g_loss_pct);
     return b;
 }
 

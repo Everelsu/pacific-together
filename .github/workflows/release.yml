@@ -1,0 +1,108 @@
+name: Build & Release Pacific Together
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Mark GitHub Release as prerelease (tag runs only)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    env:
+      UE4SS_TAG: experimental-latest
+      UE4SS_ASSET: zDEV-UE4SS_v3.0.1-1181-g83330635.zip
+      UE4SS_SHA256: 82378CD7F679D055026286F11347355AC67C712F21EB892060C902BB0184B907
+
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          token: ${{ secrets.UE4SS_TOKEN || github.token }}
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Run C++ car_motion self-test
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++20 /EHsc /O2 /DPT_CARMOTION_SELF_TEST native/PacificTogetherNative/car_motion.cpp /Fe:car_motion_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\car_motion_test.exe
+          Remove-Item car_motion_test.exe, car_motion.obj -Force -ErrorAction SilentlyContinue
+
+      - name: Run radio-music native & Lua tests
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-radio-music.ps1
+
+      - name: Cache native build directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            native/build
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-native-${{ hashFiles('native/CMakeLists.txt', 'native/PacificTogetherNative/CMakeLists.txt', '.gitmodules') }}
+          restore-keys: |
+            ${{ runner.os }}-native-
+
+      - name: Build PacificTogetherNative DLL
+        shell: cmd
+        run: |
+          call tools\build-native.cmd
+
+      - name: Download & verify pinned UE4SS archive
+        shell: pwsh
+        run: |
+          $cacheDir = Join-Path $PWD "local\cache\ue4ss"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $zipPath = Join-Path $cacheDir $env:UE4SS_ASSET
+          $url = "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/$($env:UE4SS_TAG)/$($env:UE4SS_ASSET)"
+          Write-Host "Downloading $url ..."
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
+          if ($hash -ne $env:UE4SS_SHA256) {
+            throw "Pinned UE4SS SHA-256 mismatch! Expected $($env:UE4SS_SHA256), got $hash"
+          }
+          Write-Host "Verified UE4SS zip SHA-256: $hash"
+
+      - name: Package release zips (GitHub + Nexus + SHA256SUMS)
+        shell: pwsh
+        run: |
+          # Keep mod/ clean for package.ps1's git status guard (main.dll is built into mod/PacificTogetherNative/dlls)
+          git status --porcelain -- mod
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/package/package.ps1
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PacificTogether-${{ github.ref_name }}-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          prerelease: ${{ contains(github.ref_name, '-') || startsWith(github.ref_name, 'v0.') }}
+          generate_release_notes: true

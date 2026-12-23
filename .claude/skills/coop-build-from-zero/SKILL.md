@@ -1,6 +1,6 @@
 ---
 name: coop-build-from-zero
-description: Build co-op for a single-player game that has no co-op mod: choose a hook point, show the second player as a puppet, pick an authority model, sync world and story state, handle level transitions and saves, and test with two real clients.
+description: "Build co-op for a single-player game that has no co-op mod: choose a hook point, show the second player as a puppet, pick an authority model, sync world and story state, handle level transitions and saves, and test with two real clients."
 ---
 
 # Build co-op from zero

@@ -188,7 +188,7 @@ return function(ctx)
             return keys
         end)
         if not ok then why("error %s", tostring(d)); return end
-        if d ~= sentDrive or (d ~= "0 0 0 0" and os.clock() - sentDriveAt > 0.12) then
+        if d ~= sentDrive or (d ~= "0 0 0 0" and os.clock() - sentDriveAt > 0.06) then
             if sentDrive == "0 0 0 0" then why("keys sent %s", d) end
             sentDrive, sentDriveAt = d, os.clock()
             net.toHost("g.car.drive", d)
@@ -235,6 +235,7 @@ return function(ctx)
         thr.axis = not stale and (g.th - g.br) or nil
         if car then
             pcall(function()
+                if car.VehicleController then car.VehicleController:Wake() end
                 car:AccelerateBrake(g.th - g.br)
                 car:SteerLeftRight(g.st)
                 car:Handbrake(g.hb and 1 or 0)

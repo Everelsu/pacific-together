@@ -176,9 +176,12 @@ LoopInGameThreadWithDelay(16, function()
         local me = pc and pc.Pawn
         local seated = c ~= nil and atWheel(me, c)
         if not seated then blocked, seatedAt = false, nil else seatedAt = seatedAt or os.clock() end
-        -- seated for half a second: the predicted seat and the host's seat swap it in and out at entry (physics on, off, on)
-        local want = not M.off and not blocked and net.hostSupports("guest-auth") and seated and (ga.mine or os.clock() - seatedAt > 0.5)
-            and (ga.mine or not inGarage())
+        -- Enable client-side zero-latency driving once seated for 0.25 s.
+        -- In the garage, only take physics while ignition is ON and gear is in Drive (so parked wrenching/part removal stays on the host!).
+        local cm = car.carManager and car.carManager()
+        local garageOk = not inGarage() or (valid(cm) and cm.CarIgnitionState == 2 and cm.MyCarGearBox == 0)
+        local want = not M.off and not blocked and net.hostSupports("guest-auth") and seated and (ga.mine or os.clock() - seatedAt > 0.25)
+            and garageOk
         if want and not ga.mine then
             local m = ga.motion()
             ga.mine, yaw = true, c:K2_GetActorRotation().Yaw
@@ -244,7 +247,7 @@ LoopInGameThreadWithDelay(33, function()
             log("PT|guestauth unstable start (moved %.0f uu, dz %.0f, tilt %.0f deg): the host keeps simulating", moved, dz, tilt)
             return
         end
-        if os.clock() - probe.at < 0.35 then return end
+        if os.clock() - probe.at < 0.20 then return end
         probe = nil
         log("PT|guestauth guest car steady: streaming to the host")
     end

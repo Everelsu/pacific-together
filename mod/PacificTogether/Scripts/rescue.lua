@@ -14,6 +14,8 @@ local common = require("common")
 local safety = require("safety")
 local net = require("net")
 local ov = require("overlay")
+local lang = require("lang")
+local T = lang.t
 local log = common.log
 
 local M = { enabled = os.getenv("PT_MUTATE") ~= "norescue" }
@@ -52,13 +54,13 @@ local function fmt(l) return string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) end
 -- its copy of the guest and tells the guest the same spot
 local function teleport()
     local me, other = chars()
-    if not valid(other) then return "Partner not found" end
-    if parent(me) then return "Leave the car first (or 3 to reset controls)" end
-    if safety.guest() then net.toHost("g.rescue.tp", "") return "Teleporting to partner" end
+    if not valid(other) then return T("rescue.msg_no_partner") end
+    if parent(me) then return T("rescue.msg_leave_car") end
+    if safety.guest() then net.toHost("g.rescue.tp", "") return T("rescue.msg_tping") end
     local to = spotBy(other)
     me:K2_SetActorLocation(to, false, {}, true)
     log("PT|rescue teleport to %s", fmt(to))
-    return "Teleported to partner"
+    return T("rescue.msg_tped")
 end
 net.on("g.rescue.tp", function(pc)
     if not M.enabled or safety.guest() then return end
@@ -91,7 +93,7 @@ local function resync()
     resyncHere()
     if safety.guest() then net.toHost("g.rescue.sync", "") else net.toGuests("g.rescue.sync", "") end
     log("PT|rescue resync (%s)", safety.guest() and "guest" or "host")
-    return "Resync requested"
+    return T("rescue.msg_resync")
 end
 net.on("g.rescue.sync", function()
     if not M.enabled then return end
@@ -127,14 +129,14 @@ local function unstick()
     else
         local pc = UEHelpers.GetPlayerController()
         local me = valid(pc) and pc.Pawn
-        if not valid(me) then return "No character" end
+        if not valid(me) then return T("rescue.msg_no_char") end
         pcall(function() pc:ResetIgnoreInputFlags() end)
         if not parent(me) then pcall(function() pc:SetViewTargetWithBlend(me, 0, 0, 0, false) end) end
         pcall(function() me:EnableInput(pc) end)
         pcall(function() StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameOnly(pc) end)
     end
     log("PT|rescue unstick")
-    return "Controls reset"
+    return T("rescue.msg_unstick")
 end
 
 -- story tasks (host) ---------------------------------------------------------------------------------------------------------
@@ -273,7 +275,7 @@ local page, tasks, armed = nil, {}, nil -- nil | "main" | "tasks" | "session"; t
 local function sessionLines()
     local sess = package.loaded.session
     local st = sess and sess.status and sess.status() or { role = safety.guest() and "Guest" or "Host", closed = false, guests = {} }
-    local L = { "Session" }
+    local L = { T("rescue.session_title") }
     local linkKind = PTNative_TunnelLink and PTNative_TunnelLink() or "none"
     local directN = PTNative_TunnelDirectPeers and PTNative_TunnelDirectPeers() or 0
     local netDesc = (st.lobby and directN > 0)
@@ -281,23 +283,24 @@ local function sessionLines()
         or (st.lobby and ("Steam lobby " .. tostring(st.lobby)))
         or (linkKind == "direct" and string.format("Direct UDP (%d fast-lane peer%s)", directN, directN == 1 and "" or "s"))
         or (st.join and ("Join: " .. tostring(st.join)) or "Direct / LAN")
-    L[#L + 1] = string.format("Role: %s  |  %s", st.role, st.role == "Host" and (st.closed and "Closed" or "Open") or netDesc)
-    if st.role == "Host" then L[#L + 1] = "Transport: " .. netDesc end
-    if st.rttAvg then L[#L + 1] = string.format("Ping: %.0f ms (jitter %.0f ms)", st.rttAvg, st.rttJit or 0) end
+    local roleLabel = st.role == "Host" and T("rescue.role_host") or T("rescue.role_guest")
+    L[#L + 1] = T("rescue.role_line", roleLabel, st.role == "Host" and (st.closed and T("rescue.closed") or T("rescue.open")) or netDesc)
+    if st.role == "Host" then L[#L + 1] = T("rescue.transport", netDesc) end
+    if st.rttAvg then L[#L + 1] = T("rescue.ping", st.rttAvg, st.rttJit or 0) end
     if st.role == "Host" then
         if #st.guests == 0 then
-            L[#L + 1] = "No guests connected"
+            L[#L + 1] = T("rescue.no_guests")
         else
             for i, g in ipairs(st.guests) do
                 if i > 7 then break end
                 local dlcTag = (g.dlc and g.dlc ~= "" and g.dlc ~= st.dlcs) and (" [DLC:" .. g.dlc .. "]") or ""
-                L[#L + 1] = string.format("[%d]  Kick %s%s", i, g.name, dlcTag)
+                L[#L + 1] = T("rescue.kick", i, g.name, dlcTag)
             end
         end
-        L[#L + 1] = "[8]  " .. (st.closed and "Reopen session for new joins" or "Close session to new joins")
-        L[#L + 1] = armed and string.format("Press %d again to kick that guest", armed) or "Press a guest number twice to kick.  0 back"
+        L[#L + 1] = st.closed and T("rescue.reopen") or T("rescue.close_sess")
+        L[#L + 1] = armed and T("rescue.kick_confirm", armed) or T("rescue.kick_hint")
     else
-        L[#L + 1] = "[0]  Back"
+        L[#L + 1] = T("rescue.back")
     end
     return L
 end
@@ -308,34 +311,35 @@ local function show(note)
     if page == "session" then
         L = sessionLines()
     else
-        L = { page == "main" and "Rescue" or "Story tasks" } -- the card's title (overlay.lua)
+        L = { page == "main" and T("rescue.title") or T("rescue.tasks_title") } -- the card's title (overlay.lua)
         if page == "main" then
-            L[#L + 1] = "[1]  Teleport to partner"
-            L[#L + 1] = "[2]  Resync with host"
-            L[#L + 1] = "[3]  Reset controls"
-            L[#L + 1] = "[4]  Story tasks: fix a stuck objective"
-            L[#L + 1] = "[5]  Performance mode: " .. require("perf").label()
-            L[#L + 1] = "[6]  Performance check (10 s)"
+            L[#L + 1] = T("rescue.tp")
+            L[#L + 1] = T("rescue.resync")
+            L[#L + 1] = T("rescue.unstick")
+            L[#L + 1] = T("rescue.tasks")
+            L[#L + 1] = T("rescue.perf", require("perf").label())
+            L[#L + 1] = T("rescue.perf_check")
             local ga = package.loaded.guestauth
             -- guest only: the host switching it off would ignore a guest that still simulates
             if safety.guest() and type(ga) == "table" and ga.toggle then
-                L[#L + 1] = "[7]  Guest drives own car: " .. (ga.off and "off" or "on")
+                L[#L + 1] = T("rescue.guest_drive", ga.off and T("rescue.off") or T("rescue.on"))
             end
             local world = package.loaded.world
             if not safety.guest() and type(world) == "table" and world.toggleWeather then -- the host owns the weather, the guest follows
-                L[#L + 1] = "[8]  Co-op weather (dark, storms): " .. (world.coopWeather and "on" or "off")
+                L[#L + 1] = T("rescue.weather", world.coopWeather and T("rescue.on") or T("rescue.off"))
             end
-            L[#L + 1] = safety.guest() and "[9]  Session status" or "[9]  Session: status / kick / close"
+            L[#L + 1] = safety.guest() and T("rescue.session_guest") or T("rescue.session_host")
+            L[#L + 1] = T("rescue.lang")
             L[#L + 1] = " "
-            L[#L + 1] = "[F9]  Close"
+            L[#L + 1] = T("rescue.close")
         else
-            if #tasks == 0 then L[#L + 1] = "No open story tasks (waiting for the host...)" end
+            if #tasks == 0 then L[#L + 1] = T("rescue.no_tasks") end
             for i, r in ipairs(tasks) do
                 if i > 9 then break end
                 local _, mis, _, name, cls = r:match("^([^\t]+)\t([^\t]+)\t(%d+)\t([^\t]+)\t([^\t]+)$")
                 L[#L + 1] = string.format("%d  %s  (%s, %s)", i, name or "?", cls or "?", mis and short(mis) or "?")
             end
-            L[#L + 1] = armed and string.format("Press %d again to complete it for both", armed) or "A number twice completes that task.  0 back"
+            L[#L + 1] = armed and T("rescue.task_confirm", armed) or T("rescue.task_hint")
         end
     end
     if note then L[#L + 1] = note end
@@ -382,7 +386,8 @@ local function press(n)
     if page == "main" then
         if ACTIONS[n] then show(ACTIONS[n]())
         elseif n == 4 then page, armed = "tasks", nil; askTasks(); show()
-        elseif n == 9 then page, armed = "session", nil; show() end
+        elseif n == 9 then page, armed = "session", nil; show()
+        elseif n == 0 then lang.toggle(); show(T("rescue.msg_lang_switched")) end
     elseif page == "tasks" then
         if n == 0 then page, armed = "main", nil; show()
         elseif armed == n then armed = nil; show(doTask(n))

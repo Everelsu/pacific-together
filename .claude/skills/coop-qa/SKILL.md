@@ -1,6 +1,6 @@
 ---
 name: coop-qa
-description: Prove co-op works without a human playtest: isolated test installs, a launcher for host plus N real clients, an in-game test bot, shared-state assertions, crash detection, lag and loss runs, and mutation checks that each test can fail.
+description: "Prove co-op works without a human playtest: isolated test installs, a launcher for host plus N real clients, an in-game test bot, shared-state assertions, crash detection, lag and loss runs, and mutation checks that each test can fail."
 ---
 
 # Automated co-op QA

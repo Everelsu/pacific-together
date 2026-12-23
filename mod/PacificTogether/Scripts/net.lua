@@ -29,6 +29,7 @@ if os.getenv("PT_MUTATE") ~= "noprog" and os.getenv("PT_MUTATE") ~= "noroutestat
 if PTNative_CarMotionSend and os.getenv("PT_MUTATE") ~= "nobincarmotion" then offered = offered .. ",car-motion-bin" end
 if PTNative_WheelMotionSend and os.getenv("PT_MUTATE") ~= "nobinmotion" then offered = offered .. ",wheel-motion-bin,cosmetic-motion-bin,entity-motion-bin,door-motion-bin" end
 if PTNative_TunnelDirect and os.getenv("PT_MUTATE") ~= "nodirectudp" and os.getenv("PT_MUTATE") ~= "nodgramlane" then offered = offered .. ",direct-udp" end
+if os.getenv("PT_MUTATE") ~= "noquirks" then offered = offered .. ",quirks" end
 local hostFeatures, hostEpoch, hostTicket, serial, baselineComplete = {}, nil, nil, 0, false
 local held = {} -- guest intents waiting for the baseline (M.toHost)
 local peers = {}
@@ -56,6 +57,7 @@ local function protected(kind)
         or kind:find("^g%.act%.") or kind:find("^g%.st%.") or kind == "g.loot.b" or kind == "g.swap.set"
         or kind == "g.garage.btn" or kind == "g.garage.charge" or kind == "g.car.ctl" or kind == "g.car.drive"
         or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.enter" or kind == "g.car.exit" or kind == "g.car.door" or kind == "g.doc.hp"
+        or kind == "g.quirks.cure" or kind == "g.quirks.know"
 end
 -- seat intents only need the car itself: they do not wait for the loot/world baseline (a guest leaving the car after a junction waited ~10-40 s)
 local function carSeat(kind)

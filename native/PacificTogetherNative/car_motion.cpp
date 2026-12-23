@@ -15,6 +15,13 @@
 
 #ifndef PT_CARMOTION_SELF_TEST
 #include "transport.hpp"
+#include <Unreal/UObject.hpp>
+#include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UFunction.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <vector>
 using RC::LuaMadeSimple::Lua;
 #endif
 
@@ -42,7 +49,99 @@ struct CarSample
     double x, y, z;
     double pitch, yaw, roll;
     double vx, vy, vz;
+    double wpitch, wyaw, wroll;
 };
+
+struct Quat
+{
+    double x, y, z, w;
+};
+
+static constexpr double PI_D = 3.14159265358979323846;
+static constexpr double DEG_TO_RAD = PI_D / 180.0;
+static constexpr double RAD_TO_DEG = 180.0 / PI_D;
+static constexpr double MAX_ANG_VEL = 360.0; // deg/s clamp for angular extrapolation
+
+// Exact UE4 FRotator::Quaternion() (intrinsic Z-Y-X, left-handed Z-up)
+static auto rotator_to_quat(double pitch_deg, double yaw_deg, double roll_deg) -> Quat
+{
+    const double hp = pitch_deg * (0.5 * DEG_TO_RAD);
+    const double hy = yaw_deg * (0.5 * DEG_TO_RAD);
+    const double hr = roll_deg * (0.5 * DEG_TO_RAD);
+    const double sp = std::sin(hp), cp = std::cos(hp);
+    const double sy = std::sin(hy), cy = std::cos(hy);
+    const double sr = std::sin(hr), cr = std::cos(hr);
+    return {
+        cr * sp * sy - sr * cp * cy,
+        -cr * sp * cy - sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy
+    };
+}
+
+// Exact UE4 FQuat::Rotator()
+static auto quat_to_rotator(const Quat& q, double& pitch_deg, double& yaw_deg, double& roll_deg) -> void
+{
+    const double singularity_test = q.z * q.x - q.w * q.y;
+    const double yaw_y = 2.0 * (q.w * q.z + q.x * q.y);
+    const double yaw_x = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+    constexpr double SINGULARITY_THRESHOLD = 0.4999995;
+    if (singularity_test < -SINGULARITY_THRESHOLD)
+    {
+        pitch_deg = -90.0;
+        yaw_deg = std::atan2(yaw_y, yaw_x) * RAD_TO_DEG;
+        roll_deg = -yaw_deg - 2.0 * std::atan2(q.x, q.w) * RAD_TO_DEG;
+    }
+    else if (singularity_test > SINGULARITY_THRESHOLD)
+    {
+        pitch_deg = 90.0;
+        yaw_deg = std::atan2(yaw_y, yaw_x) * RAD_TO_DEG;
+        roll_deg = yaw_deg - 2.0 * std::atan2(q.x, q.w) * RAD_TO_DEG;
+    }
+    else
+    {
+        pitch_deg = std::asin(std::clamp(2.0 * singularity_test, -1.0, 1.0)) * RAD_TO_DEG;
+        yaw_deg = std::atan2(yaw_y, yaw_x) * RAD_TO_DEG;
+        roll_deg = std::atan2(-2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)) * RAD_TO_DEG;
+    }
+}
+
+static auto quat_slerp(const Quat& a, const Quat& b_in, double t) -> Quat
+{
+    Quat b = b_in;
+    double dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0)
+    {
+        dot = -dot;
+        b.x = -b.x; b.y = -b.y; b.z = -b.z; b.w = -b.w;
+    }
+    double k0, k1;
+    if (dot > 0.9995)
+    {
+        k0 = 1.0 - t;
+        k1 = t;
+    }
+    else
+    {
+        const double theta = std::acos(std::clamp(dot, -1.0, 1.0));
+        const double sin_theta = std::sin(theta);
+        k0 = std::sin((1.0 - t) * theta) / sin_theta;
+        k1 = std::sin(t * theta) / sin_theta;
+    }
+    Quat r{k0 * a.x + k1 * b.x, k0 * a.y + k1 * b.y, k0 * a.z + k1 * b.z, k0 * a.w + k1 * b.w};
+    const double len = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+    if (len > 1e-12) { r.x /= len; r.y /= len; r.z /= len; r.w /= len; }
+    return r;
+}
+
+static auto slerp_rotator(double p0, double y0, double r0, double p1, double y1, double r1, double t,
+                          double& pout, double& yout, double& rout) -> void
+{
+    const Quat qa = rotator_to_quat(p0, y0, r0);
+    const Quat qb = rotator_to_quat(p1, y1, r1);
+    const Quat q = quat_slerp(qa, qb, t);
+    quat_to_rotator(q, pout, yout, rout);
+}
 
 struct CarPose
 {
@@ -234,6 +333,7 @@ class CarMotionEngine
         last_host_time_ = host_time;
 
         double motion_time = host_time + clock_offset_;
+        double wpitch = 0.0, wyaw = 0.0, wroll = 0.0;
         if (buf_count_ > 0)
         {
             const CarSample& prev = at(buf_count_ - 1);
@@ -251,9 +351,16 @@ class CarMotionEngine
             target_delay_ = std::clamp(std::max(1.5 * p95 + 0.015, jitter_floor + MIN_DELAY), MIN_DELAY, MAX_DELAY);
 
             if (motion_time <= prev.motion_time) motion_time = prev.motion_time + 1e-4;
+            const double dt_ang = motion_time - prev.motion_time;
+            if (dt_ang >= 0.005 && dt_ang <= 0.30)
+            {
+                wpitch = std::clamp(wrap_deg(pitch - prev.pitch) / dt_ang, -MAX_ANG_VEL, MAX_ANG_VEL);
+                wyaw = std::clamp(wrap_deg(yaw - prev.yaw) / dt_ang, -MAX_ANG_VEL, MAX_ANG_VEL);
+                wroll = std::clamp(wrap_deg(roll - prev.roll) / dt_ang, -MAX_ANG_VEL, MAX_ANG_VEL);
+            }
         }
 
-        CarSample s{recv_time, motion_time, host_time, x, y, z, pitch, yaw, roll, vx, vy, vz};
+        CarSample s{recv_time, motion_time, host_time, x, y, z, pitch, yaw, roll, vx, vy, vz, wpitch, wyaw, wroll};
         if (buf_count_ < BUF_CAP)
         {
             buf_[(buf_head_ + buf_count_) % BUF_CAP] = s;
@@ -324,9 +431,7 @@ class CarMotionEngine
                     raw_x = a.x + dx * s;
                     raw_y = a.y + dy * s;
                     raw_z = a.z + dz * s;
-                    raw_pitch = a.pitch + wrap_deg(b.pitch - a.pitch) * s;
-                    raw_yaw = a.yaw + wrap_deg(b.yaw - a.yaw) * s;
-                    raw_roll = a.roll + wrap_deg(b.roll - a.roll) * s;
+                    slerp_rotator(a.pitch, a.yaw, a.roll, b.pitch, b.yaw, b.roll, s, raw_pitch, raw_yaw, raw_roll);
                     raw_vx = dx / h;
                     raw_vy = dy / h;
                     raw_vz = dz / h;
@@ -345,9 +450,7 @@ class CarMotionEngine
                     raw_x = h00 * a.x + h10 * mx0 + h01 * b.x + h11 * mx1;
                     raw_y = h00 * a.y + h10 * my0 + h01 * b.y + h11 * my1;
                     raw_z = h00 * a.z + h10 * mz0 + h01 * b.z + h11 * mz1;
-                    raw_pitch = a.pitch + wrap_deg(b.pitch - a.pitch) * s;
-                    raw_yaw = a.yaw + wrap_deg(b.yaw - a.yaw) * s;
-                    raw_roll = a.roll + wrap_deg(b.roll - a.roll) * s;
+                    slerp_rotator(a.pitch, a.yaw, a.roll, b.pitch, b.yaw, b.roll, s, raw_pitch, raw_yaw, raw_roll);
                     raw_vx = a.vx + (b.vx - a.vx) * s;
                     raw_vy = a.vy + (b.vy - a.vy) * s;
                     raw_vz = a.vz + (b.vz - a.vz) * s;
@@ -369,9 +472,10 @@ class CarMotionEngine
             raw_x = z.x + z.vx * dt_eff;
             raw_y = z.y + z.vy * dt_eff;
             raw_z = z.z + z.vz * dt_eff;
-            raw_pitch = z.pitch;
-            raw_yaw = z.yaw;
-            raw_roll = z.roll;
+            // Damped angular extrapolation keeps turns smooth during brief packet drops instead of freezing orientation.
+            raw_pitch = std::clamp(wrap_deg(z.pitch + z.wpitch * dt_eff), -89.0, 89.0);
+            raw_yaw = wrap_deg(z.yaw + z.wyaw * dt_eff);
+            raw_roll = wrap_deg(z.roll + z.wroll * dt_eff);
             raw_vx = z.vx * vel_scale;
             raw_vy = z.vy * vel_scale;
             raw_vz = z.vz * vel_scale;
@@ -593,7 +697,6 @@ auto car_motion_register(const Lua& lua) -> void
 
     // PTNative_CarMotionSample() -> x, y, z, pitch, yaw, roll, settled (or nil if no samples yet)
     lua.register_function("PTNative_CarMotionSample", [](const Lua& l) -> int {
-        transport_pump_now();
         CarPose pose{};
         {
             std::lock_guard lock(g_car_mx);
@@ -610,9 +713,67 @@ auto car_motion_register(const Lua& lua) -> void
         return 7;
     });
 
+    // PTNative_CarMotionApply(carAddress, teleport) -> x, y, z, pitch, yaw, roll, settled (or nil)
+    // Evaluates the C++ Hermite+SLERP pose and applies K2_SetActorLocationAndRotation directly via ProcessEvent
+    // so the hot guest frame avoids Lua table allocations and Lua->UE4SS struct marshaling.
+    lua.register_function("PTNative_CarMotionApply", [](const Lua& l) -> int {
+        if (l.get_stack_size() < 2 || !l.is_integer()) return 0;
+        auto* car = reinterpret_cast<RC::Unreal::UObject*>(static_cast<uintptr_t>(l.get_integer()));
+        const bool teleport = l.is_bool() ? l.get_bool() : true;
+        if (!car) return 0;
+        RC::Unreal::FWeakObjectPtr weak(car);
+        if (weak.Get() != car) return 0;
+
+        CarPose pose{};
+        {
+            std::lock_guard lock(g_car_mx);
+            pose = g_car.sample(qpc_seconds());
+        }
+        if (!pose.valid) return 0;
+
+        static RC::Unreal::UFunction* cached_fn = nullptr;
+        static int32_t off_loc = -1, off_rot = -1, off_sweep = -1, off_tp = -1, parms_size = 0;
+        auto* fn = cached_fn ? cached_fn : RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, STR("/Script/Engine.Actor:K2_SetActorLocationAndRotation"));
+        if (!fn) return 0;
+        if (fn != cached_fn)
+        {
+            cached_fn = fn;
+            parms_size = fn->GetStructureSize();
+            auto* p_loc = fn->GetPropertyByNameInChain(STR("NewLocation"));
+            auto* p_rot = fn->GetPropertyByNameInChain(STR("NewRotation"));
+            auto* p_sweep = fn->GetPropertyByNameInChain(STR("bSweep"));
+            auto* p_tp = fn->GetPropertyByNameInChain(STR("bTeleport"));
+            off_loc = p_loc ? p_loc->GetOffset_Internal() : -1;
+            off_rot = p_rot ? p_rot->GetOffset_Internal() : -1;
+            off_sweep = p_sweep ? p_sweep->GetOffset_Internal() : -1;
+            off_tp = p_tp ? p_tp->GetOffset_Internal() : -1;
+        }
+        if (parms_size > 0 && off_loc >= 0 && off_rot >= 0 && off_tp >= 0 &&
+            off_loc + 12 <= parms_size && off_rot + 12 <= parms_size && off_tp + 1 <= parms_size)
+        {
+            std::vector<uint8_t> buf(static_cast<size_t>(parms_size), 0);
+            struct Vec3f { float x, y, z; };
+            Vec3f loc{static_cast<float>(pose.x), static_cast<float>(pose.y), static_cast<float>(pose.z)};
+            Vec3f rot{static_cast<float>(pose.pitch), static_cast<float>(pose.yaw), static_cast<float>(pose.roll)};
+            memcpy(buf.data() + off_loc, &loc, sizeof(loc));
+            memcpy(buf.data() + off_rot, &rot, sizeof(rot));
+            if (off_sweep >= 0 && off_sweep + 1 <= parms_size) buf[static_cast<size_t>(off_sweep)] = 0;
+            buf[static_cast<size_t>(off_tp)] = teleport ? 1 : 0;
+            car->ProcessEvent(fn, buf.data());
+        }
+
+        l.set_number(pose.x);
+        l.set_number(pose.y);
+        l.set_number(pose.z);
+        l.set_number(pose.pitch);
+        l.set_number(pose.yaw);
+        l.set_number(pose.roll);
+        l.set_bool(pose.settled);
+        return 7;
+    });
+
     // PTNative_CarMotionLastRx() -> ageSec, vx, vy, vz (or nil if no sample)
     lua.register_function("PTNative_CarMotionLastRx", [](const Lua& l) -> int {
-        transport_pump_now();
         double age = 0, vx = 0, vy = 0, vz = 0;
         bool has = false;
         {
@@ -713,6 +874,32 @@ int main()
     assert(pause_eng.ingest_wire(ps3, 15.10));
     CarPose pp = pause_eng.sample(15.175);
     assert(pp.valid && pp.x > 19.0 && pp.x < 26.0);
+
+    // 7. Quaternion round-trip & 3D SLERP across arbitrary octants
+    const double test_angles[][3] = {
+        {15.0, 45.0, 25.0},
+        {-30.0, 179.0, -15.0},
+        {40.0, -120.0, 60.0},
+        {0.0, -179.5, 0.0},
+    };
+    for (const auto& a : test_angles)
+    {
+        double rp = 0, ry = 0, rr = 0;
+        quat_to_rotator(rotator_to_quat(a[0], a[1], a[2]), rp, ry, rr);
+        assert(std::fabs(wrap_deg(rp - a[0])) < 1e-4);
+        assert(std::fabs(wrap_deg(ry - a[1])) < 1e-4);
+        assert(std::fabs(wrap_deg(rr - a[2])) < 1e-4);
+    }
+
+    // 8. Damped angular extrapolation continues turning smoothly during brief packet loss
+    CarMotionEngine turn_eng;
+    turn_eng.reset(world);
+    auto tr1 = turn_eng.next_tx_packet(world, 1.00, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 100.0, 0.0, 0.0);
+    auto tr2 = turn_eng.next_tx_packet(world, 1.05, 5.0, 0.0, 0.0, 0.0, 15.0, 0.0, 100.0, 0.0, 0.0); // +100 deg/s yaw
+    assert(turn_eng.ingest_wire(tr1, 10.00));
+    assert(turn_eng.ingest_wire(tr2, 10.05));
+    CarPose tp_ext = turn_eng.sample(10.22); // extrapolating past 10.05
+    assert(tp_ext.valid && tp_ext.yaw > 16.0 && tp_ext.yaw < 30.0);
 
     std::cout << "PASS car_motion self-test: " << eng.stats_str() << "\n";
     return 0;

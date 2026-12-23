@@ -1,6 +1,6 @@
 ---
 name: coop-networking
-description: Choose and implement networking for a co-op mod: sync model, transport library, and a way for friends to connect without port forwarding (Steam Spacewar relay, EOS, VPN), plus wrapping an existing UDP netcode in a relay.
+description: "Choose and implement networking for a co-op mod: sync model, transport library, and a way for friends to connect without port forwarding (Steam Spacewar relay, EOS, VPN), plus wrapping an existing UDP netcode in a relay."
 ---
 
 # Co-op networking

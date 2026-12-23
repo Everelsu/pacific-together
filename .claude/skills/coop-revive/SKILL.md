@@ -1,6 +1,6 @@
 ---
 name: coop-revive
-description: Finish an existing but buggy, stalled or abandoned co-op mod: get its last build, audit its code by subsystem, fix it as a separate package, and test it with real game clients.
+description: "Finish an existing but buggy, stalled or abandoned co-op mod: get its last build, audit its code by subsystem, fix it as a separate package, and test it with real game clients."
 ---
 
 # Revive an existing co-op mod
