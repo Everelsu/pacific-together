@@ -14,7 +14,7 @@ return function(T)
         -- run-test.ps1 passes "name=slot:map,..." from a fixture's fixture.json (fixture_save fixtures, or a remade zone fixture
         -- on another run map: the game picks the zone at travel time); it wins over the table
         local slot, map = (os.getenv("PT_FIXTURE_SPEC") or ""):match("[^,]*" .. name:gsub("%p", "%%%0") .. "=(%d+):([^,]+)")
-        local f = slot and { slot = tonumber(slot), map = map } or FIXTURES[name]
+        local f = slot and { slot = tonumber(slot), map = map:match("[^/]+$") } or FIXTURES[name]
         assert(f, "unknown fixture " .. tostring(name))
         local steps = {}
         if fromMenu ~= false then steps[1] = T.onMap("RB_MainMenu", 90) end

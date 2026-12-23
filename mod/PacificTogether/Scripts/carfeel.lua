@@ -174,9 +174,13 @@ net.on("g.feel.c", function(_, data)
         if pcall(function() ca:Call_CarHorn_Active(feel.horn == 1) end) then hornApplied = feel.horn end
         log("PT|feel horn %d", feel.horn)
     end
-    if cm and (cm.WiperBladesOnOff and 1 or 0) ~= feel.wip and feel.at - wiperAt >= 1 then
+    local cabin = require("car")
+    cabin.hostWipers = feel.wip
+    if cm and (cm.WiperBladesOnOff and 1 or 0) == feel.wip then
+        cabin.wiperPendingUntil = nil
+    elseif cm and feel.at >= (cabin.wiperPendingUntil or 0) and feel.at - wiperAt >= 1 then
         wiperAt = feel.at
-        pcall(function() car:ToggleWiperBlades() end)
+        cabin.applyWipers(car)
         log("PT|feel wipers %d", feel.wip)
     end
 end)

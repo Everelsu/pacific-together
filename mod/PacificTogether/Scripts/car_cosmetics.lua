@@ -10,6 +10,72 @@ return function(ctx)
     local cosmeticBuffers, cosmeticSerial = {}, 0
     local cosmeticStream = { BobbleTop = "b", HangingMesh = "h", SM_Wagon_01_KeyPhysics = "k", AntenaeDummyActor = "a" }
     local SLOTS = { BobbleTop = 0, HangingMesh = 1, SM_Wagon_01_KeyPhysics = 2, AntenaeDummyActor = 3 }
+    local bobbleHooked, bobbleSentAt = false, 0
+
+    local function findBobble(car)
+        if not valid(car) then return nil end
+        for _, part in ipairs(FindAllOf("BP_CarPart_Cosmetic_Bobble_Base_C") or {}) do
+            if valid(part) and same(part:GetAttachParentActor(), car) then return part end
+        end
+    end
+
+    local function ensureBobbleHook()
+        if bobbleHooked then return end
+        local ok = pcall(RegisterHook,
+            "/Game/Gameplay/Inventory/Items/Car/Cosmetic/Bobble_Head/BP_CarPart_Cosmetic_Bobble_Base.BP_CarPart_Cosmetic_Bobble_Base_C:BndEvt__Highlight_K2Node_ComponentBoundEvent_0_OnHighlightInteract__DelegateSignature",
+            function(self)
+                pcall(function()
+                    local mode = common.netMode()
+                    if mode ~= "client" and mode ~= "listen" then return end
+                    local part = self:get()
+                    local car = theCar(mode == "listen")
+                    if not (valid(part) and valid(car) and same(part:GetAttachParentActor(), car)) then return end
+                    local t = os.clock()
+                    if t - bobbleSentAt < 0.08 then return end
+                    bobbleSentAt = t
+                    if mode == "client" then
+                        local a = math.random() * math.pi * 2
+                        local z = (math.random() - 0.5) * 0.4
+                        local s = math.sqrt(math.max(0, 1 - z * z))
+                        local mag = 65.0
+                        net.toHost("g.car.bobble", string.format("%.2f|%.2f|%.2f", math.cos(a) * s * mag, math.sin(a) * s * mag, z * mag))
+                    elseif #net.guests() > 0 then
+                        net.toGuests("g.car.bobble", "sfx")
+                    end
+                end)
+            end)
+        if ok then bobbleHooked = true end
+    end
+
+    net.on("g.car.bobble", function(pc, data)
+        local mode = common.netMode()
+        if mode == "listen" then
+            local car = theCar(true)
+            local pawn = valid(pc) and pc.Pawn
+            if not (valid(car) and valid(pawn)) then return end
+            local cp, pp = car:K2_GetActorLocation(), pawn:K2_GetActorLocation()
+            local dx, dy, dz = cp.X - pp.X, cp.Y - pp.Y, cp.Z - pp.Z
+            if not same(pawn:GetAttachParentActor(), car) and (dx * dx + dy * dy + dz * dz) > 550 * 550 then return end
+            local part = findBobble(car)
+            if not part then return end
+            local ix, iy, iz = (data or ""):match("^([%-%.%d]+)|([%-%.%d]+)|([%-%.%d]+)$")
+            ix, iy, iz = tonumber(ix) or 45, tonumber(iy) or 45, tonumber(iz) or 0
+            local clamp = function(v) return math.max(-80, math.min(80, v)) end
+            pcall(function()
+                if valid(part.BobbleTop) then
+                    part.BobbleTop:AddImpulse(vec(clamp(ix), clamp(iy), clamp(iz)), NONE, false)
+                end
+                part:PlayHighSFX()
+            end)
+            for _, g in ipairs(net.guests()) do
+                if g:GetAddress() ~= pc:GetAddress() then pcall(net.toGuest, g, "g.car.bobble", "sfx") end
+            end
+        elseif mode == "client" then
+            local car = theCar(false)
+            local part = findBobble(car)
+            if part then pcall(function() part:PlayHighSFX() end) end
+        end
+    end)
 
     RegisterLoadMapPreHook(function()
         cosmeticBindings, cosmeticBodies = {}, {}
@@ -19,6 +85,7 @@ return function(ctx)
     LoopInGameThreadWithDelay(500, function()
         local mode = common.netMode()
         if mode ~= "client" and mode ~= "listen" then return end
+        ensureBobbleHook()
         local car = theCar(mode == "listen")
         if not car or not valid(car.Chassis) then return end
         local keyBody = car.SM_Wagon_01_KeyPhysics

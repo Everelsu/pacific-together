@@ -42,6 +42,7 @@ if ($Uninstall) {
     Remove-Item (Join-Path $bin "dwmapi.dll") -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $bin "steam_appid.txt") -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $bin "ue4ss") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $GameDir "PenDriverPro\Content\Paks\~mods\PT_Coop_P.pak") -Force -ErrorAction SilentlyContinue
     Write-Host "Removed. Your saves were not touched."
     exit 0
 }
@@ -50,6 +51,8 @@ if ((Get-FileHash $exe).Hash -ne $ExeSha -and -not $Force) {
     throw "your game build differs from the one this mod was tested on (Steam probably updated it). Wait for a new mod build, or run with -Force at your own risk."
 }
 
+$pakSrc = Join-Path $PSScriptRoot "paks\PT_Coop_P.pak"
+if (-not (Test-Path -LiteralPath $pakSrc -PathType Leaf)) { throw "Package incomplete. Native seats require paks\PT_Coop_P.pak." }
 $stamp = "ue4ss\Mods\PacificTogether\version.txt"
 $installed = Get-Content (Join-Path $bin $stamp) -ErrorAction SilentlyContinue
 $source = Join-Path $PSScriptRoot "game"
@@ -73,6 +76,10 @@ if ($installed -ne (Get-Content (Join-Path $PSScriptRoot "game\$stamp")) -or $mi
     Remove-Item (Join-Path $bin "ue4ss\Mods\PacificTogether\dlls") -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $PSScriptRoot "game\*") $bin -Recurse -Force
 }
+$modsDir = Join-Path $GameDir "PenDriverPro\Content\Paks\~mods"
+New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
+Copy-Item $pakSrc (Join-Path $modsDir "PT_Coop_P.pak") -Force
+Write-Host "Installed PT_Coop_P.pak into ~mods."
 if (Test-Path $movies) {
     $intro = Get-ChildItem $movies -File -Filter "Intro_Segment_*"
     if ($intro) { New-Item -ItemType Directory $skipped -Force | Out-Null; $intro | Move-Item -Destination $skipped -Force; Write-Host "Intro movies skipped." }

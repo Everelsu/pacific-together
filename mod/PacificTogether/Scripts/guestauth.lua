@@ -80,6 +80,13 @@ local function doorsPhysical(c)
             if not valid(part) then return end
             local cls = part:GetClass():GetFName():ToString()
             if cls ~= "BP_CarPart_Door_Base_C" and cls ~= "BP_Panel_Base_C" then return end
+            -- Only SLOT_Hood is a hinged panel; bolted side panels/fenders (FL/FR/RL/RR) have an unconstrained
+            -- PhysicsConstraint and fall straight onto the floor if SetSimulatePhysics(true) is called on them!
+            if cls == "BP_Panel_Base_C" then
+                local slot = valid(part.RootComponent) and valid(part.RootComponent.AttachParent)
+                    and part.RootComponent.AttachParent:GetFName():ToString() or ""
+                if slot ~= "SLOT_Hood" then return end
+            end
             local k, m = part.PhysicsConstraint, part.MainMesh
             if valid(k) then
                 k:SetLinearBreakable(false, 0)
@@ -174,7 +181,7 @@ LoopInGameThreadWithDelay(16, function()
     local ok, err = pcall(function()
         local c, pc = car.theCar(false), localPC()
         local me = pc and pc.Pawn
-        local seated = c ~= nil and atWheel(me, c)
+        local seated = c ~= nil and car.driverConfirmed() and atWheel(me, c)
         if not seated then blocked, seatedAt = false, nil else seatedAt = seatedAt or os.clock() end
         -- Enable client-side zero-latency driving once seated for 0.25 s.
         -- In the garage, only take physics while ignition is ON and gear is in Drive (so parked wrenching/part removal stays on the host!).
@@ -218,7 +225,7 @@ LoopInGameThreadWithDelay(16, function()
         local y = c:K2_GetActorRotation().Yaw
         local turn = (y - yaw + 180) % 360 - 180
         yaw = y
-        if not car.passengerView and math.abs(turn) > 0.0001 then
+        if math.abs(turn) > 0.0001 then
             local view = pc:GetControlRotation()
             pc:SetControlRotation({ Pitch = view.Pitch, Yaw = view.Yaw + turn, Roll = view.Roll })
         end
@@ -283,7 +290,7 @@ net.on("g.guestauth.car", function(pc, data)
     if MUT or common.netMode() ~= "listen" or not net.peerSupports(pc, "guest-auth") then return end
     local c, m = car.theCar(true), cm()
     -- only the guest at the wheel while the host is not driving (car.lua seats the host's driver-door entry at the wheel)
-    if not (c and m and m.PlayerCarState == 0 and atWheel(pc.Pawn, c)) then return end
+    if not (c and m and car.hs(m) == 0 and car.isGuestDriver(pc.Pawn) and atWheel(pc.Pawn, c)) then return end
     if ga.host and ga.pc ~= pc:GetAddress() then return end
     -- When the 30 Hz unreliable binary stream is actively delivering fresh frames, do not push the 4 Hz RPC heartbeat
     -- into C++ CarMotionEngine (avoiding out-of-order/mixed-latency samples).
@@ -306,7 +313,9 @@ LoopInGameThreadWithDelay(16, function()
         if PTNative_CarMotionLastRx then binAge, bvx, bvy, bvz = PTNative_CarMotionLastRx() end
         if binAge and binAge < TIMEOUT then ga.at = os.clock() - binAge end
         local why = common.netMode() ~= "listen" and "not hosting" or not c and "no car" or not driver and "guest gone"
-            or os.clock() - ga.at > TIMEOUT and "no sample for 1 s" or (m and m.PlayerCarState ~= 0) and "host drives"
+            or (m and inGarage() and (m.CarIgnitionState ~= 2 or m.MyCarGearBox ~= 0)) and "parked"
+            or os.clock() - ga.at > TIMEOUT and "no sample for 1 s" or (m and car.hs(m) ~= 0) and "host drives"
+            or not car.isGuestDriver(driver.Pawn) and "driver changed"
             or not atWheel(driver.Pawn, c) and "guest left the wheel"
         if not why then return end
         local s = ga.motion()

@@ -56,12 +56,12 @@ local function protected(kind)
     return kind == "g.heap.intent" or kind:find("^g%.parts%.") or kind == "g.rescue.do" or kind == "g.story.task"
         or kind:find("^g%.act%.") or kind:find("^g%.st%.") or kind == "g.loot.b" or kind == "g.swap.set"
         or kind == "g.garage.btn" or kind == "g.garage.charge" or kind == "g.car.ctl" or kind == "g.car.drive"
-        or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.enter" or kind == "g.car.exit" or kind == "g.car.door" or kind == "g.doc.hp"
+        or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.nativeSeat" or kind == "g.car.door" or kind == "g.doc.hp"
         or kind == "g.quirks.cure" or kind == "g.quirks.know"
 end
 -- seat intents only need the car itself: they do not wait for the loot/world baseline (a guest leaving the car after a junction waited ~10-40 s)
 local function carSeat(kind)
-    return (kind == "g.car.enter" or kind == "g.car.exit" or kind == "g.car.door") and os.getenv("PT_MUTATE") ~= "carintentwait"
+    return (kind == "g.car.nativeSeat" or kind == "g.car.door") and os.getenv("PT_MUTATE") ~= "carintentwait"
 end
 local function permitted(pc, kind, data)
     if common.netMode() ~= "listen" or not protected(kind) then return true end

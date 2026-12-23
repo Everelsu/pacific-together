@@ -151,13 +151,16 @@ end
 -- would clamp the local player's FOV to 25 (playtest 2 "weird FOV"). The other player's zoom is 0 on our side, so it may run.
 -- ReceiveHit: only fall damage (to the process's one player health), so the other player's landing must not hurt us (health.lua).
 local LOCAL_ONLY = "CommandEnterCar|Exit Car|PlayerEnteredStorm|PlayerExitStorm|LongInventoryInteract|On player Burst feedback|On Player Ambient Feedback|ReceiveHit"
+local isolated = {}
 local function isolate(c, remote)
     if not PTNative_Mute then return end
-    if remote then PTNative_Mute(c:GetAddress(), LOCAL_ONLY)
-    elseif common.netMode()=='client'then
-        -- Keep the passenger guard installed between car.lua's ticks; native driver entry must not race it.
-        PTNative_Mute(c:GetAddress(),'CommandEnterCar|Exit Car')
-    else PTNative_Unmute(c:GetAddress())end
+    if remote then
+        PTNative_Mute(c:GetAddress(), LOCAL_ONLY)
+        isolated[c:GetAddress()] = true
+    elseif isolated[c:GetAddress()] then
+        isolated[c:GetAddress()] = nil
+        PTNative_Unmute(c:GetAddress())
+    end
 end
 local function refreshBodies()
     local w = world()
@@ -524,6 +527,7 @@ RegisterLoadMapPreHook(function(engine, worldp, url, pending)
         local w = worldp:get()
         if not valid(pending:get()) and listening(w) then removeRemoteCharacters(w) end
         changed = {}
+        isolated = {}
         if PTNative_MuteClear then PTNative_MuteClear() end
     end)
     if not ok then log("PT|error session loadmap pre %s", tostring(err)) end

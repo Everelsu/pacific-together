@@ -1,0 +1,193 @@
+-- Drive the actual PT_Coop_P entry path on both peers. No synthetic seat RPC.
+return function(T)
+    local C = require("scenarios.carlib")(T)
+    local S = require("scenarios.sessionlib")(T)
+    local host = T.ROLE == "host"
+    local steps = {}
+    local function add(s) steps[#steps+1] = s end
+    local function check(name, cond, timeout)
+        add({check=name, cond=cond, timeout=timeout or 25})
+    end
+    local got = {}
+    local function moved(origin)
+        local pos=C.car():K2_GetActorLocation()
+        return (pos.X-origin.X)^2+(pos.Y-origin.Y)^2 > 10^2
+    end
+    local function has(k)
+        while true do
+            local key, data = PTNative_MsgPoll("t.")
+            if not key then break end
+            got[key] = data
+        end
+        return got[k] ~= nil
+    end
+    local function send(key)
+        if host then PTNative_MsgToGuest(S.remotePCs()[1]:GetAddress(),key,"")
+        else PTNative_MsgToHost(T.localPC():GetAddress(),key,"") end
+    end
+    local function seated(p,side)
+        local c = C.car()
+        return p and c and p:GetAttachParentActor():IsValid() and p:GetAttachParentActor():GetAddress()==c:GetAddress()
+            and C.toLocal(c,p:K2_GetActorLocation()).Y*side > 15
+    end
+    local function outside(p)
+        return p and not p:GetAttachParentActor():IsValid() and p:GetActorEnableCollision() and p.CharacterMovement.MovementMode==1
+    end
+    local function enter(side,tag)
+        add({run=function()
+            local gs=require("UEHelpers").GetGameplayStatics()
+            if host and gs:IsGamePaused(T.world()) then gs:SetGamePaused(T.world(),false) end
+            local c = C.car()
+            local at = C.toWorld(c,C.v(56,side*175,50))
+            T.myPawn():K2_SetActorLocation(at,false,{},true)
+        end})
+        add({wait=1})
+        add({run=function()
+            local c=C.car()
+            local slot=side>0 and c.SLOT_FrontRightDoor or c.SLOT_FrontLeftDoor
+            T.log("PT|info native entry %s at %s",tag,C.fmt(C.toLocal(c,T.myPawn():K2_GetActorLocation())))
+            slot:GetItemActor({}):StartEntry(false)
+        end})
+        check(tag,function() return seated(T.myPawn(),side) and T.first("BP_CarManager_C").PlayerCarState==1 end,10)
+        add({wait=2})
+        add({run=function()
+            local pc=T.localPC()
+            local gs=require("UEHelpers").GetGameplayStatics()
+            T.log("PT|info native time=%s paused=%s",tostring(gs:GetTimeSeconds(T.world())),tostring(gs:IsGamePaused(T.world())))
+            T.log("PT|info native view %s target=%s camera=%s pawn=%s state=%s",tag,T.name(pc:GetViewTarget()),
+                C.fmt(C.toLocal(C.car(),pc.PlayerCameraManager:GetCameraLocation())),
+                C.fmt(C.toLocal(C.car(),T.myPawn():K2_GetActorLocation())),tostring(T.first("BP_CarManager_C").PlayerCarState))
+        end})
+        check(tag.."_view",function()
+            local v=C.toLocal(C.car(),T.localPC().PlayerCameraManager:GetCameraLocation())
+            return math.abs(v.Y-side*45.8)<10 and math.abs(v.Z-62)<12 and math.abs(v.X-44.7)<15
+        end,4)
+    end
+    local function leave(tag)
+        add({run=function() C.callBP(T.myPawn(),"Exit Car",false,false) end})
+        check(tag,function() return outside(T.myPawn()) end)
+        add({wait=1})
+    end
+    if host then
+        for _,s in ipairs(T.loadFixture("garage")) do add(s) end
+        check("guest_ready",function() return S.guestChar() and has("t.ready") end,160)
+    else
+        add(T.onMap("RB_MainMenu",90))
+        check("joined",function() return T.netMode()=="client" and C.car() and T.cls(T.myPawn())==T.CHAR end,200)
+        add({run=function() T.intent("g.net.testready","") end})
+        check("baseline",function() return has("t.baseline") end,100)
+        add({run=function() send("t.ready") end})
+    end
+    local function approach(direction)
+        add({run=function()
+            local c=C.car()
+            local w=C.toWorld(c,C.v(56,direction*175,10))
+            S.guestChar():K2_HandleSetCharacterLocation({Rotation={X=0,Y=0,Z=0,W=1},
+                Translation={X=w.X,Y=w.Y,Z=c:K2_GetActorLocation().Z+10},Scale3D={X=1,Y=1,Z=1}},false,false)
+        end})
+        add({wait=2})
+    end
+    for i,side in ipairs({1,-1}) do
+        if host then
+            enter(-side,"host_"..i)
+            if i==1 then
+                approach(-1)
+                add({run=function() send("t.occupied") end})
+                check("driver_keeps_seat",function()
+                    return has("t.blocked") and seated(T.myPawn(),-1) and outside(S.guestChar())
+                end,25)
+            end
+            approach(side)
+            add({run=function() send("t.enter"..i) end})
+            check("both_"..i,function()
+                return has("t.in"..i) and seated(S.guestChar(),side) and seated(T.myPawn(),-side)
+            end,45)
+            if i==2 then
+                check("guest_started_engine",function()
+                    local cm=T.first("BP_CarManager_C")
+                    return cm.CarIgnitionState==2 and cm.MyCarGearBox==0
+                end,12)
+                local origin
+                add({run=function()
+                    origin=C.car():K2_GetActorLocation()
+                    send("t.drive")
+                end})
+                check("host_sees_motion",function() return moved(origin) end,7)
+                add({run=function() send("t.park") end})
+                check("guest_parked",function()
+                    local cm=T.first("BP_CarManager_C")
+                    return cm.CarIgnitionState==0 and cm.MyCarGearBox==1
+                end,10)
+            else
+                local lights,wipers
+                add({run=function()
+                    local cm=T.first("BP_CarManager_C")
+                    lights,wipers=cm.CarLightsOn,cm.WiperBladesOnOff
+                    send("t.controls")
+                end})
+                check("passenger_controls",function()
+                    local cm=T.first("BP_CarManager_C")
+                    return cm.CarLightsOn~=lights and cm.WiperBladesOnOff~=wipers
+                end,10)
+                add({wait=2})
+                add({run=function()
+                    local cm=T.first("BP_CarManager_C")
+                    T.log("PT|info native lights %s -> %s wipers %s -> %s",tostring(lights),tostring(cm.CarLightsOn),tostring(wipers),tostring(cm.WiperBladesOnOff))
+                end})
+                check("no_toggle_echo",function()
+                    local cm=T.first("BP_CarManager_C")
+                    return cm.CarLightsOn~=lights and cm.WiperBladesOnOff~=wipers
+                end,1)
+            end
+            add({run=function() send("t.leave"..i) end})
+            check("guest_walks_"..i,function() return has("t.out"..i) and outside(S.guestChar()) end,40)
+            leave("host_walks_"..i)
+        else
+            if i==1 then
+                check("near_occupied_door",function()
+                    return has("t.occupied") and C.toLocal(C.car(),T.myPawn():K2_GetActorLocation()).Y < -100
+                end,60)
+                add({run=function() C.car().SLOT_FrontLeftDoor:GetItemActor({}):StartEntry(false) end})
+                add({wait=1})
+                check("occupied_door_blocked",function()
+                    return outside(T.myPawn()) and T.first("BP_CarManager_C").PlayerCarState==0
+                end,1)
+                add({run=function() send("t.blocked") end})
+            end
+            check("host_ready_"..i,function() return has("t.enter"..i) end,90)
+            enter(side,"guest_"..i)
+            add({run=function() send("t.in"..i) end})
+            if i==2 then
+                add({run=function()
+                    C.car():ManualSetIgnition_NoAnim(2)
+                    C.car():ManualActivate_Gearbox(0,true)
+                end})
+                check("drive_requested",function() return has("t.drive") end,20)
+                local origin
+                add({run=function()
+                    origin=C.car():K2_GetActorLocation()
+                    T.intent("g.car.drive","1 0 0 0")
+                end})
+                check("guest_sees_motion",function() return moved(origin) end,6)
+                add({run=function() T.intent("g.car.drive","0 0 0 1") end})
+                check("park_requested",function() return has("t.park") end,25)
+                add({run=function()
+                    C.car():ManualActivate_Gearbox(1,true)
+                    C.car():ManualSetIgnition_NoAnim(0)
+                end})
+            else
+                check("controls_requested",function() return has("t.controls") end,15)
+                add({run=function()
+                    C.car():ToggleHeadlights()
+                    C.car():ToggleWiperBlades()
+                end})
+            end
+            check("leave_"..i,function() return has("t.leave"..i) end)
+            leave("guest_walks_"..i)
+            add({run=function() send("t.out"..i) end})
+        end
+    end
+    if host then add({run=function() send("t.done") end})
+    else check("host_done",function() return has("t.done") end,40) end
+    return steps
+end

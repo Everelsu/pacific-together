@@ -5,48 +5,21 @@ return function(ctx)
     local common, net, M, log = ctx.common, ctx.net, ctx.M, ctx.log
     local valid, same, first, localPC = ctx.valid, ctx.same, ctx.first, ctx.localPC
     local theCar, carManager, toLocal, guestChar, probe = ctx.theCar, ctx.carManager, ctx.toLocal, ctx.guestChar, ctx.probe
-    local isRiding, isHostRiding, setCtlWanted, getDriverGuest = ctx.isRiding, ctx.isHostRiding, ctx.setCtlWanted, ctx.getDriverGuest
+    local isRiding, getDriverGuest = ctx.isRiding, ctx.getDriverGuest
 
-    -- Use the game's current action mappings for a seated guest's car controls (radio, headlights, wipers, horn, abilities),
-    -- including controller bindings.
-    local radioActions = {
-        ToggleRadio = "radio", Radio_ChannelUp = "radio_next", Radio_ChannelDown = "radio_prev",
-        Radio_VolumeUp = "radio_louder", Radio_VolumeDown = "radio_quieter",
-        ToggleHeadlights = "lights", ToggleWipers = "wipers", HonkHorn = "horn",
-    }
-    local abilityKeyBound = {}
+    -- Radio, ability press/release and dashboard changes are already forwarded
+    -- by radio.lua, upgrades.lua and car.lua. A second key handler double fires them.
+    local bound = {}
     StaticFindObject("/Script/Engine.Default__InputSettings").ActionMappings:ForEach(function(_, wrapped)
         local binding = wrapped:get()
-        local name, key = binding.ActionName:ToString(), binding.Key.KeyName:ToString()
-        local action = radioActions[name]
-        if action then
+        local key = binding.Key.KeyName:ToString()
+        if binding.ActionName:ToString() == "HonkHorn" and not bound[key] then
+            bound[key] = true
             common.onKey(key, function()
                 if common.netMode() ~= "client" or not isRiding() then return end
                 local hm = first("BP_HighlightManager_C")
-                if not (hm and hm.Enabled) then return end
-                net.toHost("g.car.ctl", action)
+                if hm and hm.Enabled then net.toHost("g.car.ctl", "horn") end
             end)
-        elseif name == "Interact" and key:find("^Gamepad_") and not abilityKeyBound["interact:" .. key] then
-            abilityKeyBound["interact:" .. key] = true
-            common.onKey(key, function()
-                local m = common.netMode()
-                if (m == "client" and isRiding()) or (m == "listen" and isHostRiding()) then setCtlWanted() end
-            end)
-        else
-            local slotNum = name:find("Ability", 1, true) and tonumber(name:match("([1-4])$"))
-            if slotNum and not abilityKeyBound[key .. ":" .. slotNum] then
-                abilityKeyBound[key .. ":" .. slotNum] = true
-                local slotIdx = slotNum - 1
-                common.onKey(key, function()
-                    if common.netMode() ~= "client" or not isRiding() then return end
-                    local hm = first("BP_HighlightManager_C")
-                    if not (hm and hm.Enabled) then return end
-                    net.toHost("g.up.press", slotIdx .. "|1")
-                    common.defer(150, function()
-                        if common.netMode() == "client" then net.toHost("g.up.press", slotIdx .. "|0") end
-                    end)
-                end)
-            end
         end
     end)
 
@@ -163,7 +136,7 @@ return function(ctx)
     end
 
     LoopInGameThreadWithDelay(16, function()
-        if common.netMode() ~= "client" or not isRiding() or os.getenv("PT_MUTATE") == "noguestdrive" then return end
+        if common.netMode() ~= "client" or not M.driverConfirmed() or os.getenv("PT_MUTATE") == "noguestdrive" then return end
         if M.ga.mine then
             if sentDrive ~= "0 0 0 0" then
                 sentDrive, sentDriveAt = "0 0 0 0", os.clock()
@@ -285,7 +258,7 @@ return function(ctx)
     net.on("g.car.wheel", function(pc, data)
         if os.getenv("PT_MUTATE") == "nowheelmirror" then return end
         local mode = common.netMode()
-        local receiving = (mode == "client" and not M.ga.mine) or (mode == "listen" and M.ga.host)
+        local receiving = (mode == "client" and not M.ga.mine) or (mode == "listen" and M.ga.host and pc:GetAddress() == M.ga.pc and M.isGuestDriver(pc.Pawn))
         if not receiving then return end
         local v, car = tonumber(data), theCar(mode == "listen")
         if v and math.abs(v) <= 3 and car then

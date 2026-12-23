@@ -6,6 +6,8 @@ param([string]$UE4SSZip = "$PSScriptRoot\..\..\local\cache\ue4ss\zDEV-UE4SS_v3.0
 $ErrorActionPreference = "Stop"
 $Repo = (Resolve-Path "$PSScriptRoot\..\..").Path
 if ((Get-FileHash $UE4SSZip).Hash -ne "82378CD7F679D055026286F11347355AC67C712F21EB892060C902BB0184B907") { throw "UE4SS zip hash mismatch: $UE4SSZip" }
+$coopPak = Join-Path $Repo "local\pak_patch\PT_Coop_P.pak"
+if (-not (Test-Path -LiteralPath $coopPak -PathType Leaf)) { throw "Native seats require PT_Coop_P.pak. Build tools/pak-patch/build_coop_pak.py --build-only first." }
 $mod = Join-Path $Repo "mod\PacificTogether"
 $native = Join-Path $Repo "mod\PacificTogetherNative"
 if (-not (Test-Path "$native\dlls\main.dll")) { throw "build the native layer first (tools\build-native.cmd)" }
@@ -34,6 +36,8 @@ if ($LASTEXITCODE) { throw "public native build failed ($LASTEXITCODE)" }
 if ([IO.File]::ReadAllText("$ndst\dlls\main.dll", [Text.Encoding]::ASCII) -match 'PTNative_Test|PTNative_ReloadLua') { throw "public main.dll still has test natives" }
 Set-Content "$dst\version.txt" $name -Encoding ascii  # install.ps1 skips the copy and backup when this matches
 Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\install.cmd", "$PSScriptRoot\README.txt", "$PSScriptRoot\GUIDE.md", "$Repo\CHANGELOG.md", "$Repo\LICENSE" $stage
+$paksDst = New-Item -ItemType Directory -Force "$stage\paks"
+Copy-Item $coopPak $paksDst -Force
 
 & "$PSScriptRoot\build-app.ps1" -Out "$stage\PacificTogether.exe"
 # tar (bsdtar, in Windows 10+) writes '/' separators; PowerShell 5.1's zip writes backslashes, which some unzip tools mangle

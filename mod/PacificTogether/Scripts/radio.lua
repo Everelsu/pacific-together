@@ -235,7 +235,49 @@ end
 local last = {}        -- gs/cr/vol as last sent or received
 local lastTrk          -- host: the track last sent
 local hostKey          -- guest: the host's latest track
+local hostFreq, lastFreq = 98.7, nil
 local missed = {}      -- guest: keys already reported missing
+
+local function oddFreq(f)
+    local n = math.floor((tonumber(f) or 98.7) * 10 + 0.5)
+    if n % 2 == 0 then n = n + 1 end
+    if n < 881 then n = 881 elseif n > 1079 then n = 1079 end
+    return n / 10
+end
+local function stepFreq(cur, dir)
+    local delta = (2.0 + math.random() * 2.0) * (dir < 0 and -1 or 1)
+    local nextF = (cur or 98.7) + delta
+    if nextF > 107.9 then nextF = 88.1 + delta * 0.5
+    elseif nextF < 88.1 then nextF = 107.9 - delta * 0.5 end
+    return oddFreq(nextF)
+end
+local freqWidgets, freqScanAt = {}, 0
+RegisterLoadMapPreHook(function() freqWidgets, freqScanAt = {}, 0 end)
+local function trackWidget(w)
+    if valid(w) then freqWidgets[w:GetAddress()] = w end
+end
+local function applyFreqWidgets(snap)
+    if not hostFreq then return end
+    if not next(freqWidgets) and now() - freqScanAt > 2.0 then
+        freqScanAt = now()
+        for _, w in ipairs(FindAllOf("UMG_HighlightRadioWidget_C") or {}) do trackWidget(w) end
+    end
+    for addr, w in pairs(freqWidgets) do
+        if not valid(w) then
+            freqWidgets[addr] = nil
+        else
+            pcall(function()
+                local tc = tonumber(w.targetChannel)
+                if not tc or math.abs(tc - hostFreq) > 0.05 then
+                    w.targetChannel = hostFreq
+                end
+                if snap then
+                    w.currentChannel = hostFreq
+                end
+            end)
+        end
+    end
+end
 local function reportMiss(key)
     if now() - (missed[key] or -math.huge) < 50 then return end -- the host forgets a miss after 60 s
     missed[key] = now()
@@ -450,6 +492,10 @@ local function sendState(s, mm, restartKey, all)
         end
     end -- a custom file the guest lacks is never announced
     if restartKey then t.r = 1 end
+    if hostFreq then
+        local fs = string.format("%.1f", hostFreq)
+        if all or lastFreq ~= fs then t.freq = fs; lastFreq = fs end
+    end
     if next(t) then
         net.toGuests("g.radio.s", pack(t))
         log("PT|radio sent %s", pack(t):gsub("\t", ";"))
@@ -502,6 +548,13 @@ net.on("g.radio.s", function(_, data)
     applyPairs(t, mm, cm)
     local s2 = radioState()
     for _, k in ipairs({ "gs", "cr", "vol" }) do if t[k] then last[k] = s2[k] end end
+    if t.freq then
+        local f = tonumber(t.freq)
+        if f and f >= 88.0 and f <= 108.0 then
+            hostFreq = oddFreq(f)
+            applyFreqWidgets(false)
+        end
+    end
     if t.trk then
         hostTitle=(t.title and t.title~="") and t.title or nil
         hostArtist=t.artist
@@ -535,22 +588,52 @@ net.on("g.radio.s", function(_, data)
     end
 end)
 
-local hooked = false
+local hooked, freqHooked = false, false
 local function hookSkip()
-    if hooked then return end
-    local ok, err = pcall(RegisterHook, "/Game/Gameplay/Inventory/GenericItemProperties/Components/BP_RadioComponent.BP_RadioComponent_C:ChangeChannel", function(self, dir)
-        local okc, e = pcall(function()
-            if not isGuest() or playing then return end
-            local d = dir:get()
-            local owner = self:get():GetOwner()
-            local which = valid(owner) and owner:GetClass():GetFName():ToString():find("Stereo") and "gs" or "cr"
-            net.toHost("g.radio.i", pack({ skip = d .. "@" .. which }))
-            holdUntil = now() + 2 -- the host's next track is on its way: no pulling back to the old one meanwhile
-            log("PT|radio skip %d@%s sent", d, which)
+    if not hooked then
+        local ok, err = pcall(RegisterHook, "/Game/Gameplay/Inventory/GenericItemProperties/Components/BP_RadioComponent.BP_RadioComponent_C:ChangeChannel", function(self, dir)
+            local okc, e = pcall(function()
+                local d = dir:get()
+                if isHost() then
+                    hostFreq = stepFreq(hostFreq, d)
+                    applyFreqWidgets(false)
+                    return
+                end
+                if not isGuest() or playing then return end
+                local owner = self:get():GetOwner()
+                local which = valid(owner) and owner:GetClass():GetFName():ToString():find("Stereo") and "gs" or "cr"
+                net.toHost("g.radio.i", pack({ skip = d .. "@" .. which }))
+                holdUntil = now() + 2 -- the host's next track is on its way: no pulling back to the old one meanwhile
+                log("PT|radio skip %d@%s sent", d, which)
+            end)
+            if not okc then log("PT|error radio skip hook %s", tostring(e)) end
         end)
-        if not okc then log("PT|error radio skip hook %s", tostring(e)) end
-    end)
-    if ok then hooked = true else log("PT|error radio hook ChangeChannel %s", tostring(err)) end
+        if ok then hooked = true else log("PT|error radio hook ChangeChannel %s", tostring(err)) end
+    end
+    if not freqHooked then
+        local WIDGET = "/Game/UI/Inventory/ItemWidgets/HighlightWidget/UMG_HighlightRadioWidget.UMG_HighlightRadioWidget_C:"
+        local ok1 = pcall(RegisterHook, WIDGET .. "Construct", function(self)
+            local w = self:get()
+            trackWidget(w)
+            common.defer(0, function()
+                if not (hostFreq and valid(w)) then return end
+                pcall(function()
+                    w.targetChannel = hostFreq
+                    w.currentChannel = hostFreq
+                end)
+            end)
+        end)
+        local ok2 = pcall(RegisterHook, WIDGET .. "ChangeChannel", function(self)
+            local w = self:get()
+            trackWidget(w)
+            -- Both host and guest lock widget.targetChannel to authoritative hostFreq (host updates hostFreq in BP_RadioComponent:ChangeChannel)
+            common.defer(50, function()
+                if not (hostFreq and valid(w)) then return end
+                pcall(function() w.targetChannel = hostFreq end)
+            end)
+        end)
+        if ok1 and ok2 then freqHooked = true end
+    end
 end
 
 RegisterLoadMapPostHook(function()
@@ -604,6 +687,7 @@ local function tick()
         if not okf then log("PT|error radio follow %s", tostring(ef)) end
         local oke, ee = pcall(guestExterior)
         if not oke then log("PT|error radio exterior %s", tostring(ee)) end
+        pcall(applyFreqWidgets, false)
         local d = {}
         for k, v in pairs(s) do
             if last[k] == nil then last[k] = v elseif last[k] ~= v then d[k] = v; last[k] = v end
@@ -627,6 +711,7 @@ local function tick()
         return
     end
     if not isHost() then lastGuests, lastTrk = 0, nil; last = {}; return end
+    pcall(applyFreqWidgets, false)
     local n = #net.guests()
     local arrived = n > lastGuests
     lastGuests = n
@@ -660,7 +745,8 @@ local function tick()
     end
     local changed = false
     for kk, v in pairs(s) do if last[kk] ~= v then changed = true end end
-    if changed or (k and k ~= lastTrk and not lacking(k)) then sendState(s, mm); hbAt = now()
+    local freqChanged = hostFreq and (string.format("%.1f", hostFreq) ~= lastFreq)
+    if changed or freqChanged or (k and k ~= lastTrk and not lacking(k)) then sendState(s, mm); hbAt = now()
     elseif now() - hbAt > 5 then sendState(s, mm, false, true); hbAt = now() end
 end
 
