@@ -487,6 +487,48 @@ return function(ctx)
         return vec(seatLocal and seatLocal.X or 45, wantRight and 135 or -135, (seatLocal and seatLocal.Z or -12) + 75)
     end
 
+    local cachedExitIcon, cachedEnterIcon = nil, nil
+    local lastDoorHlSig = nil
+    -- Apply native Enter/Exit Car icons & localized action text (matching BP_CarPart_Door_Base:UpdateHighlight)
+    -- onto the passenger door (SLOT_FrontRightDoor) so it looks & feels identical to the driver door!
+    local function syncPassengerDoorHighlight(car, seatedLocal)
+        if not valid(car) then return end
+        local parts = doorParts(car)
+        local fr = parts.SLOT_FrontRightDoor
+        if not (valid(fr) and valid(fr.Highlight) and valid(fr.Highlight.ExtraData)) then return end
+        pcall(function()
+            local ed = fr.Highlight.ExtraData
+            local wantIcon
+            if seatedLocal then
+                if not valid(cachedExitIcon) then cachedExitIcon = StaticFindObject("/Game/UI/Textures/HUD/HUD-Exit-Car.HUD-Exit-Car") end
+                wantIcon = valid(cachedExitIcon) and cachedExitIcon or fr["Enter Door Action"]
+            else
+                wantIcon = fr["Enter Door Action"]
+                if not valid(wantIcon) then
+                    if not valid(cachedEnterIcon) then cachedEnterIcon = StaticFindObject("/Game/UI/Textures/HUD/HUD-Enter-Car.HUD-Enter-Car") end
+                    wantIcon = cachedEnterIcon
+                end
+            end
+            local curIcon = ed.ActionIcon
+            local iconMatch = valid(curIcon) and valid(wantIcon) and curIcon:GetAddress() == wantIcon:GetAddress()
+            local sig = tostring(fr:GetAddress()) .. ":" .. tostring(seatedLocal == true)
+            if iconMatch and lastDoorHlSig == sig then return end
+            lastDoorHlSig = sig
+            if valid(wantIcon) then ed.ActionIcon = wantIcon end
+            if not seatedLocal then
+                local fl = parts.SLOT_FrontLeftDoor
+                if valid(fl) and valid(fl.Highlight) and valid(fl.Highlight.ExtraData) and doorOpenAngle(fl) < 5 then
+                    -- Copy localized FText ("Сесть в машину" / "Enter Car") from driver door
+                    ed.ActionText = fl.Highlight.ExtraData.ActionText
+                end
+            end
+            local hm = common.first("BP_HighlightManager_C")
+            if valid(hm) and valid(hm.CurrentHighlight) and hm.CurrentHighlight:GetAddress() == fr.Highlight:GetAddress() then
+                hm["Refresh Highlight"](hm, fr.Highlight)
+            end
+        end)
+    end
+
     return {
         openAndWaitDoor = openAndWaitDoor,
         shutDoorAfter = shutDoorAfter,
@@ -502,5 +544,6 @@ return function(ctx)
         setDoorPawnCollision = setDoorPawnCollision,
         doorOpenAngle = doorOpenAngle,
         entryThreshold = entryThreshold,
+        syncPassengerDoorHighlight = syncPassengerDoorHighlight,
     }
 end

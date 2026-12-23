@@ -1,5 +1,5 @@
 -- Car motion interpolation fallback (Lua Hermite), host-timed motion ingestion,
--- and 33ms host car-motion broadcaster (binary C++ Frame Type 4 with text fallback).
+-- and 60 Hz adaptive host car-motion broadcaster (binary C++ Frame Type 4 with text fallback).
 -- Extracted from car.lua to keep car.lua modular and below Lua's 200-local limit.
 return function(ctx)
     local common, net, M, log = ctx.common, ctx.net, ctx.M, ctx.log
@@ -94,7 +94,7 @@ return function(ctx)
     end
 
     M.binLastAt, M.txtLastAt = 0, 0
-    LoopInGameThreadWithDelay(33, function()
+    LoopInGameThreadWithDelay(16, function()
         if common.netMode() ~= "listen" then return end
         local guests = net.guests()
         if #guests == 0 then return end
@@ -106,11 +106,12 @@ return function(ctx)
         end
         if not wantBin and not wantTxt then return end
         local nowT = os.clock()
-        -- Adaptive pacing under high RTT/jitter: 30 Hz on clean links, back off to 20 Hz when congested.
-        local binInterval = 0.030
+        -- Adaptive pacing: 60 Hz (16 ms) on clean links (~3.1 KB/s), stepping down to 30 Hz or 20 Hz under high RTT/jitter.
+        local binInterval = 0.015
         if wantBin and PTNative_TunnelRtt then
             local _, avg, jitter = PTNative_TunnelRtt()
-            if (avg or 0) > 150 or (jitter or 0) > 40 then binInterval = 0.048 end
+            if (avg or 0) > 160 or (jitter or 0) > 45 then binInterval = 0.048
+            elseif (avg or 0) > 100 or (jitter or 0) > 25 then binInterval = 0.030 end
         end
         local doBin = wantBin and (nowT - M.binLastAt >= binInterval)
         local txtInterval = getDriverGuest() and 0.030 or 0.048

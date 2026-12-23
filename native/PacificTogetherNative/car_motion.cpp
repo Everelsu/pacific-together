@@ -153,7 +153,7 @@ struct CarPose
 
 static constexpr size_t BUF_CAP = 64;
 static constexpr size_t GAP_CAP = 60;
-static constexpr double MIN_DELAY = 0.055;
+static constexpr double MIN_DELAY = 0.040;
 static constexpr double MAX_DELAY = 0.30;
 static constexpr double MAX_EXTRAP = 0.25;
 static constexpr double EXTRAP_TAU = 0.14;
@@ -900,6 +900,17 @@ int main()
     assert(turn_eng.ingest_wire(tr2, 10.05));
     CarPose tp_ext = turn_eng.sample(10.22); // extrapolating past 10.05
     assert(tp_ext.valid && tp_ext.yaw > 16.0 && tp_ext.yaw < 30.0);
+
+    // 9. At 60 Hz clean stream, target delay converges down to ~40-45 ms
+    CarMotionEngine hz60_eng;
+    hz60_eng.reset(world);
+    for (int i = 0; i < 20; ++i)
+    {
+        double t = 1.0 + i * (1.0 / 60.0);
+        auto p = hz60_eng.next_tx_packet(world, t, i * 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 600.0, 0.0, 0.0);
+        assert(hz60_eng.ingest_wire(p, 10.0 + t, 0.002));
+    }
+    assert(hz60_eng.target_delay_ms() >= 39.5 && hz60_eng.target_delay_ms() <= 46.0);
 
     std::cout << "PASS car_motion self-test: " << eng.stats_str() << "\n";
     return 0;

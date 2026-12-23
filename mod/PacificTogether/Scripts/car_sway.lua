@@ -1,4 +1,5 @@
--- Seated passenger native FirstPersonCamera view, regression sway spring, and experimental physical-car proxy.
+-- Dedicated native seat CameraComponents on BP_PlayerCarNew (PT_PassengerCam, PT_RearLeftCam) +
+-- driver FirstPersonCamera view, regression sway spring, and experimental physical-car proxy.
 -- Extracted from car.lua to keep car.lua modular and below Lua's 200-local limit.
 return function(ctx)
     local common, net, M, log = ctx.common, ctx.net, ctx.M, ctx.log
@@ -6,6 +7,55 @@ return function(ctx)
     local SPOTS, LOOK = ctx.SPOTS, ctx.LOOK
 
     local updatePassengerView, beginPassengerView, endPassengerView
+    local seatCams = {} -- carAddr -> { P = lease, R = lease }
+    local CAM_CLS = nil
+    local function camClass()
+        if not valid(CAM_CLS) then CAM_CLS = StaticFindObject("/Script/Engine.CameraComponent") end
+        return CAM_CLS
+    end
+
+    -- Spawn or reuse a dedicated native UCameraComponent attached to the exact same parent as car.FirstPersonCamera,
+    -- so the driver's FirstPersonCamera is never moved or disturbed when someone uses the passenger/rear seat!
+    local function getOrCreateSeatCam(car, seatKey, targetLoc, driverCam)
+        if seatKey == "D" then return driverCam, false end
+        local addr = car:GetAddress()
+        seatCams[addr] = seatCams[addr] or {}
+        local existing = seatCams[addr][seatKey] and common.resolve(seatCams[addr][seatKey]) or nil
+        if valid(existing) then
+            pcall(function()
+                existing:K2_SetRelativeLocation(targetLoc, false, {}, true)
+                existing:SetFieldOfView(driverCam.FieldOfView)
+            end)
+            return existing, true
+        end
+        local cls = camClass()
+        if not valid(cls) then return driverCam, false end
+        local ok, cam = pcall(function()
+            local xf = {
+                Rotation = { X = 0, Y = 0, Z = 0, W = 1 },
+                Translation = targetLoc,
+                Scale3D = { X = 1, Y = 1, Z = 1 },
+            }
+            local c = car:AddComponentByClass(cls, false, xf, false)
+            if not valid(c) then return nil end
+            local parent = driverCam:GetAttachParent()
+            if valid(parent) then
+                c:K2_AttachToComponent(parent, FName("None"), 0, 0, 0, false)
+            end
+            c:K2_SetRelativeLocation(targetLoc, false, {}, true)
+            c:K2_SetRelativeRotation({ Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true)
+            c:SetFieldOfView(driverCam.FieldOfView)
+            c.bUsePawnControlRotation = false
+            c:SetActive(false, false)
+            return c
+        end)
+        if ok and valid(cam) then
+            seatCams[addr][seatKey] = common.lease(cam)
+            log("PT|car created dedicated native %s seat camera", seatKey)
+            return cam, true
+        end
+        return driverCam, false
+    end
 
     updatePassengerView = function()
         local v = M.passengerView
@@ -40,18 +90,22 @@ return function(ctx)
                 Yaw = clamp(localLook.Yaw, minY, maxY),
                 Roll = 0,
             }
-            car.CameraControllerRotation_Target = target
-            -- BP_PlayerCarNew only ticks UpdateLaggedCarRotationForCamera when PlayerCarState == 1 (driver).
-            -- Drive FirstPersonCamera directly with native RInterpTo so passenger look works identically to the driver seat!
             local speed = (type(car.CameraControllerRotationSpeed) == "number" and car.CameraControllerRotationSpeed > 0)
                 and car.CameraControllerRotationSpeed or 18
             local cur = v.curRot or target
             local nextRot = kml():RInterpTo(cur, target, dt, speed)
             nextRot.Roll = 0
             v.curRot = nextRot
-            car.CameraControllerRotation_Current = nextRot
-            if valid(car.FirstPersonCamera) then
-                car.FirstPersonCamera:K2_SetRelativeRotation(nextRot, false, {}, false)
+            local activeCam = (v.cam and common.resolve(v.cam)) or car.FirstPersonCamera
+            if valid(activeCam) then
+                -- Keep FOV synced with user's car camera FOV setting
+                if v.dedicated and valid(car.FirstPersonCamera) then
+                    activeCam:SetFieldOfView(car.FirstPersonCamera.FieldOfView)
+                else
+                    car.CameraControllerRotation_Target = target
+                    car.CameraControllerRotation_Current = nextRot
+                end
+                activeCam:K2_SetRelativeRotation(nextRot, false, {}, false)
             end
         end)
         if not ok and not v.errLogged then
@@ -64,26 +118,50 @@ return function(ctx)
         if not LOOK or os.getenv("PT_MUTATE") == "nonativecam" then return end
         local pc = localPC()
         if not (pc and valid(char) and valid(car) and same(pc.Pawn, char)) then return end
-        local ok, camera = pcall(function() return car.FirstPersonCamera end)
-        if not (ok and valid(camera)) then return end
+        local ok, driverCam = pcall(function() return car.FirstPersonCamera end)
+        if not (ok and valid(driverCam)) then return end
         local existing = M.passengerView
-        local baseLoc = existing and existing.location or vec(camera.RelativeLocation.X, camera.RelativeLocation.Y, camera.RelativeLocation.Z)
+        local baseLoc = existing and existing.location or vec(driverCam.RelativeLocation.X, driverCam.RelativeLocation.Y, driverCam.RelativeLocation.Z)
         local base = toLocal(car, car.Socket_Camera:K2_GetComponentLocation())
         local off = seatOff or toLocal(car, char:K2_GetActorLocation())
-        local targetLoc
+        local seatKey, targetLoc
         if off.Y >= 0 then
-            -- Passenger seat (P): mirror driver camera across the car center line
+            seatKey = "P"
             targetLoc = vec(baseLoc.X, baseLoc.Y - 2 * base.Y, baseLoc.Z)
         elseif off.X <= 0 then
-            -- Rear-left seat (R): shift back behind the driver
+            seatKey = "R"
             targetLoc = vec(baseLoc.X + (SPOTS.R.X - SPOTS.D.X), baseLoc.Y, baseLoc.Z)
         else
-            -- Driver seat (D): exact native driver camera
+            seatKey = "D"
             targetLoc = vec(baseLoc.X, baseLoc.Y, baseLoc.Z)
         end
-        M.passengerView = { char = common.lease(char), car = common.lease(car), location = baseLoc, curRot = nil, lastT = os.clock(), lastCarYaw = car:K2_GetActorRotation().Yaw }
-        camera:K2_SetRelativeLocation(targetLoc, false, {}, true)
-        pcall(function() camera:SetActive(true, false) end)
+
+        -- Deactivate any previously active seat camera before switching
+        if existing and existing.cam then
+            local prevCam = common.resolve(existing.cam)
+            if valid(prevCam) and existing.dedicated then pcall(function() prevCam:SetActive(false, false) end) end
+        end
+
+        local activeCam, dedicated = getOrCreateSeatCam(car, seatKey, targetLoc, driverCam)
+        if dedicated then
+            pcall(function() driverCam:SetActive(false, false) end)
+            pcall(function() activeCam:SetActive(true, false) end)
+        else
+            driverCam:K2_SetRelativeLocation(targetLoc, false, {}, true)
+            pcall(function() driverCam:SetActive(true, false) end)
+        end
+
+        M.passengerView = {
+            char = common.lease(char),
+            car = common.lease(car),
+            cam = common.lease(activeCam),
+            dedicated = dedicated,
+            seatKey = seatKey,
+            location = baseLoc,
+            curRot = nil,
+            lastT = os.clock(),
+            lastCarYaw = car:K2_GetActorRotation().Yaw,
+        }
         if not existing then
             local carRot = car:K2_GetActorRotation()
             local lookWorld = pc.PlayerCameraManager:GetCameraRotation()
@@ -92,9 +170,11 @@ return function(ctx)
             pc:SetIgnoreLookInput(false)
             pc:SetControlRotation({ Pitch = lookWorld.Pitch, Yaw = lookWorld.Yaw, Roll = 0 })
             pcall(function()
-                car.CameraControllerRotation_Current = { Pitch = lookLocal.Pitch, Yaw = lookLocal.Yaw, Roll = 0 }
-                car["Car Actor Rotation Current"] = carRot
-                camera:K2_SetRelativeRotation({ Pitch = lookLocal.Pitch, Yaw = lookLocal.Yaw, Roll = 0 }, false, {}, true)
+                if not dedicated then
+                    car.CameraControllerRotation_Current = { Pitch = lookLocal.Pitch, Yaw = lookLocal.Yaw, Roll = 0 }
+                    car["Car Actor Rotation Current"] = carRot
+                end
+                activeCam:K2_SetRelativeRotation({ Pitch = lookLocal.Pitch, Yaw = lookLocal.Yaw, Roll = 0 }, false, {}, true)
             end)
             updatePassengerView()
             pc:SetViewTargetWithBlend(car, blend or 0.35, 4, 2, false)
@@ -114,9 +194,10 @@ return function(ctx)
             pc:SetControlRotation({ Pitch = look.Pitch, Yaw = look.Yaw, Roll = 0 })
         end
         if car then
-            -- Wait until the camera blend finishes before moving FirstPersonCamera back to the driver offset,
-            -- otherwise the camera snaps sideways mid-blend!
+            -- Wait until the camera blend finishes before deactivating the seat camera and restoring driver FirstPersonCamera
             local carLease = common.lease(car)
+            local camLease = v.cam
+            local dedicated = v.dedicated
             local loc = v.location
             local delayMs = math.floor((blend or 0.65) * 1000) + 50
             common.defer(delayMs, function()
@@ -124,16 +205,25 @@ return function(ctx)
                 local c = common.resolve(carLease)
                 if c then
                     pcall(function()
-                        local p = c.FirstPersonCamera.RelativeLocation
-                        c.FirstPersonCamera:K2_SetRelativeLocation(vec(loc.X, loc.Y, p.Z), false, {}, true)
-                        c.FirstPersonCamera:K2_SetRelativeRotation({ Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true)
+                        if dedicated then
+                            local sc = camLease and common.resolve(camLease)
+                            if valid(sc) then sc:SetActive(false, false) end
+                            if valid(c.FirstPersonCamera) then c.FirstPersonCamera:SetActive(true, false) end
+                        elseif valid(c.FirstPersonCamera) then
+                            local p = c.FirstPersonCamera.RelativeLocation
+                            c.FirstPersonCamera:K2_SetRelativeLocation(vec(loc.X, loc.Y, p.Z), false, {}, true)
+                            c.FirstPersonCamera:K2_SetRelativeRotation({ Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true)
+                        end
                     end)
                 end
             end)
         end
     end
 
-    RegisterLoadMapPreHook(function() M.passengerView = nil end)
+    RegisterLoadMapPreHook(function()
+        M.passengerView = nil
+        seatCams = {}
+    end)
 
     -- Passenger head sway (regression control under PT_MUTATE=oldpassengersway)
     local SWAY = os.getenv("PT_MUTATE") == "oldpassengersway"

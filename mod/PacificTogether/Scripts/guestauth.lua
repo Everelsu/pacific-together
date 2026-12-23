@@ -190,10 +190,12 @@ LoopInGameThreadWithDelay(16, function()
             if os.getenv("PT_MUTATE") ~= "guestauthdoors" then doorsAt = 0; doorsPhysical(c) end
             if os.getenv("PT_MUTATE") ~= "guestauthbodies" then pcall(ignoreOthers, c, me, true) end
             car.unfollow(c, m and m.v, true)
+            if PTNative_WheelMotionReset then PTNative_WheelMotionReset(net.worldToken() or "") end
             log("PT|guestauth guest simulates the car it drives")
         elseif not want and ga.mine then
             ga.mine, ga.axis = false, nil
             ga.reset()
+            if PTNative_WheelMotionReset then PTNative_WheelMotionReset(net.worldToken() or "") end
             if c then car.follow(c) end
             log("PT|guestauth guest left the wheel: following the host's car again")
         end
@@ -223,8 +225,8 @@ LoopInGameThreadWithDelay(16, function()
     end)
     if not ok then log("PT|error guestauth guest %s", tostring(err)) end
 end)
-local othersAt, gaRpcAt = 0, 0
-LoopInGameThreadWithDelay(33, function()
+local othersAt, gaRpcAt, gaBinAt = 0, 0, 0
+LoopInGameThreadWithDelay(16, function()
     if not ga.mine or common.netMode() ~= "client" then
         if next(ignored) then pcall(ignoreOthers, nil, nil, false) end
         return
@@ -252,11 +254,22 @@ LoopInGameThreadWithDelay(33, function()
         log("PT|guestauth guest car steady: streaming to the host")
     end
     local nowT = os.clock()
-    local binSent = PTNative_CarMotionSend and net.hostSupports("car-motion-bin")
-        and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobincarmotion"
-        and PTNative_CarMotionSend(net.worldToken(), p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll, v.X, v.Y, v.Z)
-    -- When binary datagrams carry the 30 Hz pose stream, keep a lightweight 4 Hz RPC heartbeat for seat ownership & fallback.
-    if not binSent or nowT - gaRpcAt >= 0.25 then
+    local binInterval = 0.015
+    if PTNative_TunnelRtt then
+        local _, avg, jitter = PTNative_TunnelRtt()
+        if (avg or 0) > 160 or (jitter or 0) > 45 then binInterval = 0.048
+        elseif (avg or 0) > 100 or (jitter or 0) > 25 then binInterval = 0.030 end
+    end
+    local binSent = false
+    if nowT - gaBinAt >= binInterval then
+        binSent = PTNative_CarMotionSend and net.hostSupports("car-motion-bin")
+            and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobincarmotion"
+            and PTNative_CarMotionSend(net.worldToken(), p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll, v.X, v.Y, v.Z)
+        if binSent then gaBinAt = nowT end
+    end
+    -- When binary datagrams carry the 60 Hz pose stream, keep a lightweight 4 Hz RPC heartbeat for seat ownership & fallback.
+    if (not PTNative_CarMotionSend or not net.hostSupports("car-motion-bin")) and nowT - gaRpcAt >= 0.033
+        or nowT - gaRpcAt >= 0.25 then
         gaRpcAt = nowT
         local qpcT = PTNative_QpcNow and PTNative_QpcNow() or nowT
         net.toHost("g.guestauth.car", string.format("%s|%.6f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", net.worldToken(), qpcT,
@@ -277,6 +290,7 @@ net.on("g.guestauth.car", function(pc, data)
     local binAge = PTNative_CarMotionLastRx and (PTNative_CarMotionLastRx()) or nil
     local skipNative = ga.host and binAge ~= nil and binAge < 0.25
     if not ga.take(data, skipNative) and not skipNative then return end
+    if not ga.host and PTNative_WheelMotionReset then PTNative_WheelMotionReset(net.worldToken() or "") end
     ga.host, ga.at, ga.pc = true, os.clock(), pc:GetAddress() -- host: the follower reads the guest's samples
     car.follow(c)
 end)
@@ -299,6 +313,7 @@ LoopInGameThreadWithDelay(16, function()
         local hv = (binAge and binAge < TIMEOUT) and { X = bvx, Y = bvy, Z = bvz } or (s and s.v)
         ga.host, ga.pc = false, nil
         ga.reset()
+        if PTNative_WheelMotionReset then PTNative_WheelMotionReset(net.worldToken() or "") end
         if c then car.unfollow(c, hv) end
         log("PT|guestauth host simulates the car again (%s) v=%s", why, hv and string.format("%.0f,%.0f,%.0f", hv.X, hv.Y, hv.Z) or "-")
     end)

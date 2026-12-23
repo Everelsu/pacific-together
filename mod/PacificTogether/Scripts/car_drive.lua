@@ -268,19 +268,33 @@ return function(ctx)
         end
     end)
 
-    -- Steering wheel visual mirror (g.car.wheel)
+    -- Bidirectional steering wheel visual mirror (g.car.wheel): simulator -> follower (host <-> guest during guestauth)
     local wheelSent = 0
-    LoopInGameThreadWithDelay(50, function()
-        if common.netMode() ~= "listen" or #net.guests() == 0 then return end
-        local car = theCar(true)
+    LoopInGameThreadWithDelay(33, function()
+        local mode = common.netMode()
+        local isHostSim = (mode == "listen" and not M.ga.host and #net.guests() > 0)
+        local isGuestSim = (mode == "client" and M.ga.mine)
+        if not isHostSim and not isGuestSim then return end
+        local car = theCar(isHostSim)
         local ok, v = pcall(function() return car and car.SteeringWheelRotationTarget end)
         if not (ok and v) or math.abs(v - wheelSent) < 0.01 then return end
         wheelSent = v
-        net.toGuests("g.car.wheel", string.format("%.3f", v))
+        local s = string.format("%.3f", v)
+        if isHostSim then net.toGuests("g.car.wheel", s) else net.toHost("g.car.wheel", s) end
     end)
-    net.on("g.car.wheel", function(_, data)
-        if common.netMode() ~= "client" or os.getenv("PT_MUTATE") == "nowheelmirror" or M.ga.mine then return end
-        local v, car = tonumber(data), theCar(false)
-        if v and math.abs(v) <= 3 and car then pcall(function() car.SteeringWheelRotationTarget = v end) end
+    net.on("g.car.wheel", function(pc, data)
+        if os.getenv("PT_MUTATE") == "nowheelmirror" then return end
+        local mode = common.netMode()
+        local receiving = (mode == "client" and not M.ga.mine) or (mode == "listen" and M.ga.host)
+        if not receiving then return end
+        local v, car = tonumber(data), theCar(mode == "listen")
+        if v and math.abs(v) <= 3 and car then
+            pcall(function() car.SteeringWheelRotationTarget = v end)
+            if mode == "listen" and M.ga.host then
+                for _, gpc in ipairs(net.guests()) do
+                    if not same(gpc, pc) then net.toGuest(gpc, "g.car.wheel", data) end
+                end
+            end
+        end
     end)
 end

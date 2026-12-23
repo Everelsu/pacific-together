@@ -111,7 +111,7 @@ class WheelMotionEngine
 {
   public:
     static constexpr size_t CAP = 32;
-    static constexpr double MIN_DELAY = 0.06;
+    static constexpr double MIN_DELAY = 0.045;
     static constexpr double MAX_DELAY = 0.25;
     static constexpr double MAX_EXTRAP = 0.25;
 
@@ -834,7 +834,6 @@ auto motion_bin_register(const Lua& lua) -> void
         return 1;
     });
     lua.register_function("PTNative_WheelMotionSample", [](const Lua& l) -> int {
-        transport_pump_now();
         WheelPoseOut out{};
         {
             std::lock_guard lock(g_mb_mx);

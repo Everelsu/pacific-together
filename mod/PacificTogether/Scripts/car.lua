@@ -442,6 +442,7 @@ local function hostTick()
     local car, cm = theCar(true), carManager()
     if not car or not cm then return end
     protectCarDoors(car)
+    if boarding then boarding.syncPassengerDoorHighlight(car, hostRiding) end
     local prevHcs = M.prevHostCarState or 0
     local curHcs = M.hs(cm)
     M.prevHostCarState = curHcs
@@ -1295,6 +1296,7 @@ local function follow(car)
             if last and t - delay > last.tm + 0.3 then settled = true end
         end)
         if not ok then log("PT|error car follow %s", tostring(err)) end
+        pcall(wheels.step, car)
         local okc,errc=pcall(cosmetics.render);if not okc then log("PT|error cosmetic render %s",tostring(errc))end
         if not M.passengerView then
             local oks, errs = pcall(sway, car, os.clock())
@@ -2184,6 +2186,7 @@ local function guestTick()
     if valid(me) then
         softenCarInteraction(me, car)
         protectCarDoors(car)
+        if boarding then boarding.syncPassengerDoorHighlight(car, riding ~= nil) end
         -- our own enter and exit must not run locally; they are the host's job (a local exit crashed AC_CarAudio's tick, 2026-10-23)
         if PTNative_Mute then PTNative_Mute(me:GetAddress(), "CommandEnterCar|Exit Car") end
         if same(me:GetAttachParentActor(), car) then

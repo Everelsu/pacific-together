@@ -15,3 +15,4 @@ mod/PacificTogether/performance.txt
 mod/PacificTogether/run-*.log
 mod/PacificTogether/runs.txt
 mod/PacificTogether/player_id.txt
+/.codex

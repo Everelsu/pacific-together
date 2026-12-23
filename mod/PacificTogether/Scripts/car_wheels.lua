@@ -1,5 +1,6 @@
 -- Wheel phase, steering and suspension replication (binary C++ Frame Type 5 with text fallback).
--- Extracted from car.lua to keep car.lua modular and below Lua's 200-local limit.
+-- Bidirectional: whoever currently simulates the car (host normally, guest during guestauth) broadcasts at 30 Hz,
+-- and the follower applies wheel poses strictly inside BP_PlayerCarNew:ReceiveTick right after car pose interpolation.
 local wheelMotion = require("wheelmotion")
 
 return function(ctx)
@@ -8,6 +9,7 @@ return function(ctx)
 
     local wheelCar, wheelMeshes, wheelBodies, wheelBuffer = nil, {}, {}, {}
     local wheelLast, wheelSentAt, wheelHostKey, wheelCarLease = nil, 0, nil, nil
+    local wheelTickAt = 0
     local WHEEL_NAMES = { "FrontLeftWheel", "FrontRightWheel", "RearLeftWheel", "RearRightWheel" }
 
     local function wheelMeshesOf(car)
@@ -26,16 +28,18 @@ return function(ctx)
     end
 
     RegisterLoadMapPreHook(function()
-        wheelCar, wheelMeshes, wheelBodies, wheelBuffer, wheelHostKey = nil, {}, {}, {}, nil
+        wheelCar, wheelMeshes, wheelBodies, wheelBuffer, wheelHostKey, wheelTickAt = nil, {}, {}, {}, nil, 0
     end)
 
     net.on("g.motion.wheels", function(_, data)
-        if common.netMode() ~= "client" then return end
-        local car = theCar(false)
+        local mode = common.netMode()
+        local receiving = (mode == "client" and not M.ga.mine) or (mode == "listen" and M.ga.host)
+        if not receiving then return end
+        local car = theCar(mode == "listen")
         if not car then return end
         wheelMeshesOf(car)
         local key, timestamp, rows = data:match("^([%w_]+)|([^\n]+)\n(.*)$")
-        if not wheelHostKey or key ~= wheelHostKey then return end
+        if mode == "client" and (not wheelHostKey or key ~= wheelHostKey) then return end
         timestamp = tonumber(timestamp)
         if not timestamp or timestamp ~= timestamp or math.abs(timestamp) > 1e12 then return end
         local snapshot = { t = timestamp, at = os.clock(), wheels = {} }
@@ -51,18 +55,34 @@ return function(ctx)
         end
         if not (snapshot.wheels[1] and snapshot.wheels[2] and snapshot.wheels[3] and snapshot.wheels[4]) then return end
         wheelMotion.push(wheelBuffer, snapshot)
+        -- Host relaying guest-driver wheels to any other passengers in 3-4P
+        if mode == "listen" and M.ga.host then
+            for _, pc in ipairs(net.guests()) do
+                if not net.peerHasBinMotion(pc, "wheel-motion-bin") then
+                    net.toGuest(pc, "g.motion.wheels", data)
+                end
+            end
+        end
     end)
 
-    LoopInGameThreadWithDelay(50, function()
-        if common.netMode() ~= "listen" then return end
-        local guests = net.guests()
-        if #guests == 0 then return end
-        local car = theCar(true)
+    -- 30 Hz bidirectional broadcaster: host sends normally; guest sends while simulating (M.ga.mine).
+    LoopInGameThreadWithDelay(33, function()
+        local mode = common.netMode()
+        local isHostSim = (mode == "listen" and not M.ga.host)
+        local isGuestSim = (mode == "client" and M.ga.mine)
+        if not isHostSim and not isGuestSim then return end
+        local guests = isHostSim and net.guests() or nil
+        if isHostSim and #guests == 0 then return end
+        local car = theCar(isHostSim)
         if not car then return end
         local wantBin, wantTxt = false, false
         local allowBin = PTNative_WheelMotionSend ~= nil and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
-        for _, pc in ipairs(guests) do
-            if allowBin and net.peerHasBinMotion(pc, "wheel-motion-bin") then wantBin = true else wantTxt = true end
+        if isHostSim then
+            for _, pc in ipairs(guests) do
+                if allowBin and net.peerHasBinMotion(pc, "wheel-motion-bin") then wantBin = true else wantTxt = true end
+            end
+        else
+            if allowBin and net.hostSupports("wheel-motion-bin") then wantBin = true else wantTxt = true end
         end
         local ct, vals, lines = car:GetTransform(), {}, {}
         for i, mesh in ipairs(wheelMeshesOf(car)) do
@@ -97,21 +117,30 @@ return function(ctx)
             local rows = table.concat(lines, "\n")
             if rows ~= wheelLast or os.clock() - wheelSentAt > 1 then
                 local data = string.format("%s|%.6f\n%s", car:GetFName():ToString(), os.clock(), rows)
-                for _, pc in ipairs(guests) do
-                    if not binSent or not net.peerHasBinMotion(pc, "wheel-motion-bin") then net.toGuest(pc, "g.motion.wheels", data) end
+                if isHostSim then
+                    for _, pc in ipairs(guests) do
+                        if not binSent or not net.peerHasBinMotion(pc, "wheel-motion-bin") then net.toGuest(pc, "g.motion.wheels", data) end
+                    end
+                else
+                    net.toHost("g.motion.wheels", data)
                 end
                 wheelLast, wheelSentAt = rows, os.clock()
             end
         end
     end)
 
-    LoopInGameThreadWithDelay(16, function()
-        if common.netMode() ~= "client" then return end
-        if M.physicalProxyActive() or M.ga.mine then return end
-        local car = valid(wheelCar) and wheelCar or theCar(false)
+    -- Apply sampled wheel poses in the same frame right after the car chassis transform is applied (ReceiveTick).
+    local function stepWheels(car)
+        local mode = common.netMode()
+        local isFollowing = (mode == "client" and not M.physicalProxyActive() and not M.ga.mine)
+            or (mode == "listen" and M.ga.host)
+        if not isFollowing then return end
+        car = valid(car) and car or (valid(wheelCar) and wheelCar or theCar(mode == "listen"))
         if not valid(car) then return end
+        wheelTickAt = os.clock()
         wheelMeshesOf(car)
-        if PTNative_WheelMotionSample and net.hostSupports("wheel-motion-bin") then
+        local useBin = PTNative_WheelMotionSample ~= nil and (mode == "listen" or net.hostSupports("wheel-motion-bin"))
+        if useBin then
             local w = { PTNative_WheelMotionSample() }
             if w[1] then
                 local ct = car:GetTransform()
@@ -137,7 +166,7 @@ return function(ctx)
         end
         local a, b, u, extrapolate = wheelMotion.sample(wheelBuffer, os.clock())
         if not a then return end
-        local ct = wheelCar:GetTransform()
+        local ct = car:GetTransform()
         local fa, fb, spin, S = 0, 0, 0, wheelBuffer.parked or {}
         for i, target in pairs(b.wheels) do
             local f = a.wheels[i] or target
@@ -161,9 +190,16 @@ return function(ctx)
                 mesh:K2_SetWorldRotation(kml():TransformRotation(ct, kml():ComposeRotators(rolling, steering)), false, {}, true)
             end
         end
+    end
+
+    -- Fallback timer only when car ReceiveTick hasn't driven stepWheels recently (matches car.lua's followLoop pattern).
+    LoopInGameThreadWithDelay(16, function()
+        if os.clock() - wheelTickAt <= 0.2 then return end
+        pcall(stepWheels)
     end)
 
     return {
+        step = stepWheels,
         setHostKey = function(k)
             if k and k ~= wheelHostKey then wheelHostKey, wheelBuffer = k, {} end
         end,
