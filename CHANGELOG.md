@@ -5,29 +5,70 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ## [Unreleased]
 
+### Fixed
+
+- Sanitize repeated guest handshakes before the game writes the display name. Repair stale guest camera and movement state after spawning into a zone.
+- Mirror visible quest markers on the garage map when the host board has rendered them.
+- Copy checkpoint lamp colors from the host without triggering a level transition.
+- Restore solid doors and hood and let nearby players push hinged doors on the host without pushing the whole chassis.
+
+- Car simulation stays on the host by default. Seated guests can drive while the host occupies the passenger seat, and delayed gearbox snapshots no longer undo a shift.
+- Passengers retain their seat through pose corrections. Remote seated bodies use the whole cabin transform, including pitch and roll.
+- Recheck the guest handshake if its pawn has not arrived after a map change. Restore the host's driver seat after a garage return.
+- Refresh the garage route planner when a guest opens it, retry early snapshots, and sync scanner charges from the host.
+- Mirror the garage first-aid cabinet animation between players while treatment stays with the player using it.
+- Use the actual plant impact when available. Replay one break per instance on join and discard pending breaks from the previous map.
+- Refresh stopped wheel meshes as soon as the incoming wheel pose changes.
+- Suppress false fall impacts while a guest walks on the stationary shared car.
+- Keep audio interpolation separate from vehicle control. Spread zone hazard checks across frames.
+
+## [0.9.7-dev-c077e32] - 2026-12-24
+
+Network protocol **11**: requires matching mod version and `PT_Coop_P.pak` installed in `PenDriverPro\Content\Paks\~mods` on both host and guests.
+
 ### Added
 
-- Native C++ binary car motion lane (57-byte unreliable tunnel frame type 4) with C++ Hermite interpolation, adaptive jitter-buffer delay (60–250 ms), RTT jitter tracking (`PTNative_TunnelRtt`), and adaptive 30 Hz / 20 Hz send pacing (`car-motion-bin`), including bidirectional guest-driven streaming (`guestauth.lua`).
-- Native C++ binary wheel & suspension lane (frame type 5, 144 bytes, `wheel-motion-bin`), batched cosmetics & antenna lane (frame type 6, 113 bytes for all 4 bodies, `cosmetic-motion-bin`), universal entity motion interpolator (frame type 7, `entity-motion-bin` for moving anomalies and thrown/falling items in `loot.lua`), and batched car doors/hood/trunk lane (frame type 8, 161 bytes, `door-motion-bin`).
-- Dedicated 2 ms background C++ network pump thread in `transport.cpp` for accurate QPC arrival timestamps and uninterrupted keepalive/RTT probes during map loads.
-- Native Wwise `AK::SoundEngine` query & seek (`wwise.cpp`: `PTNative_AkPlaying`, `PTNative_AkPos`, `PTNative_AkSeek`) for millisecond-accurate built-in radio track synchronization in `radio.lua`.
-- Direct-IP unreliable UDP sideband (`Link::Direct` in `transport.cpp`, negotiated `direct-udp` in `net.lua`): multiplexes all binary motion frames (car, wheels, cosmetics/antenna, entities, doors) and 1 Hz RTT/jitter probes onto the game's existing UDP socket with an 8-byte magic header (no extra ports to forward), eliminating reliable-channel head-of-line blocking on direct IP connections.
-- In-game session management in the **F9** menu (`[9] Session`): view role, transport/Steam lobby, tunnel ping/jitter, connected guests, kick a guest cleanly, and close/reopen the session to new joins (`session.lua`, `steam.lua`, `rescue.lua`, scenario `sessionctl`).
-- Native Steam DLC query (`steam.cpp`: `PTNative_SteamDlcs` via optional `ISteamApps`) and optional `dlc=` handshake field in `session.lua`, warning the host on join when installed DLCs differ.
-- Expanded guest tutorial task reporting in `story.lua` to cover `BPMT_PlayerInCar_C`, `BPMT_HasLogEntryBeenScanned_C`, `BPMT_CraftedItem_C`, and `BPMT_CarPartInstalled_C`.
+- **Native `.pak` passenger & seating overhaul (`PT_Coop_P.pak`, `tools/pak-patch/build_coop_pak.py`):**
+  - Full native entry, exit, interior camera, door highlight, and hold-open/close support on both front doors (`SLOT_FrontLeftDoor` and `SLOT_FrontRightDoor`), including doorless entry with the translucent ghost-door outline (`bInteractableWhenEmpty`).
+  - Unfolded passenger seat with relocated ARC device and map screen baked directly into the cabin assets.
+  - Native passenger-seat input guards blocking throttle, steering, handbrake, and car abilities while seated on the passenger side.
+  - Native `CharMoveComp.bEnablePhysicsInteraction = false` so players on foot no longer shove the simulating car chassis around.
+- **Interactive cabin & radio polish (`car.lua`, `car_cosmetics.lua`, `radio.lua`):**
+  - Two-way interior dome light sync (`SetCarTopLightVariable` + idempotent `TopLightUpdate(true)`), usable from inside the cabin or beside an open door.
+  - Two-way bobblehead poke sync (`g.car.bobble`): guests can poke the dashboard bobblehead to apply a real physics impulse and sound on the host (streamed back at 20 Hz), and host pokes play the click sound on guests.
+  - Real-time smooth animations for the ignition key (`TL_KeyTurnStart`, jiggle, starter rev, early-release cancel) and gear shifter (`TL_GearBox` + shift sounds) during the interaction instead of snapping after completion.
+  - Exact FM radio frequency dial sync (`UMG_HighlightRadioWidget`) so host and guests always see the same station frequency (e.g. `98.7` on both sides) with smooth dial interpolation on channel changes.
+- **Co-op gameplay & character systems:**
+  - Downed/revive system (`health.lua`, `heal.lua`), car quirks sync (`quirks.lua`), survivor gestures & driver hands on the steering wheel (`gestures.lua`, `survivor.lua`), route state & teleport FX sync, dashboard screens sync, and localization support (`lang.lua`).
+  - In-game session management in the **F9** menu (`[9] Session`): view role, transport/Steam lobby, tunnel ping/jitter, connected guests, kick a guest cleanly, and close/reopen the session to new joins (`session.lua`, `steam.lua`, `rescue.lua`, scenario `sessionctl`).
+  - Native Steam DLC query (`steam.cpp`: `PTNative_SteamDlcs` via optional `ISteamApps`) and optional `dlc=` handshake field in `session.lua`, warning the host on join when installed DLCs differ.
+  - Expanded guest tutorial task reporting in `story.lua` to cover `BPMT_PlayerInCar_C`, `BPMT_HasLogEntryBeenScanned_C`, `BPMT_CraftedItem_C`, and `BPMT_CarPartInstalled_C`.
+- **Native C++ transport & motion lanes:**
+  - Binary unreliable motion lanes: car (`car-motion-bin`, frame 4, 57 B), wheels & suspension (`wheel-motion-bin`, frame 5, 144 B), batched cosmetics & antenna (`cosmetic-motion-bin`, frame 6, 113 B), universal entities & loose items (`entity-motion-bin`, frame 7), and batched doors/hood/trunk (`door-motion-bin`, frame 8, 161 B).
+  - Dedicated 2 ms background C++ network pump thread (`transport.cpp`), hybrid Steam + Direct-IP UDP sideband (`direct-udp`), C++ pre-hook blocklist, O(1) actor index (`objindex.cpp`), and native Wwise `AK::SoundEngine` query & seek (`wwise.cpp`) for ~350 ms built-in radio track sync.
+- **Packaging, tooling & tests:**
+  - `package.ps1` and `install.ps1` now bundle, verify, install, and uninstall `PT_Coop_P.pak` alongside UE4SS and the native DLL; added `-UE4SSDir` and `-AllowDirty` flags to `package.ps1` for local packaging.
+  - Manual GitHub Actions release workflow (`.github/workflows/release.yml`, `workflow_dispatch` only), local garage quick-launch (`tools/play-garage.cmd`), and automated native-seat & dashboard co-op test scenario (`test/PacificTogetherTest/Scripts/scenarios/nativeseats.lua`).
+
+### Changed
+
+- Removed ~1,800 lines of legacy Lua seating/camera workarounds (`car_hostpass.lua`, `car_boarding.lua`, `car_sway.lua`, `navigator.lua`, `passenger.lua`) in favor of `PT_Coop_P.pak` native seating.
+- Refactored `car.lua` into focused submodules: `car_wheels.lua`, `car_cosmetics.lua`, `car_doors.lua`, `car_drive.lua`, and `car_motion_lua.lua`.
 
 ### Fixed
 
-- Fixed `car.lua` host tick throwing `attempt to index a boolean value` every 250 ms after a guest disconnects or is kicked (`valid(o)` now rejects booleans).
-- Upgraded `CarMotionEngine` (`car_motion.cpp`) and `WheelMotionEngine` (`motion_bin.cpp`): passed real `rtt_jitter` into binary packet ingestion, switched to an asymmetric min-filter clock PLL with immediate >0.5 s pause/hitch re-anchoring, FPS-independent fast-attack/slow-release jitter buffer, anti-overshoot clamped Hermite splines, teleport snap protection, damped extrapolation, and smooth 85 ms error-decay recovery.
-- Unified car motion timestamps onto native QPC (`PTNative_QpcNow`) across binary, text fallback, and `guestauth.lua`, stopped the 4 Hz `g.guestauth.car` RPC heartbeat from polluting active 30 Hz binary streams, and forwarded the guest driver's real velocity when the host relays to 3rd/4th players (`car.lua`).
-- Fixed guest death-latch edge case in `health.lua`: a healing item jump (`>= 1.5` in one tick) inside the 8 s arrival grace now clears the lethal latch without breaking passive-regen death detection.
-- Suppressed `NextInterstitialTimer` on guests in `radio.lua` alongside the interstitial counters so local radio dialogues do not desync playback.
-- Hardened `perf.lua` against streaming/map-unload crashes by clearing cached `SceneCaptureComponent2D` references on `RegisterLoadMapPreHook` and rejecting `Unreachable`/`AsyncLoading` objects.
-
-- Unreliable motion datagrams now broadcast to all mapped peers (fixing 3–4 player lobbies where `g_key_to_fake.size() != 1` previously dropped datagrams).
-- Lit flares and the crude flashlight show their light and burning effects to the other player, including after being dropped and when they burn out.
-- The guest's car antenna follows the host's cosmetic physics instead of drifting away from the car.
+- **Seating & exit stability:**
+  - Enforced occupied-seat locking (`g.car.occ`, `g.car.seatAck`, and side-aware `CommandEnterCar` muting) so two players cannot sit in the same seat.
+  - Fixed car flipping on guest exit (host now detaches and moves the guest outside the chassis before re-enabling collision), guest hovering mid-air on exit (lowered park Z and accept `Walking`/`Falling` landing modes), and exit-door `FadeToBlack` lockups.
+  - Fixed bolted side fenders/panels falling off when a guest takes the driver's seat (`guestauth.lua` now restricts `BP_Panel_Base_C` physics wake to `SLOT_Hood` only).
+  - Fixed dashboard wiper/headlight toggles being reverted by delayed host snapshots, inverted gearbox animation direction, ignition turning back on when switched off, and dome light flickering.
+- **Motion, networking & stability:**
+  - Fixed `car.lua` host tick throwing `attempt to index a boolean value` every 250 ms after a guest disconnects or is kicked (`valid(o)` now rejects booleans).
+  - Upgraded `CarMotionEngine` (`car_motion.cpp`) and `WheelMotionEngine` (`motion_bin.cpp`): real `rtt_jitter` ingestion, asymmetric min-filter clock PLL with >0.5 s pause/hitch re-anchoring, FPS-independent fast-attack/slow-release jitter buffer, anti-overshoot clamped Hermite splines, teleport snap protection, damped extrapolation, and smooth 85 ms error-decay recovery.
+  - Unified car motion timestamps onto native QPC (`PTNative_QpcNow`), stopped the 4 Hz `g.guestauth.car` RPC heartbeat from polluting active 30 Hz binary streams, and forwarded the guest driver's real velocity when relaying to 3rd/4th players.
+  - Unreliable motion datagrams now broadcast to all mapped peers (fixing 3–4 player lobbies where `g_key_to_fake.size() != 1` previously dropped datagrams).
+  - Fixed guest death-latch edge case in `health.lua`, suppressed `NextInterstitialTimer` on guests in `radio.lua`, and hardened `perf.lua` against streaming/map-unload crashes.
+  - Lit flares and the crude flashlight show their light and burning effects to the other player, including after being dropped and when they burn out; the guest's car antenna follows the host's cosmetic physics instead of drifting away.
 
 ## [0.9.7] - 2026-11-20 (preview, not yet hand-tested)
 

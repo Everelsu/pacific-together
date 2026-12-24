@@ -30,7 +30,7 @@ local function isCrash(a,which)
     local c=StaticFindObject('/Game/Gameplay/Destruction/Base/BP_Crash_'..which..'_Base.BP_Crash_'..which..'_Base_C')
     return live(c)and a:IsA(c)
 end
-local function publish(a)
+local function publish(a, impulse)
     if common.netMode()~="listen" or os.getenv("PT_MUTATE")=="nofoliage" or not inWorld(a) then return end
     local cls=StaticFindObject('/Game/Gameplay/Destruction/Base/BP_Crash_Complex_Foliage_Base.BP_Crash_Complex_Foliage_Base_C')
     -- Signs, barrels, fences, floating rocks: same swap-in mechanism as foliage, so same mesh+position identity.
@@ -44,8 +44,14 @@ local function publish(a)
     common.log('PT|foliage break %s %.1f %.1f %.1f',kind,p.X,p.Y,p.Z)
     if kind=="F"then -- 0.9.2 guests get the plain row; newer ones the crash row with the car's velocity (impulse for the fall)
         local cm=FindFirstOf("BP_CarManager_C");local v={X=0,Y=0,Z=0}
-        if live(cm)and live(cm.NewCarActor)then local ok,r=pcall(function()return cm.NewCarActor:GetVelocity()end);if ok and r then v=r end end
-        local crow=string.format("%s|F|%.0f|%.0f|%.0f",row,v.X,v.Y,v.Z);crashRows[row]=crow
+        if impulse then
+            -- Existing peers decode F vectors as impulse / 1000.
+            v={X=impulse.X/1000,Y=impulse.Y/1000,Z=impulse.Z/1000}
+        elseif live(cm)and live(cm.NewCarActor)then
+            local ok,r=pcall(function()return cm.NewCarActor:GetVelocity()end)
+            if ok and r then v=r end
+        end
+        local crow=string.format("%s|F|%.3f|%.3f|%.3f",row,v.X,v.Y,v.Z);crashRows[row]=crow
         for _,pc in ipairs(net.guests())do if net.peerSupports(pc,"foliage")then
             if net.peerSupports(pc,"foliage-impulse")then net.toGuest(pc,"g.foliage.crash",crow)else net.toGuest(pc,"g.foliage.break",row)end
         end end
@@ -74,7 +80,7 @@ local function swapInstance(c,idx,xf)
             Initialized_13_A81C055B4B2DB6E0D27C5292D399C857=false})
     end))
 end
-local hooked=false
+local hooked, hookedFoliage=false,false
 local polled={} -- broken foliage actors the host poll already published (address)
 RegisterLoadMapPreHook(function() polled={} end)
 RegisterLoadMapPreHook(function() records,pending,seen,work,admitted,crashRows={},{},{},nil,{},{} end)
@@ -99,9 +105,30 @@ LoopInGameThreadWithDelay(250,function()
     if common.netMode()~="listen" or os.getenv("PT_MUTATE")=="nofoliage" then return end
     if not hooked and os.getenv('PT_MUTATE')~='nofoliageedge' then
         -- A swapped actor can disappear between polls; its saved instance transform survives the break.
-        hooked=pcall(RegisterHook,"/Game/Gameplay/Destruction/Base/BP_Crash_Base.BP_Crash_Base_C:PostBreakLogic",function(self)publish(self:get())end)
+        hooked=pcall(RegisterHook,"/Game/Gameplay/Destruction/Base/BP_Crash_Base.BP_Crash_Base_C:PostBreakLogic",function(self)
+            local actor=self:get()
+            local cls=StaticFindObject("/Game/Gameplay/Destruction/Base/BP_Crash_Complex_Foliage_Base.BP_Crash_Complex_Foliage_Base_C")
+            if hookedFoliage and live(actor) and live(cls) and actor:IsA(cls) then
+                local lease=common.lease(actor)
+                common.defer(20,function()
+                    local plant=common.resolve(lease)
+                    if plant then publish(plant) end
+                end)
+            else
+                publish(actor)
+            end
+        end)
     end
     local guests=net.guests()
+    if not hookedFoliage and os.getenv("PT_MUTATE")~="nofoliageedge" then
+        hookedFoliage=pcall(RegisterHook,
+            "/Game/Gameplay/Destruction/Base/BP_Crash_Complex_Foliage_Base.BP_Crash_Complex_Foliage_Base_C:ComplexBreak",
+            function(self, impulse)
+                local actor=self:get()
+                if not live(actor) or not actor.IsBroken then return end
+                publish(actor, impulse:get())
+            end)
+    end
     -- host perf (foliage.lua:94, 2026-11-15): IsBroken first (a plain read), each broken actor published once, inWorld only then
     for _,a in ipairs(FindAllOf("BP_Crash_Complex_Foliage_Base_C") or {}) do
         if live(a) and a.IsBroken and not polled[a:GetAddress()] and inWorld(a) and live(a.BaseMesh) and live(a.BaseMesh.StaticMesh) then
@@ -112,8 +139,12 @@ LoopInGameThreadWithDelay(250,function()
         local key=common.identity(pc)
         if key and net.peerSupports(pc,"foliage") and net.lifecycle(pc)=="active" and not admitted[key] then
             admitted[key]=true
-            for row in pairs(records)do net.toGuest(pc,"g.foliage.break",row)end
-            for _,row in pairs(crashRows)do net.toGuest(pc,"g.foliage.crash",row)end
+            local impulse=net.peerSupports(pc,"foliage-impulse")
+            for row in pairs(records)do
+                local crash=impulse and crashRows[row]
+                if crash then net.toGuest(pc,"g.foliage.crash",crash)
+                else net.toGuest(pc,"g.foliage.break",row) end
+            end
         end
     end
 end)
@@ -198,7 +229,12 @@ LoopInGameThreadWithDelay(16,function()
     if w.component>#w.components then
         -- shortcut: retry streamed-out foliage for five minutes; increase only with a streaming regression.
         w.job.tries=(w.job.tries or 0)+1
-        if w.job.tries<(w.job.swapped and 10 or 300) then common.defer(1000,function()pending[#pending+1]=w.job end)end
+        if w.job.tries<(w.job.swapped and 10 or 300) then
+            local epoch=net.worldToken()
+            common.defer(1000,function()
+                if net.worldToken()==epoch and #pending<256 then pending[#pending+1]=w.job end
+            end)
+        end
         work=nil
     end
 end)

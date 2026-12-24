@@ -34,7 +34,7 @@ local function carCar()
     return ok and type(car) == "table" and car.theCar and car.theCar(mode() == "listen") or nil
 end
 local ownedCache = {} -- class -> { car address, object }: the lookup walked every AC_CarAudio_C twice a tick
-RegisterLoadMapPreHook(function() ownedCache = {} end)
+
 local function ownedBy(class, car)
     local c = ownedCache[class]
     if c and c[1] == car:GetAddress() and valid(c[2]) then return c[2] end
@@ -51,6 +51,10 @@ end
 local feel -- on the guest: the host's latest values
 local role, cap, gcar, gaudio, gsp = "none", { veh_engineLoad = 0, veh_speed = 0, veh_speed_direction = 0 }, nil, nil, nil
 local function fresh() return feel ~= nil and now() - feel.at < 2.5 end
+local function locallySimulated()
+    local car = package.loaded.car
+    return car and car.ga and car.ga.mine
+end
 
 -- The engine, wheel and speed sounds are fed by the car audio Blueprint through the native SetRTPCValue, from the vehicle
 -- controller, which is off on the guest's car. Post hooks never fire for these Blueprint ticks, so the host takes the exact
@@ -71,7 +75,7 @@ local function hookAudio()
             local n = rtpc:get():GetFName():ToString()
             if cap[n] == nil and n ~= "veh_speed_slowRelease" then return end
             if role == "listen" then cap[n] = val:get(); return end
-            if not fresh() then return end
+            if not fresh() or locallySimulated() then return end
             if n == "veh_speed" or n == "veh_speed_slowRelease" then
                 val:set(feel.cs)
                 if valid(gaudio) then gaudio.CurrentSpeed = feel.cs end
@@ -85,7 +89,7 @@ local function hookAudio()
     -- every component move of the game passes this native call: only the guest needs it (its speedometer needle)
     if role ~= "client" then hookedAudio = true; return end
     ok, id1, id2 = pcall(RegisterHook, ARM, function(self, _, rot)
-        if role ~= "client" or not valid(gsp) or not fresh() then return end
+        if role ~= "client" or not valid(gsp) or not fresh() or locallySimulated() then return end
         local okc, e = pcall(function()
             if self:get():GetAddress() == gsp.SpeedArm:GetAddress() then rot:set(feel.arm) end
         end)
@@ -161,6 +165,11 @@ local function refreshGuest()
 end
 
 local hornApplied, wiperAt = nil, -10
+RegisterLoadMapPreHook(function()
+    ownedCache, feel, gcar, gaudio, gsp = {}, nil, nil, nil, nil
+    hornApplied, wiperAt, cabinRetryAt, lastCar, lastCarAt = nil, -10, 0, nil, 0
+    cap = { veh_engineLoad = 0, veh_speed = 0, veh_speed_direction = 0 }
+end)
 net.on("g.feel.c", function(_, data)
     if mode() ~= "client" then return end
     local f = {}
@@ -196,7 +205,7 @@ LoopInGameThreadWithDelay(100, function()
             -- While parked (speed ~0), throttle the scan to 2 Hz instead of 10 Hz (saves ~350 ms/min of idle FindAllOf).
             if os.getenv("PT_MUTATE") ~= "noscrapedrop" then
                 local t = now()
-                if (feel and (feel.cs or 0) > 0.02) or t - scrapeAt >= 0.5 then
+                if not locallySimulated() and t - scrapeAt >= 0.5 then
                     scrapeAt = t
                     -- polled on the game thread: a NotifyOnNewObject callback ran Lua off it and corrupted the Lua state (guest crash in
                     -- luaH_next on getting out of the car, garage play 2026-10-24)
@@ -207,12 +216,10 @@ LoopInGameThreadWithDelay(100, function()
     end)
     if not ok then log("PT|error feel car tick %s", tostring(err)) end
 end)
--- the guest's controller is off, so its throttle input (the engine load and wheel spin sounds) is the host's
+-- Feed the audio accumulator from the host while the local chassis is a follower.
 LoopInGameThreadWithDelay(16, function()
-    if feel and valid(gcar) and fresh() then
+    if feel and valid(gcar) and fresh() and not locallySimulated() then
         pcall(function()
-            local car = package.loaded.car
-            if not (car and ((car.physicalProxyActive and car.physicalProxyActive()) or (car.ga and car.ga.mine))) then gcar.VehicleController.ThrottleInput = feel.load end
             if valid(gaudio) and math.abs(gaudio.ThrottleAccumCurrent - feel.acc) > 0.3 then gaudio.ThrottleAccumCurrent = feel.acc end
         end)
     end

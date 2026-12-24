@@ -221,7 +221,7 @@ local function connectedGuests()
             local key = pc:GetFullName()
             local info = guests[key]
             local ps = pc.PlayerState
-            local display = (valid(ps) and ps:GetPlayerName():ToString()) or (info and info.login) or "Guest"
+            local display = (valid(ps) and common.displayPlayerName(ps)) or (info and info.displayName) or "Guest"
             list[#list + 1] = {
                 key = key,
                 pc = pc,
@@ -339,9 +339,23 @@ local function onHello(pc, s)
     local h = parseHello(s:get():ToString())
     if not h then return end
     local key = pc:GetFullName()
-    if greeted[key] and M.guestInfo(pc) then return end
-    -- the login name, before the engine applies the hello as the new name
+    local known = M.guestInfo(pc)
     local name = valid(pc.PlayerState) and pc.PlayerState:GetPlayerName():ToString() or "Guest"
+    if name:find("PT|hello", 1, true) then name = "Guest" end
+    if known and known.displayName then name = known.displayName end
+    -- The RPC writes its payload after this pre-hook. Restore the name after
+    -- it returns, including on retries while the initial spawn is pending.
+    if greeted[key] and known then
+        local lease = common.lease(pc)
+        common.defer(50, function()
+            local current = common.resolve(lease)
+            local state = current and current.PlayerState
+            if valid(state) and state:GetPlayerName():ToString():find("PT|hello",1,true) then
+                UEHelpers.GetGameModeBase():ChangeName(current, name, false)
+            end
+        end)
+        return
+    end
     local mine = { mod = common.MOD_VERSION, protocol = tostring(common.PROTOCOL_VERSION), game = gameVersion(), build = tostring(gameBuild()) }
     log("PT|session hello from %s mod=%s protocol=%s game=%s build=%s", key, tostring(h.mod), tostring(h.protocol), tostring(h.game), tostring(h.build))
     -- the Steam build id only warns: the game version string still must match
@@ -363,6 +377,7 @@ local function onHello(pc, s)
     if guests[key].sid and h.name then
         name = h.name:gsub("%%(%x%x)", function(x) return string.char(tonumber(x, 16)) end)
     end
+    guests[key].displayName = name
     -- S4/W10: warn host when host and guest have different installed Steam DLCs
     local hostDlc = localDlcs()
     if hostDlc ~= nil and h.dlc ~= nil and hostDlc ~= h.dlc then
@@ -467,6 +482,36 @@ local function hook(fn, pre)
     if not ok then log("PT|error session hook %s %s", fn, tostring(err)) end
 end
 
+local spawnInputWorld
+RegisterLoadMapPreHook(function() spawnInputWorld = nil end)
+local function restoreSpawnInput(pc, character)
+    if not valid(character) or not character:IsA(StaticFindObject("/Script/PenDriverPro.BaseCharacter")) then return end
+    local w = world()
+    local key = w:GetFullName()
+    if spawnInputWorld == key then return end
+    local lease = common.lease(character)
+    if not lease then return end
+    local function step(tries)
+        if common.netMode() ~= "client" or world():GetFullName() ~= key
+            or not common.resolve(lease) or not valid(pc) or not same(pc.Pawn, character) then return end
+        local parent = character:GetAttachParentActor()
+        if valid(parent) or pc.bShowMouseCursor then
+            if tries > 0 then common.defer(250, function() step(tries - 1) end) end
+            return
+        end
+        spawnInputWorld = key
+        pc:ResetIgnoreInputFlags()
+        character:EnableInput(pc)
+        if not same(pc:GetViewTarget(), character) then pc:SetViewTargetWithBlend(character, 0, 0, 0, false) end
+        if character.CharacterMovement.MovementMode == 0 then
+            character:SetActorEnableCollision(true)
+            character.CharacterMovement:SetMovementMode(3, 0)
+        end
+        log("PT|session restored guest input after spawn")
+    end
+    common.defer(250, function() step(12) end)
+end
+
 local hooked = false
 local function hookAll()
     if hooked then return end
@@ -497,6 +542,7 @@ local function hookAll()
         if not pc:IsLocalController() or common.netMode() ~= "client" then return end
         -- the guest's own managers follow its own character
         if cm and valid(pawn:get()) and not same(cm.CharacterActor, pawn:get()) then cm.CharacterActor = pawn:get() end
+        restoreSpawnInput(pc, pawn:get())
         -- the host's character is replicated by now (we spawn next to it); look again once for a late one.
         -- shortcut: a host character that becomes relevant later (far apart in a zone) stays invisible; hook its arrival in M3/M4
         -- (NotifyOnNewObject would fire on the loading thread)
@@ -564,7 +610,7 @@ end)
 -- Guest: the game's single-player managers can end up on the host's character (seen 2026-10-23 after car enter/exit:
 -- BP_MainCharacterManager.CharacterActor = the host's body). The guest's input then drove the host's body (stuck after a
 -- car exit, camera and walking dead) and the host's body got the invisible first-person material. Put it back.
-local lastFix, beat = 0, 0
+local lastFix, beat, lastHelloRetry = 0, 0, -math.huge
 LoopInGameThreadWithDelay(250, function()
     local mode = common.netMode()
     beat = beat + 1
@@ -574,7 +620,14 @@ LoopInGameThreadWithDelay(250, function()
     local ok, err = pcall(function()
         local pc, cm = localPC(world()), charManager()
         local me = pc and pc.Pawn
-        if not (cm and valid(me) and me:IsA(StaticFindObject("/Script/PenDriverPro.BaseCharacter"))) or same(cm.CharacterActor, me) then return end
+        local hasCharacter = valid(me) and me:IsA(StaticFindObject("/Script/PenDriverPro.BaseCharacter"))
+        if JOIN and guestActive and pc and not hasCharacter
+            and mapOf(world()) ~= MENU and os.clock() - lastHelloRetry > 3 then
+            lastHelloRetry = os.clock()
+            pc:ServerChangeName(hello())
+            log("PT|session hello retried while waiting for pawn")
+        end
+        if not (cm and hasCharacter) or same(cm.CharacterActor, me) then return end
         local was = fullName(cm.CharacterActor)
         cm.CharacterActor = me
         refreshBodies()

@@ -276,4 +276,14 @@ function M.netMode()
     return ksl:IsServer(wco) and "listen" or "client"
 end
 
+-- The vanilla PlayerState can briefly contain the connection handshake.
+-- UI callers should never display that transport string.
+function M.displayPlayerName(state)
+    local name = state and state:IsValid() and state:GetPlayerName():ToString() or ""
+    if not name:find("^PT|hello ") then return name end
+    local persona = name:match(" name=([^ ]+)")
+    if persona then return persona:gsub("%%(%x%x)", function(byte) return string.char(tonumber(byte,16)) end) end
+    return "Guest"
+end
+
 return M

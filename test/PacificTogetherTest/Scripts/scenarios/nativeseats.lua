@@ -3,6 +3,19 @@ return function(T)
     local C = require("scenarios.carlib")(T)
     local S = require("scenarios.sessionlib")(T)
     local host = T.ROLE == "host"
+    local zone = os.getenv("PT_CAR_ZONE") == "1"
+    local function inZone()
+        return S.gameplay(T.map()) and T.map() ~= "RB_Garage"
+    end
+    local function doors()
+        local c = C.car()
+        local parts = {}
+        for _, name in ipairs({"SLOT_FrontLeftDoor","SLOT_FrontRightDoor","SLOT_RearLeftDoor","SLOT_RearRightDoor","SLOT_Hood"}) do
+            local ok, part = pcall(function() return c[name]:GetItemActor({}) end)
+            if ok and part and part:IsValid() then parts[name] = part end
+        end
+        return parts
+    end
     local steps = {}
     local function add(s) steps[#steps+1] = s end
     local function check(name, cond, timeout)
@@ -59,6 +72,7 @@ return function(T)
                 C.fmt(C.toLocal(C.car(),T.myPawn():K2_GetActorLocation())),tostring(T.first("BP_CarManager_C").PlayerCarState))
         end})
         check(tag.."_view",function()
+            if T.localPC():IsLookInputIgnored() then return false end
             local v=C.toLocal(C.car(),T.localPC().PlayerCameraManager:GetCameraLocation())
             return math.abs(v.Y-side*45.8)<10 and math.abs(v.Z-62)<12 and math.abs(v.X-44.7)<15
         end,4)
@@ -70,13 +84,46 @@ return function(T)
     end
     if host then
         for _,s in ipairs(T.loadFixture("garage")) do add(s) end
+        if zone then
+            add({run=function()
+                require("UEHelpers").GetGameplayStatics():SetGamePaused(T.world(),false)
+                StaticFindObject("/Game/Systems/ScriptingLibraries/BFL_ProgressionHelpers.Default__BFL_ProgressionHelpers_C"):TravelToNextLeg(T.world())
+            end})
+            check("zone_loaded",function() return inZone() and C.car() ~= nil end,240)
+        end
         check("guest_ready",function() return S.guestChar() and has("t.ready") end,160)
     else
         add(T.onMap("RB_MainMenu",90))
-        check("joined",function() return T.netMode()=="client" and C.car() and T.cls(T.myPawn())==T.CHAR end,200)
+        check("joined",function() return (not zone or inZone()) and T.netMode()=="client" and C.car() and T.cls(T.myPawn())==T.CHAR end,200)
         add({run=function() T.intent("g.net.testready","") end})
         check("baseline",function() return has("t.baseline") end,100)
         add({run=function() send("t.ready") end})
+    end
+    if zone then
+        local function gate() return T.first("BP_LevelTransition_EnterExit_C") end
+        local function red()
+            local g=gate()
+            local c=g and g["Gate Lock Mat"]:K2_GetVectorParameterValue(FName("Color"))
+            return c and c.R > c.G and c.R > c.B or false
+        end
+        if host then
+            check("zone_guest_name",function()
+                local pc=S.remotePCs()[1]
+                return pc and #pc.PlayerState:GetPlayerName():ToString()<64 or false
+            end,10)
+            add({run=function()
+                local g=gate()
+                if g then g:UpdateLightColor(false) end
+                send("t.red")
+            end})
+        else
+            check("spawn_camera_and_movement",function()
+                local pc, pawn=T.localPC(), T.myPawn()
+                return pc and pawn and not pc:IsLookInputIgnored() and not pc:IsMoveInputIgnored()
+                    and (pawn.CharacterMovement.MovementMode==1 or pawn.CharacterMovement.MovementMode==3) or false
+            end,12)
+            check("guest_sees_red_gate",function() return has("t.red") and red() end,15)
+        end
     end
     local function approach(direction)
         add({run=function()
@@ -158,10 +205,23 @@ return function(T)
             enter(side,"guest_"..i)
             add({run=function() send("t.in"..i) end})
             if i==2 then
+                local initialDoors
                 add({run=function()
+                    initialDoors=doors()
                     C.car():ManualSetIgnition_NoAnim(2)
                     C.car():ManualActivate_Gearbox(0,true)
                 end})
+                check("client_parts_stable_at_start",function()
+                    local c=C.car()
+                    if c.Chassis:IsSimulatingPhysics(FName("None")) or not next(initialDoors) then return false end
+                    local current=doors()
+                    for name,part in pairs(initialDoors) do
+                        if not part:IsValid() or not current[name] or part:GetAddress()~=current[name]:GetAddress() then return false end
+                        local l=C.toLocal(c,part.MainMesh:K2_GetComponentLocation())
+                        if math.abs(l.X)>300 or math.abs(l.Y)>150 or math.abs(l.Z)>200 then return false end
+                    end
+                    return true
+                end,6)
                 check("drive_requested",function() return has("t.drive") end,20)
                 local origin
                 add({run=function()
@@ -185,6 +245,23 @@ return function(T)
             check("leave_"..i,function() return has("t.leave"..i) end)
             leave("guest_walks_"..i)
             add({run=function() send("t.out"..i) end})
+        end
+    end
+    if zone then
+        if host then
+            enter(-1,"host_before_return")
+            add({run=function()
+                send("t.return")
+                T.first("BP_ProgressionManager_C"):TravelToGarage(2,false,false,false,1,{})
+            end})
+            check("host_returned_to_garage",function() return T.map()=="RB_Garage" and C.car()~=nil end,120)
+            check("guest_rejoined_garage",function() return S.guestChar()~=nil and has("t.back") end,120)
+            check("host_not_moved_to_passenger",function() return not seated(T.myPawn(),1) end,5)
+        else
+            check("client_rejoined_garage",function()
+                return T.map()=="RB_Garage" and T.netMode()=="client" and T.cls(T.myPawn())==T.CHAR
+            end,180)
+            add({run=function() send("t.back") end})
         end
     end
     if host then add({run=function() send("t.done") end})

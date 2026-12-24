@@ -168,7 +168,26 @@ return function(ctx)
         end
     end)
 
+    -- The baked cabin guards these events when the host sits on the right.
+    -- Use the driver's side only while executing validated remote driver input.
+    -- Writing the field does not move the socket or the passenger's camera.
+    local function applyDriverInput(car, throttle, steer, handbrake)
+        local socket = car.TempSocket_Seat
+        local y = socket.RelativeLocation.Y
+        if y > 0 then socket.RelativeLocation.Y = -y end
+        local ok, err = pcall(function()
+            car:AccelerateBrake(throttle)
+            if steer ~= nil then
+                car:SteerLeftRight(steer)
+                car:Handbrake(handbrake and 1 or 0)
+            end
+        end)
+        if y > 0 then socket.RelativeLocation.Y = y end
+        if not ok then error(err) end
+    end
+
     local guestDrive = nil
+    RegisterLoadMapPreHook(function() guestDrive, sentDrive, sentDriveAt = nil, "0 0 0 0", 0 end)
     net.on("g.car.drive", function(pc, data)
         if common.netMode() ~= "listen" or os.getenv("PT_MUTATE") == "noguestdrive" or M.ga.host then return end
         local char, car, cm = guestChar(pc), theCar(true), carManager()
@@ -187,9 +206,7 @@ return function(ctx)
         guestDrive = { th = th, br = br, st = st, hb = hb == 1, at = os.clock() }
         pcall(function()
             if car.VehicleController then car.VehicleController:Wake() end
-            car:AccelerateBrake(guestDrive.th - guestDrive.br)
-            car:SteerLeftRight(guestDrive.st)
-            car:Handbrake(guestDrive.hb and 1 or 0)
+            applyDriverInput(car, th - br, st, hb == 1)
         end)
     end)
 
@@ -199,19 +216,17 @@ return function(ctx)
         if not thr.hooked and os.getenv("PT_MUTATE") ~= "nothrottlehook" then
             thr.hooked = probe("/Game/Systems/Controller/BP_Controller_PlayerCar.BP_Controller_PlayerCar_C:Input Car Throttle Brake", function()
                 local car = thr.axis and theCar(true)
-                if car then pcall(function() car:AccelerateBrake(thr.axis) end) end
+                if car then pcall(applyDriverInput, car, thr.axis) end
             end)
         end
         local car, cm = theCar(true), carManager()
         local stale = not (car and cm) or M.hs(cm) ~= 0 or common.netMode() ~= "listen" or not getDriverGuest() or M.ga.host
         local g = (stale or os.clock() - guestDrive.at > 0.5) and { th = 0, br = 0, st = 0, hb = false } or guestDrive
         thr.axis = not stale and (g.th - g.br) or nil
-        if car then
+        if car and not M.ga.host and (not cm or M.hs(cm) == 0) then
             pcall(function()
                 if car.VehicleController then car.VehicleController:Wake() end
-                car:AccelerateBrake(g.th - g.br)
-                car:SteerLeftRight(g.st)
-                car:Handbrake(g.hb and 1 or 0)
+                applyDriverInput(car, g.th - g.br, g.st, g.hb)
             end)
         end
         if stale then guestDrive = nil; log("PT|car guest stops driving") end

@@ -85,7 +85,7 @@ end
 
 local function playerName(char)
     local ps = char.PlayerState
-    return ps:IsValid() and ps:GetPlayerName():ToString() or ""
+    return common.displayPlayerName(ps)
 end
 
 local function spawnTag(char)

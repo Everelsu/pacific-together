@@ -101,11 +101,74 @@ local function tell(what)
     end
     log("PT|trans host %s", what)
 end
+-- Copy the road checkpoint's lamps independently of travel and gameplay triggers.
+local CHECKPOINT = "/Game/Gameplay/LevelTransitions/BP_LevelTransition_EnterExit.BP_LevelTransition_EnterExit_C"
+local gateColors, gateObjects, gateHooked = {}, {}, false
+local lastLampPacket, lastLampAt = nil, -math.huge
+RegisterLoadMapPreHook(function()
+    gateColors, gateObjects, lastLampPacket, lastLampAt = {}, {}, nil, -math.huge
+end)
+local function lampState(gate)
+    local material = gate["Gate Lock Mat"]
+    if not valid(material) then return end
+    local color = material:K2_GetVectorParameterValue(FName("Color"))
+    return color.R > color.G and color.R > color.B and "0" or "1"
+end
+local function hookGateLights()
+    if gateHooked then return end
+    gateHooked = pcall(RegisterHook, CHECKPOINT .. ":UpdateLightColor", function(self, open)
+        if common.netMode() ~= "listen" then return end
+        gateColors[common.portalKey(self:get())] = open:get() and "1" or "0"
+    end)
+end
+net.on("g.trans.lamps", function(_, data)
+    if common.netMode() ~= "client" then return end
+    local epoch, rows = data:match("^([^|]+)|(.+)$")
+    if epoch ~= net.worldToken() then return end
+    for key, open in rows:gmatch("([%d,%-]+)=([01])") do gateColors[key] = open end
+end)
+LoopInGameThreadWithDelay(1000, function()
+    if OFF then return end
+    local mode = common.netMode()
+    if mode ~= "listen" and mode ~= "client" then return end
+    if mode == "listen" then hookGateLights() end
+    if mode == "listen" and #net.guests() == 0 then return end
+    for _, gate in ipairs(FindAllOf("BP_LevelTransition_EnterExit_C") or {}) do
+        if valid(gate) and valid(gate.SM_Barricade) then
+            local key = common.portalKey(gate)
+            if mode == "listen" then
+                gateColors[key] = lampState(gate) or gateColors[key]
+            elseif gateColors[key] ~= nil then
+                local previous = gateObjects[key]
+                if not previous or previous.addr ~= gate:GetAddress() or previous.open ~= gateColors[key] or lampState(gate) ~= gateColors[key] then
+                    local ok = pcall(function() gate:UpdateLightColor(gateColors[key] == "1") end)
+                    if ok then gateObjects[key] = { addr = gate:GetAddress(), open = gateColors[key] } end
+                end
+            end
+        end
+    end
+    if mode == "listen" and next(gateColors) then
+        local rows = {}
+        for key, open in pairs(gateColors) do rows[#rows + 1] = key .. "=" .. open end
+        table.sort(rows)
+        local payload = net.worldToken() .. "|" .. table.concat(rows, ";")
+        if payload ~= lastLampPacket or os.clock() - lastLampAt > 5 then
+            lastLampPacket, lastLampAt = payload, os.clock()
+            net.toGuests("g.trans.lamps", payload)
+        end
+    end
+end)
+
 local function hookAll()
     hook("/Game/Gameplay/LevelTransitions/BP_LevelTransition_EnterExit.BP_LevelTransition_EnterExit_C:Fadeout__UpdateFunc", onFirst(function() tell("fade") end))
     hook("/Game/Gameplay/LevelTransitions/BP_LevelTransition_ExitPortal.BP_LevelTransition_ExitPortal_C:Final Transition Fade In Timeline__UpdateFunc", onFirst(function() tell("fade") end))
     hook("/Game/Systems/Managers/BP_ProgressionManager.BP_ProgressionManager_C:Open Map UI", function()
-        if OFF or common.netMode() ~= "listen" then return end
+        if OFF then return end
+        if common.netMode() == "client" then
+            net.toHost("g.prog.map", "")
+            return
+        end
+        if common.netMode() ~= "listen" then return end
         local pr = package.loaded.progression
         if pr and pr.pushRoute then pr.pushRoute(true) end
         routeAt = os.clock(); tell("route")
@@ -195,6 +258,18 @@ local function setPhase(p, why)
     elseif p == nil then
         hideScreen()
         fadeCamera(1, 0, 0.8, false)
+        -- Ensure camera look/input is never left locked after route menu + map load
+        pcall(function()
+            local pc = UEHelpers.GetPlayerController()
+            if valid(pc) then
+                pc:ResetIgnoreInputFlags()
+                pc:SetIgnoreLookInput(false)
+                pc:SetIgnoreMoveInput(false)
+                pc.bShowMouseCursor = false
+                if valid(pc.Pawn) then pc.Pawn:EnableInput(pc) end
+                StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameOnly(pc)
+            end
+        end)
         if routePending then M.route("route") end
     end
 end

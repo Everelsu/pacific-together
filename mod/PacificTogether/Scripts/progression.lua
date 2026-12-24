@@ -131,6 +131,13 @@ local function snapSection(sec, force)
         if not valid(rs) then return nil end
         local cur = valid(rs.CurrentLeg) and short(rs.CurrentLeg.ShapeLeg) or "-"
         list[1] = string.format("@%d,%s", rs.CurrentPhase, cur)
+        pcall(function()
+            local out = {}
+            m:GetRevealsConsumed(out)
+            if type(out.RevealsConsumed) == "number" then
+                list[#list + 1] = string.format("S|%d|%d", m.MaxRevealCharges, out.RevealsConsumed)
+            end
+        end)
         rs.LegStates:ForEach(function(k, v)
             local l = v:get()
             if valid(l) then
@@ -201,7 +208,7 @@ local function broadcastSec(sec, force, to)
     if not list then return false end
     local h = table.concat(list, ";")
     if force or lastSent[sec] ~= h then
-        lastSent[sec] = h
+        if not to then lastSent[sec] = h end
         send(sec, list, to)
         return true
     end
@@ -238,6 +245,17 @@ local function hookPenalty()
     end)
     if penaltyHooked then log("PT|prog penalty hook registered") end
 end
+
+local routeRequestAt = {}
+RegisterLoadMapPreHook(function() routeRequestAt = {} end)
+net.on("g.prog.map", function(pc)
+    if common.netMode() ~= "listen" or net.lifecycle(pc) ~= "active" then return end
+    local key, now = pc:GetAddress(), os.clock()
+    if now - (routeRequestAt[key] or -math.huge) < 1 then return end
+    routeRequestAt[key] = now
+    broadcastSec("rt", true, pc)
+    broadcastSec("rtm", true, pc)
+end)
 
 -- host hooks: push route map immediately when host scans/reveals a junction or rerolls instability
 local routeHooked = false
@@ -359,6 +377,54 @@ local function refreshRouteUI(rs)
     end
 end
 
+-- Quest icons are evaluated locally from chart-instance properties as well
+-- as story flags. Mirror the actual host board result when those widgets exist.
+local hostIcons, markerSent, markerAt = {}, nil, -math.huge
+RegisterLoadMapPreHook(function() hostIcons, markerSent, markerAt = {}, nil, -math.huge end)
+local function questIconKey(widget)
+    local leg = widget.LegState
+    if valid(leg) and valid(leg.ShapeLeg) and valid(widget.QuestIcon) then return short(leg.ShapeLeg) end
+end
+net.on("g.prog.questicons", function(_, data)
+    if not safety.guest() then return end
+    local epoch, rows = data:match("^([^|]+)|(.+)$")
+    if epoch ~= net.worldToken() then return end
+    local nextIcons = {}
+    for key, shown in rows:gmatch("([%w_]+)=([01])") do nextIcons[key] = shown == "1" end
+    hostIcons = nextIcons
+end)
+LoopInGameThreadWithDelay(500, function()
+    local mode = common.netMode()
+    if mode ~= "listen" and mode ~= "client" then return end
+    local world = UEHelpers.GetWorld()
+    if not valid(world) or world:GetFName():ToString() ~= "RB_Garage" then return end
+    if mode == "client" and not next(hostIcons) then return end
+    if mode == "listen" and #net.guests() == 0 then return end
+    local rows, recorded = {}, {}
+    for _, widget in ipairs(FindAllOf("UMG_RouteShape_Leg_C") or {}) do
+        if valid(widget) then
+            local key = questIconKey(widget)
+            if key then
+                if mode == "listen" then
+                    local shown = widget.QuestIcon:IsVisible()
+                    recorded[key] = shown or recorded[key] == true
+                elseif hostIcons[key] ~= nil and widget.QuestIcon:IsVisible() ~= hostIcons[key] then
+                    widget.QuestIcon:SetVisibility(hostIcons[key] and 0 or 1)
+                end
+            end
+        end
+    end
+    if mode == "listen" then
+        for key, shown in pairs(recorded) do rows[#rows + 1] = key .. "=" .. (shown and "1" or "0") end
+        table.sort(rows)
+        local data = table.concat(rows, ";")
+        if data ~= "" and (data ~= markerSent or os.clock() - markerAt > 3) then
+            markerSent, markerAt = data, os.clock()
+            net.toGuests("g.prog.questicons", net.worldToken() .. "|" .. data)
+        end
+    end
+end)
+
 local function applyRt(data)
     local m = pm()
     local rs = m and m.WorldState
@@ -368,7 +434,16 @@ local function applyRt(data)
     local changed = false
     for _, e in ipairs(split(data)) do
         local ph, cur = e:match("^@(%d+),(.+)$")
-        if ph then
+        local maxCharge, used = e:match("^S|(%d+)|(%d+)$")
+        if maxCharge then
+            pcall(function()
+                local out = {}
+                m:GetRevealsConsumed(out)
+                maxCharge, used = tonumber(maxCharge), tonumber(used)
+                if m.MaxRevealCharges ~= maxCharge then m.MaxRevealCharges = maxCharge; changed = true end
+                if out.RevealsConsumed ~= used then m:SetRevealsConsumed(used); changed = true end
+            end)
+        elseif ph then
             if rs.CurrentPhase ~= tonumber(ph) then rs.CurrentPhase = tonumber(ph); changed = true end
             if cur ~= "-" and byName[cur] and rs.CurrentLeg ~= byName[cur] then rs.CurrentLeg = byName[cur]; changed = true end
         else
@@ -390,6 +465,7 @@ local function applyRt(data)
         end
     end
     if changed then refreshRouteUI(rs) end
+    return next(byName) ~= nil
 end
 
 local modErrLogged = false
@@ -480,6 +556,7 @@ local function applyRtm(data)
         refreshRouteUI(rs)
         log("PT|prog guest route map synced (%d updates)", changed)
     end
+    return next(byName) ~= nil
 end
 
 local lbSeen, lbCount, lbExpected, lbReady = {}, 0, nil, false
@@ -541,6 +618,7 @@ function M.reapplyWb() if safety.guest() and next(hostWb) then pcall(applyWb, ni
 -- The guest's work is queued and done a few ms a frame: a long save's logbook and whiteboard came as three 28 KB messages each and
 -- one message held a rendered guest's frame 300-500 ms (AddEntry and SetTagFloat notify the game's listeners each time, 2026-10-24)
 local work, head = {}, 1
+local routeApplied, routeAskAt = {}, -math.huge
 local pending = {} -- section and chunk queued and not done yet: the host's resend of the same chunk does not queue it twice
 LoopInGameThreadWithDelay(16, function()
     if head > #work then return end
@@ -550,11 +628,12 @@ LoopInGameThreadWithDelay(16, function()
         head = head + 1 -- the slot stays: # of a table with a nil front is no border (queued work was dropped under lag)
         if w.key then pending[w.key] = nil end
         local ok, err = pcall(w.fn, w.data)
-        if not ok then log("PT|error prog apply %s %s", w.sec, tostring(err)) end
+        if not ok then log("PT|error prog apply %s %s", w.sec, tostring(err))
+        elseif (w.sec == "rt" or w.sec == "rtm") and err == true then routeApplied[w.sec] = true end
     end
     if head > #work then work, head = {}, 1 end
 end)
-RegisterLoadMapPostHook(function() work, head, pending = {}, 1, {} end)
+RegisterLoadMapPostHook(function() work, head, pending, routeApplied, routeAskAt = {}, 1, {}, {}, -math.huge end)
 
 for sec, fn in pairs({ wb = applyWb, un = applyUn, rt = applyRt, rtm = applyRtm, lb = applyLb, pu = applyPu }) do
     net.on("g.prog." .. sec, function(_, data)
@@ -599,6 +678,17 @@ net.on("g.prog.pen", function(_, data)
     end
     local bp = package.loaded["backpack"]
     if bp and bp.flush then bp.flush() end -- the host keeps the record: tell it now, a travel may follow within the second
+end)
+
+-- The host may send the first route snapshot before the local save-less
+-- route model exists. Ask independently of the rest of the progress baseline.
+LoopInGameThreadWithDelay(1000, function()
+    if not safety.guest() or (routeApplied.rt and routeApplied.rtm) then return end
+    local manager = pm()
+    if not manager or not valid(manager.WorldState) then return end
+    if os.clock() - routeAskAt < 5 then return end
+    routeAskAt = os.clock()
+    net.toHost("g.prog.map", "")
 end)
 
 -- ask until the host answers; again after every map change (the host's travel, ours)

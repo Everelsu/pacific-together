@@ -14,10 +14,10 @@ local log = common.log
 local ga = car.ga
 if not ga then return {} end -- car.lua disabled (mutation nocarsync)
 -- M.off (guest side): when true, the host simulates the guest's driving via g.car.drive.
--- Enabled by default outside the garage so steering/throttle/brake react with zero network latency;
--- the guest can toggle it anytime with F9 (7). MUT: mutation noguestauth, host side too.
+-- Default to the host simulation. The guest can explicitly opt into local physics
+-- with F9. The host still owns damage and equipment.
 local MUT = os.getenv("PT_MUTATE") == "noguestauth"
-local M = { off = MUT }
+local M = { off = true }
 function M.toggle() M.off = MUT or not M.off; return "Guest drives own car: " .. (M.off and "off (host simulates)" or "on (client-side physics)") end
 local NONE = FName("None")
 local TIMEOUT = 1 -- s without a sample: the host takes the car back

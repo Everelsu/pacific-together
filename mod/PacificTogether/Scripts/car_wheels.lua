@@ -148,8 +148,14 @@ return function(ctx)
                 local S = wheelBuffer.parked or {}
                 local tr, ro = ct.Translation, ct.Rotation
                 local carSame = S.x == tr.X and S.y == tr.Y and S.z == tr.Z and S.qx == ro.X and S.qy == ro.Y and S.qz == ro.Z and S.qw == ro.W
-                if still and carSame and S.at and os.clock() - S.at < 0.25 then return end
-                wheelBuffer.parked = { at = os.clock(), x = tr.X, y = tr.Y, z = tr.Z, qx = ro.X, qy = ro.Y, qz = ro.Z, qw = ro.W }
+                local wheelSame = S.pose ~= nil
+                if wheelSame then
+                    for i = 1, 28 do
+                        if w[i] ~= S.pose[i] then wheelSame = false; break end
+                    end
+                end
+                if still and carSame and wheelSame and S.at and os.clock() - S.at < 0.25 then return end
+                wheelBuffer.parked = { pose = w, at = os.clock(), x = tr.X, y = tr.Y, z = tr.Z, qx = ro.X, qy = ro.Y, qz = ro.Z, qw = ro.W }
                 for i = 1, 4 do
                     local mesh = wheelMeshes[i]
                     if valid(mesh) then

@@ -321,7 +321,7 @@ local function playerStates(w)
 end
 
 local function realName(ps)
-    local n = ps:GetPlayerName():ToString()
+    local n = common.displayPlayerName(ps)
     return not n:find("PT|", 1, true) and n ~= "" and n or nil
 end
 

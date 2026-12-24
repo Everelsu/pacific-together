@@ -430,6 +430,41 @@ local HOOKS = {
     { "/Game/Gameplay/CarGarage/BP_GarageInstallation_Spawner.BP_GarageInstallation_Spawner_C:InstallSpecificUpgrade", nil, upHook },
     { "/Game/Systems/Managers/BP_StatusEffectManager.BP_StatusEffectManager_C:IncrementHintsBought", nil, hintHook },
 }
+-- Replay the cabinet timeline only. The local interaction already owns treatment.
+local AID = "/Game/Gameplay/CarGarage/Stations/FirstAid/BP_Garage_FirstAid_T1.BP_Garage_FirstAid_T1_C"
+local function aid()
+    for _, station in ipairs(FindAllOf("BP_Garage_FirstAid_T1_C") or {}) do
+        if real(station) and station:GetWorld():GetAddress() == UEHelpers.GetWorld():GetAddress() then return station end
+    end
+end
+local function aidVisual(station)
+    if not valid(station) or not valid(station.Door) or station.Door:IsPlaying() then return end
+    station.Door:SetPlayRate(0.8)
+    station.Door:PlayFromStart()
+end
+net.on("g.st.aid", function(pc)
+    if guest() then aidVisual(aid()); return end
+    if not host() or not valid(pc) or net.lifecycle(pc) ~= "active" or not valid(pc.Pawn) then return end
+    local station = aid()
+    if not station then return end
+    local at, player = station:K2_GetActorLocation(), pc.Pawn:K2_GetActorLocation()
+    if (at.X-player.X)^2 + (at.Y-player.Y)^2 + (at.Z-player.Z)^2 > 350^2 then return end
+    aidVisual(station)
+    for _, other in ipairs(net.guests()) do
+        if other:GetAddress() ~= pc:GetAddress() then net.toGuest(other, "g.st.aid", "") end
+    end
+end)
+local aidHooked = false
+local function hookAid()
+    if aidHooked then return end
+    aidHooked = pcall(RegisterHook, AID .. ":BndEvt__Highlight_K2Node_ComponentBoundEvent_1_OnHighlightInteract__DelegateSignature", function(self)
+        local station = self:get()
+        if not valid(station) or not valid(station.Door) or not station.Door:IsPlaying() then return end
+        if host() then net.toGuests("g.st.aid", "")
+        elseif guest() then net.toHost("g.st.aid", "") end
+    end)
+end
+
 local done = {}
 local mutedBench
 RegisterLoadMapPreHook(function() mutedBench = nil end)
@@ -478,7 +513,10 @@ local function hookScreen()
 end
 
 LoopInGameThreadWithDelay(500, function()
-    if safety.active() then pcall(hookScreen) end
+    if safety.active() then
+        pcall(hookScreen)
+        pcall(hookAid)
+    end
     if common.netMode() == "client" then
         local bench = first("BP_Garage_InventingBench_C")
         if bench and bench ~= mutedBench and PTNative_Mute then

@@ -60,10 +60,35 @@ end)
 -- sat dormant (no target, no buildup; scenario anomtesla). Every 0.5 s the host turns the tick of managed hazards within their own
 -- MaxTickDistance of a guest back on.
 M.woken = 0
-local awake = {} -- ManagedTickComponent address -> component taken out of the controller's hands
-LoopInGameThreadWithDelay(500, function()
+local awake = {}
+local managed, nextManaged, scanAt = {}, 1, -math.huge
+local effectsActors = {}
+RegisterLoadMapPreHook(function()
+    awake, managed, nextManaged, scanAt, effectsActors = {}, {}, 1, -math.huge, {}
+end)
+
+local function eachEffectActor(class, fn)
+    local now = os.clock()
+    local cached = effectsActors[class]
+    if not cached or now - cached.at >= 1.5 then
+        local actors = {}
+        each(class, function(actor) actors[#actors + 1] = actor end)
+        cached = { at = now, actors = actors }
+        effectsActors[class] = cached
+    end
+    for _, actor in ipairs(cached.actors) do
+        if actor:IsValid() and not actor:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) then fn(actor) end
+    end
+end
+
+LoopInGameThreadWithDelay(50, function()
     if not (M.enabled and M.fix and safety.active() and not safety.guest()) then return end
     try("wake", function()
+        if nextManaged > #managed then
+            local now = os.clock()
+            if now - scanAt < 1 then return end
+            managed, nextManaged, scanAt = FindAllOf("ManagedTickComponent") or {}, 1, now
+        end
         local pawns = {}
         for _, pc in ipairs(net.guests()) do
             local p = pc:IsValid() and pc.Pawn or nil
@@ -74,7 +99,9 @@ LoopInGameThreadWithDelay(500, function()
         if not (ctl and ctl:IsValid()) then return end
         -- plain IsValid while measuring: alive()'s GetFullName on every component and owner took 17.5 ms a call (host, live1
         -- 2026-11-04); the full check only before a component is taken from the controller
-        for _, c in ipairs(FindAllOf("ManagedTickComponent") or {}) do
+        local last = math.min(nextManaged + 31, #managed)
+        for i = nextManaged, last do
+            local c = managed[i]
             local o = c:IsValid() and c:GetOwner()
             if o and o:IsValid() then
                 local l, r2, near = o:K2_GetActorLocation(), c:GetSquaredMaxTickDistance(), false
@@ -96,6 +123,7 @@ LoopInGameThreadWithDelay(500, function()
                 end
             end
         end
+        nextManaged = last + 1
     end)
 end)
 
@@ -159,7 +187,7 @@ LoopInGameThreadWithDelay(100, function()
     if not (M.enabled and M.fix and safety.active() and not safety.guest()) then return end
     try("fx", function()
         if #net.guests() == 0 then return end
-        each("BP_Hazard_Tesla_C", function(t)
+        eachEffectActor("BP_Hazard_Tesla_C", function(t)
             if not t:IsActorTickEnabled() then return end
             local n = t:GetFName():ToString()
             local st = teslaSeen[n] or { cooldown = false, winding = false }
@@ -219,7 +247,7 @@ LoopInGameThreadWithDelay(250, function()
     if not (M.enabled and safety.active() and not safety.guest()) then return end
     try("pickpocket", function()
         local now = os.clock()
-        each("BP_Hazard_PartStealer_C", function(s)
+        eachEffectActor("BP_Hazard_PartStealer_C", function(s)
             local key = s:GetFName():ToString()
             local st = s.State
             if (stealCool[key] or 0) > now or st == 1 or st == 3 or st == 4 then return end
