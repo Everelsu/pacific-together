@@ -32,11 +32,88 @@ local function joinAddress()
     f:close()
     return line
 end
+local function sanitizeNick(raw)
+    if type(raw) ~= "string" then return "" end
+    local s = raw:gsub("[%c]", ""):match("^%s*(.-)%s*$") or ""
+    if #s > 32 then s = s:sub(1, 32) end
+    return s
+end
+local function readSteamVdfNick()
+    local candidates = {
+        "C:\\Program Files (x86)\\Steam\\config\\loginusers.vdf",
+        "C:\\Program Files\\Steam\\config\\loginusers.vdf",
+        "D:\\Steam\\config\\loginusers.vdf",
+    }
+    local pf86 = os.getenv("ProgramFiles(x86)")
+    if pf86 and pf86 ~= "" then
+        table.insert(candidates, 1, pf86 .. "\\Steam\\config\\loginusers.vdf")
+    end
+    for _, path in ipairs(candidates) do
+        local f = io.open(path, "r")
+        if f then
+            local content = f:read("*a") or ""
+            f:close()
+            -- Parse Steam VDF user blocks: pick MostRecent=="1", else highest timestamp, else first PersonaName
+            local bestName, bestScore = nil, -1
+            for block in content:gmatch('"%d+"%s*(%b{})') do
+                local pname = block:match('"PersonaName"%s*"([^"]+)"')
+                if pname and pname ~= "" then
+                    local recent = block:match('"MostRecent"%s*"1"') ~= nil
+                    local ts = tonumber(block:match('"Timestamp"%s*"(%d+)"') or block:match('"timestamp"%s*"(%d+)"')) or 0
+                    local score = (recent and 1e15 or 0) + ts
+                    if score > bestScore then
+                        bestScore = score
+                        bestName = sanitizeNick(pname)
+                    end
+                end
+            end
+            if bestName and bestName ~= "" then
+                log("PT|session steam vdf nickname='%s' (%s)", bestName, path)
+                return bestName
+            end
+        end
+    end
+    return ""
+end
+local function readNickname()
+    local env = os.getenv("PT_NICK")
+    if env and env ~= "" then return sanitizeNick(env) end
+    local f = io.open(DIR .. "nickname.txt", "r")
+    if f then
+        local line = f:read("l") or ""
+        f:close()
+        local clean = sanitizeNick(line)
+        if clean ~= "" then return clean end
+    end
+    return readSteamVdfNick()
+end
 local JOIN = joinAddress()
+local NICKNAME = readNickname()
 -- guest: a session is wanted until the player quits to the menu or the host refuses us
 local guestActive = JOIN ~= nil
 -- M6: Steam join (steam.lua) hands us a tunnel address later through M.setJoin; M.join is what overlay.lua shows
 local M = { join = JOIN, wanted = function() return guestActive end }
+function M.getNickname() return NICKNAME end
+function M.getJoinAddress() return JOIN or "" end
+function M.setNickname(raw)
+    local clean = sanitizeNick(raw)
+    NICKNAME = clean
+    local f = io.open(DIR .. "nickname.txt", "w")
+    if f then
+        if clean ~= "" then f:write(clean, "\n") end
+        f:close()
+    end
+    -- Apply immediately on host if already in a world
+    pcall(function()
+        if clean ~= "" and common.netMode() == "listen" then
+            local pc = localPC(world())
+            local gm = UEHelpers.GetGameModeBase()
+            if valid(pc) and valid(gm) then gm:ChangeName(pc, clean, false) end
+        end
+    end)
+    log("PT|session nickname set -> '%s'", clean)
+    return clean
+end
 local okSteam, steam = pcall(require, "steam")
 if not okSteam then steam = nil end
 
@@ -96,10 +173,14 @@ end
 local function hello()
     local s = string.format("PT|hello mod=%s protocol=%d game=%s build=%d", common.MOD_VERSION, common.PROTOCOL_VERSION,
         gameVersion(), gameBuild())
-    -- S2: the Steam id and name, so the host names us by the persona and keys our backpack by the id (spaces and more percent-encoded)
+    -- S2: Steam ID and display name (custom nickname.txt takes priority and also works on Direct IP without Steam!)
     local sid, persona
     if steam then sid, persona = steam.identity() end
-    if sid then s = s .. " sid=" .. sid .. " name=" .. persona:gsub("[^%w]", function(c) return string.format("%%%02X", c:byte()) end) end
+    if sid then s = s .. " sid=" .. sid end
+    local chosenName = (NICKNAME and NICKNAME ~= "") and NICKNAME or persona
+    if chosenName and chosenName ~= "" then
+        s = s .. " name=" .. chosenName:gsub("[^%w]", function(c) return string.format("%%%02X", c:byte()) end)
+    end
     local pid = playerId()
     if pid then s = s .. " pid=" .. pid end
     local dlc = localDlcs()
@@ -374,8 +455,30 @@ local function onHello(pc, s)
     -- S2: a guest with Steam is named by its persona and keyed by its SteamID; the login name stays as the backpack's old key
     guests[key] = { lease = common.lease(pc), caps = h.caps, login = name, sid = h.sid and h.sid:match("^%d+$"), pid = h.pid and h.pid:match("^%x+$"), dlc = h.dlc }
     log("PT|session guest %s login=%s sid=%s pid=%s dlc=%s", key, name, tostring(guests[key].sid), tostring(guests[key].pid), tostring(h.dlc))
-    if guests[key].sid and h.name then
-        name = h.name:gsub("%%(%x%x)", function(x) return string.char(tonumber(x, 16)) end)
+    -- S2: custom nickname (nickname.txt / Steam loginusers.vdf) or Steam persona works on both Steam and Direct IP!
+    if h.name and h.name ~= "" then
+        local decoded = sanitizeNick(h.name:gsub("%%(%x%x)", function(x) return string.char(tonumber(x, 16)) end))
+        if decoded ~= "" then name = decoded end
+    end
+    -- Deduplicate identical nicknames across host and connected guests (e.g. "Re1s3v" -> "Re1s3v (2)")
+    local used = {}
+    local hpc = localPC(world())
+    if valid(hpc) and valid(hpc.PlayerState) then
+        local hn = sanitizeNick(common.displayPlayerName(hpc.PlayerState))
+        if hn ~= "" then used[hn:lower()] = true end
+    end
+    if NICKNAME and NICKNAME ~= "" then used[NICKNAME:lower()] = true end
+    for gkey, ginfo in pairs(guests) do
+        if gkey ~= key and ginfo and ginfo.displayName and ginfo.displayName ~= "" then
+            used[ginfo.displayName:lower()] = true
+        end
+    end
+    if used[name:lower()] then
+        local base = name
+        for n = 2, 16 do
+            local cand = string.format("%s (%d)", base, n)
+            if not used[cand:lower()] then name = cand; break end
+        end
     end
     guests[key].displayName = name
     -- S4/W10: warn host when host and guest have different installed Steam DLCs
@@ -470,6 +573,32 @@ function M.setJoin(addr)
     log("PT|session steam join %s rejoin without menu=%s", addr, tostring(PTNative_SetRejoin and PTNative_SetRejoin(addr)))
     -- a host who was in a world when the request came leaves it for the other host
     if mapOf(world()) ~= MENU then console("open " .. addr) else join() end
+end
+
+-- In-game Direct IP connect / disconnect (called from coopmenu.lua)
+function M.connectDirect(rawAddr)
+    local addr = type(rawAddr) == "string" and rawAddr:match("^%s*(%S+)%s*$") or ""
+    if addr == "" then return false, "Empty address" end
+    if not addr:find(":", 1, true) then addr = addr .. ":7777" end
+    local f = io.open(DIR .. "join.txt", "w")
+    if f then f:write(addr, "\n"); f:close() end
+    JOIN, M.join, guestActive, lastJoin = addr, addr, true, -100
+    if PTNative_SetAutoListen then PTNative_SetAutoListen(false) end
+    connectTimeouts()
+    if PTNative_SetRejoin then PTNative_SetRejoin(addr) end
+    log("PT|session direct connect -> %s", addr)
+    console("open " .. addr)
+    return true, addr
+end
+function M.disconnectDirect()
+    os.remove(DIR .. "join.txt")
+    JOIN, M.join, guestActive = nil, nil, false
+    if PTNative_SetAutoListen then PTNative_SetAutoListen(true) end
+    if PTNative_SetRejoin then PTNative_SetRejoin("") end
+    if PTNative_TunnelDirect then PTNative_TunnelDirect(false) end
+    log("PT|session disconnected / cleared join.txt")
+    if common.netMode() == "client" then console("open " .. MENU) end
+    return true
 end
 
 -- hooks -------------------------------------------------------------------------------------------------------------
@@ -584,6 +713,18 @@ RegisterLoadMapPostHook(function(engine, worldp)
         hookAll()
         local m = mapOf(worldp:get())
         if JOIN and guestActive and m == MENU then ExecuteInGameThreadWithDelay(2000, join) end
+        -- Apply host custom nickname after map load so guests see it instead of DESKTOP-XXXX
+        if NICKNAME ~= "" and m ~= MENU then
+            common.defer(1500, function()
+                pcall(function()
+                    if common.netMode() == "listen" and NICKNAME ~= "" then
+                        local pc = localPC(world())
+                        local gm = UEHelpers.GetGameModeBase()
+                        if valid(pc) and valid(gm) then gm:ChangeName(pc, NICKNAME, false) end
+                    end
+                end)
+            end)
+        end
     end)
     if not ok then log("PT|error session loadmap post %s", tostring(err)) end
 end)

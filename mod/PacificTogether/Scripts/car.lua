@@ -584,7 +584,7 @@ RegisterLoadMapPreHook(function()
     elseif common.netMode() == "client" then
         M.prevGuestSeat = riding and riding.seat or nil
     end
-    M.zoneHostSeatApplied, M.zoneReenterSent, M.pendingReenter = false, {}, nil
+    M.zoneHostSeatApplied, M.pendingReenter, M.carCtrlLease, M.carCtrlScanAt = false, nil, nil, 0
     M.hostLights, M.hostWipers, M.wiperPendingUntil, M.hostTopLight = nil, nil, nil, nil
     M.gearAnimUntil, M.ignAnimUntil, M.carBaselineDone, M.topLightHold = 0, 0, false, 0
     M.hostGearTarget, M.hostGearAnimUntil, M.animApplying = nil, 0, false
@@ -1633,23 +1633,24 @@ local function sendExit()
     if valid(fn) then fn(me, false, false) end
 end
 
-function M.ensureCarCamera(pc, me, car, cm, tag)
+function M.ensureCarCamera(pc, me, car, cm)
     if not (valid(pc) and valid(car)) then return end
-    local diag = {}
     pcall(function()
-        local vt = pc:GetViewTarget()
-        diag.vt = valid(vt) and vt:GetClass():GetFName():ToString() or "nil"
-        diag.pcs = valid(cm) and tostring(cm.PlayerCarState) or "nil"
-        diag.vs = tostring(car.ViewSnapping)
-        diag.ac = tostring(car.IsAutoControlling)
-        diag.ignL = tostring(pc:IsLookInputIgnored())
-        diag.cur = tostring(pc.bShowMouseCursor)
-        diag.att = valid(me) and tostring(same(me:GetAttachParentActor(), car)) or "nil"
         local ctrls = FindAllOf("BP_Controller_PlayerCar_C") or {}
-        diag.ctrls = #ctrls
+        if #ctrls == 0 and common.netMode() == "client" then
+            -- In wilderness zones BP_Controller_PlayerCar_C is server-only or destroyed with the local car copy; spawn one locally.
+            local cls = StaticFindObject("/Game/Systems/Controller/BP_Controller_PlayerCar.BP_Controller_PlayerCar_C")
+            if not valid(cls) then pcall(function() cls = LoadAsset("/Game/Systems/Controller/BP_Controller_PlayerCar.BP_Controller_PlayerCar_C") end) end
+            if valid(cls) then
+                local w = world()
+                local gs = UEHelpers.GetGameplayStatics()
+                local xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+                local sp = gs:FinishSpawningActor(gs:BeginDeferredActorSpawnFromClass(w, cls, xf, 1, nil), xf)
+                if valid(sp) then ctrls = { sp } end
+            end
+        end
         for _, c in ipairs(ctrls) do
             if valid(c) then
-                diag.cref = valid(c.PlayerCarReference) and (same(c.PlayerCarReference, car) and "car" or c.PlayerCarReference:GetFName():ToString()) or "nil"
                 c.PlayerCarReference = car
                 pcall(function() c:InitializeController() end)
                 pcall(function() c:SetControllerInput(true) end)
@@ -1667,14 +1668,14 @@ function M.ensureCarCamera(pc, me, car, cm, tag)
             end
         end
         car.ViewSnapping = false
+        pcall(function() car:AutoControlCameraRelease() end)
         car.IsAutoControlling = false
+        car.Camera_AutoControlAmount_target = 0.0
+        car.Camera_AutoControlAmount_current = 0.0
         if valid(car.FirstPersonCamera) then pcall(function() car.FirstPersonCamera:SetActive(true, false) end) end
         pcall(function() pc:SetViewTargetWithBlend(car, 0.0, 1, 0.0, false) end)
         M.unlockCamera(pc, me)
     end)
-    log("PT|car camdiag[%s] vt=%s pcs=%s ctrls=%s cref=%s vs=%s ac=%s ignL=%s cur=%s att=%s",
-        tostring(tag), tostring(diag.vt), tostring(diag.pcs), tostring(diag.ctrls), tostring(diag.cref),
-        tostring(diag.vs), tostring(diag.ac), tostring(diag.ignL), tostring(diag.cur), tostring(diag.att))
 end
 
 net.on("g.car.seatAck", function(_, data)
@@ -1896,7 +1897,7 @@ local function unstick()
     if not (pc and valid(me)) then return end
     local car, cm = theCar(common.netMode() == "listen"), carManager()
     if valid(car) and same(me:GetAttachParentActor(), car) then
-        M.ensureCarCamera(pc, me, car, cm, "F8")
+        M.ensureCarCamera(pc, me, car, cm)
     else
         M.unlockCamera(pc, me)
     end
@@ -1956,8 +1957,13 @@ local function guestTick()
     if c0 > 0 then dedupe(car) end
     local cm = carManager()
     if cm and not same(cm.NewCarActor, car) then cm.NewCarActor = car end
-    -- Keep BP_Controller_PlayerCar bound to the host's replicated car so in-car mouse look always reaches `car`!
-    local ctrl = first("BP_Controller_PlayerCar_C")
+    -- Keep BP_Controller_PlayerCar bound to the host's replicated car (cached to avoid 4 Hz FindFirstOf overhead)
+    local ctrl = M.carCtrlLease and common.resolve(M.carCtrlLease) or nil
+    if not valid(ctrl) and now() - (M.carCtrlScanAt or 0) > 2.0 then
+        M.carCtrlScanAt = now()
+        ctrl = first("BP_Controller_PlayerCar_C")
+        if valid(ctrl) then M.carCtrlLease = common.lease(ctrl) end
+    end
     if valid(ctrl) and not same(ctrl.PlayerCarReference, car) then
         pcall(function()
             ctrl.PlayerCarReference = car
@@ -2001,20 +2007,22 @@ local function guestTick()
             pcall(function()
                 M.unlockCamera(pc, me)
                 local door = doorParts(car)[seat == "D" and "SLOT_FrontLeftDoor" or "SLOT_FrontRightDoor"]
-                if same(me:GetAttachParentActor(), car) then
-                    -- Already attached in cabin (zone spawn): shift seat/camera/exit-handle in-place with zero animation!
+                if same(me:GetAttachParentActor(), car) and valid(cm) and cm.PlayerCarState == 1 then
+                    -- Already in native car mode (PlayerCarState == 1): shift seat/camera/exit-handle in-place with zero animation!
                     local where = toLocal(car, me:K2_GetActorLocation())
                     me:K2_SetActorRelativeLocation(vec(where.X, SPOTS[seat].Y, where.Z), false, {}, true)
                     local resolved = {}
                     me:GetCarAttachTransformForCharacter(resolved)
                     if resolved.Transform then me:K2_HandleSetCharacterLocation(resolved.Transform, false, true) end
                     if valid(door) then me.OptionalTriggeringDoorRef = door end
-                    M.ensureCarCamera(pc, me, car, cm, "shift:" .. seat)
+                    M.ensureCarCamera(pc, me, car, cm)
                     riding = { car = car:GetFullName(), seat = seat, at = now() }
                     lastNativeSeat = seat
                     net.toHost("g.car.nativeSeat", seat)
                     log("PT|car shifted guest seamlessly in cabin -> %s", seat)
                 else
+                    -- Pawn is on foot OR raw-attached by replication with PlayerCarState == 0: run native teleport CommandEnterCar!
+                    if same(me:GetAttachParentActor(), car) then me:K2_DetachFromActor(1, 1, 1) end
                     local side = seat == "D" and -1 or 1
                     if entryBlockedAddr == me:GetAddress() and PTNative_Unmute then
                         entryBlockedAddr = nil
@@ -2022,14 +2030,8 @@ local function guestTick()
                     end
                     me:K2_SetActorLocation(toWorld(car, vec(0, side * 165, 20)), false, {}, true)
                     me:CommandEnterCar(true, door, false)
-                    M.ensureCarCamera(pc, me, car, cm, "tp:" .. seat)
+                    M.ensureCarCamera(pc, me, car, cm)
                     log("PT|car teleport-entered guest on zone load -> %s", seat)
-                end
-            end)
-            common.defer(500, function()
-                local pc2 = localPC()
-                if valid(pc2) and valid(car) then
-                    M.ensureCarCamera(pc2, pc2.Pawn, car, carManager(), "defer:" .. seat)
                 end
             end)
         end
@@ -2057,6 +2059,13 @@ local function guestTick()
                 end
                 net.toHost("g.car.nativeSeat", curSeat)
                 log("PT|car guest native seat -> %s", curSeat)
+                -- If the pawn arrived already attached via server replication (zone load) without running local CommandEnterCar,
+                -- cm.PlayerCarState is still 0 and ViewTarget is still the character ("floating in air, locked camera").
+                -- Trigger native teleport-entry CommandEnterCar(true, door, false) + ensureCarCamera automatically!
+                if valid(cm) and cm.PlayerCarState == 0 and not M.pendingReenter then
+                    M.pendingReenter = curSeat
+                    log("PT|car attached with PlayerCarState=0 -> triggering native CommandEnterCar(%s)", curSeat)
+                end
             else
                 riding = nil
                 if not guestExitingNative then

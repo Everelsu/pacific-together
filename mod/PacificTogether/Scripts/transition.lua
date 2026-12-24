@@ -34,29 +34,38 @@ end
 
 -- host ----------------------------------------------------------------------------------------------------------------------
 
-local expectGuest, holdSince, routeAt = false, nil, nil
+local expectGuest, holdSince, routeAt, hadGuestsAt = false, nil, nil, -100
 local clock=require("worldclock")
 local clocks = {} -- guest controller address -> { lease, since, done }: its world-clock handshake (3-4 players: one per guest)
 local function startClock(pc)
     if clocks[pc:GetAddress()] then return end
     clock.begin(pc); clocks[pc:GetAddress()] = { lease = common.lease(pc), since = os.clock() }
 end
--- the hold ends once every guest has its character and its clock (or its clock timed out); starts a missing guest's clock
+-- the hold ends once every guest has its spawned character and its clock (or its clock timed out)
 local function allReady()
     local list = net.guests()
     if #list == 0 then return false end -- after the load the guests reconnect: none yet is not "all ready" (dayclock 2026-11-14)
     for _, g in ipairs(list) do
-        -- its character is there ("baseline": loot and visual copies still coming): since the intent queue (0.9.0) net.ready waits
-        -- for the whole baseline, and the host held its loading screen ~30 s at every zone change (transition 2026-11-14)
         local life = net.lifecycle(g)
-        if life ~= "baseline" and life ~= "active" then return false end -- a stalled guest holds everyone until HOLD_MAX
-        -- its capabilities first: before they arrive clock.ready() answers "no clock, nothing to wait for" (dayclock 2026-11-14);
-        -- every guest of this mod version has the world clock
+        if life ~= "baseline" and life ~= "active" then return false end
+        -- Wait until the guest's pawn is actually spawned (keeps garage returns & zone entries in lockstep!)
+        if not valid(g.Pawn) then return false end
         if not net.peerSupports(g, 'world-clock') then return false end
         local c = clocks[g:GetAddress()]
         if not clock.ready(g) and not (c and c.done) then startClock(g); return false end
     end
     return true
+end
+local function dismissStuckJunctionBanner()
+    -- Holding LoadingScreen on the host can leave Run_JunctionConditions (junction title overlay) stuck on screen.
+    for _, cls in ipairs({ "Run_JunctionConditions_C" }) do
+        for _, w in ipairs(FindAllOf(cls) or {}) do
+            if valid(w) and w:IsInViewport() then
+                pcall(function() w:SetVisibility(1); w:RemoveFromParent() end)
+                log("PT|trans cleared stuck junction banner %s", cls)
+            end
+        end
+    end
 end
 local function others() return #net.guests() > 1 and "the others" or overlay.other() end
 local function release(why,force)
@@ -72,6 +81,8 @@ local function release(why,force)
     log("PT|trans host release after %.1f s: %s", os.clock() - holdSince, why)
     holdSince, expectGuest = nil, false
     net.toGuests("g.trans", "go")
+    -- If the junction title toast got stuck due to the held loading screen, dismiss it after its normal display window.
+    common.defer(8000, function() pcall(dismissStuckJunctionBanner) end)
 end
 local hooked = {}
 local function hook(path, fn)
@@ -204,7 +215,9 @@ end
 RegisterLoadMapPreHook(function()
     clocks = {}
     pcall(function()
-        if common.netMode() == "listen" and #net.guests() > 0 then
+        -- On garage returns (ExitPortal / BaseSaveGameManager), remote pawns can be cleaned up just before LoadMapPreHook.
+        -- Check hadGuestsAt as well so the host still holds its loading screen until the guest finishes loading the garage!
+        if common.netMode() == "listen" and (#net.guests() > 0 or os.clock() - hadGuestsAt < 25) then
             expectGuest = true
             tell("load")
         end
@@ -322,6 +335,7 @@ LoopInGameThreadWithDelay(100, function()
     if OFF then return end
     local mode = common.netMode()
     if mode == "listen" then
+        if #net.guests() > 0 then hadGuestsAt = os.clock() end
         for a, c in pairs(clocks) do
             local pc = common.resolve(c.lease)
             if not pc then clocks[a] = nil
