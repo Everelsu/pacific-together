@@ -431,13 +431,17 @@ end
 
 function M.getTopLight(cm)
     if not valid(cm) then return false end
-    local ok, v = pcall(function()
-        local o = {}
-        cm:GetCarTopLightVariable(o)
-        for _, val in pairs(o) do return val == true end
-        return cm.CarTopLightOnOff == true
-    end)
+    local ok, v = pcall(function() return cm.CarTopLightOnOff == true end)
     return ok and v == true
+end
+
+function M.setTopLight(car, cm, want)
+    if not (valid(car) and valid(cm)) then return end
+    pcall(function()
+        cm:SetCarTopLightVariable(want)
+        -- FromLoad=true applies CarTopLightOnOff (light, icon, text, ElectronicUpdate_TopLight) idempotently without toggling!
+        car:TopLightUpdate(true)
+    end)
 end
 
 function M.playGearAnim(car, targetState)
@@ -829,7 +833,7 @@ net.on("g.car.ctl", function(pc, what)
         if not isSeated and dist(char:K2_GetActorLocation(), car:K2_GetActorLocation()) > 550 then return end
         local want = tlVal == "1"
         if M.getTopLight(cm) ~= want then
-            pcall(function() car:TopLightUpdate(false) end)
+            M.setTopLight(car, cm, want)
             log("PT|car dashboard toplight=%s", tlVal)
         end
         return
@@ -1322,7 +1326,7 @@ local function applyState(data)
         if topLight ~= nil then
             M.hostTopLight = topLight and 1 or 0
             if now() > (M.topLightHold or 0) and M.getTopLight(cm) ~= topLight then
-                pcall(function() car:TopLightUpdate(false) end)
+                M.setTopLight(car, cm, topLight)
             end
         end
     end
@@ -1572,16 +1576,14 @@ local function hookAll()
         end
     end
     if not M.hookedBP.TopLightUpdate then
-        M.hookedBP.TopLightUpdate = pcall(RegisterHook, "/Game/Characters/PlayerCar/BP_PlayerCarNew.BP_PlayerCarNew_C:TopLightUpdate", function(self, fromLoad)
+        -- Hook SetCarTopLightVariable directly: receives the exact new bool value (immune to Pre/Post toggle inversion!)
+        M.hookedBP.TopLightUpdate = pcall(RegisterHook, "/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:SetCarTopLightVariable", function(self, arg)
             if applyingState or common.netMode() ~= "client" then return end
-            if not same(self:get(), theCar(false)) then return end
-            local okF, fl = pcall(function() return fromLoad:get() end)
-            if okF and fl then return end
-            local cm = carManager()
-            if not cm then return end
-            -- Post-hook: TopLightUpdate already toggled CarTopLightOnOff to the new state!
-            local want = M.getTopLight(cm)
-            M.topLightHold = now() + 1.0
+            if not same(self:get(), carManager()) then return end
+            local ok, want = pcall(function() return arg:get() == true end)
+            if not ok then return end
+            if M.hostTopLight ~= nil and (want and 1 or 0) == M.hostTopLight then return end
+            M.topLightHold = now() + 1.2
             net.toHost("g.car.ctl", "toplight=" .. (want and 1 or 0))
         end)
         if not M.hookedBP.TopLightUpdate then allHooked = false end

@@ -2,16 +2,22 @@
 # ...-nexus.zip, the same without the launcher: VirusTotal flags the launcher (10/61 MSILHeracles, Bitdefender engines), not the rest (0/66).
 # Not one exe with the package embedded: Defender flagged that as Wacatac.C!ml (0.9.0).
 # Bundles the exact UE4SS build the tests run on (MIT, its LICENSE goes along) minus its debug symbols and docs.
-param([string]$UE4SSZip = "$PSScriptRoot\..\..\local\cache\ue4ss\zDEV-UE4SS_v3.0.1-1181-g83330635.zip")
+param(
+    [string]$UE4SSZip = "$PSScriptRoot\..\..\local\cache\ue4ss\zDEV-UE4SS_v3.0.1-1181-g83330635.zip",
+    [string]$UE4SSDir = "",
+    [switch]$AllowDirty
+)
 $ErrorActionPreference = "Stop"
 $Repo = (Resolve-Path "$PSScriptRoot\..\..").Path
-if ((Get-FileHash $UE4SSZip).Hash -ne "82378CD7F679D055026286F11347355AC67C712F21EB892060C902BB0184B907") { throw "UE4SS zip hash mismatch: $UE4SSZip" }
+if (-not $UE4SSDir) {
+    if ((Get-FileHash $UE4SSZip).Hash -ne "82378CD7F679D055026286F11347355AC67C712F21EB892060C902BB0184B907") { throw "UE4SS zip hash mismatch: $UE4SSZip" }
+}
 $coopPak = Join-Path $Repo "local\pak_patch\PT_Coop_P.pak"
 if (-not (Test-Path -LiteralPath $coopPak -PathType Leaf)) { throw "Native seats require PT_Coop_P.pak. Build tools/pak-patch/build_coop_pak.py --build-only first." }
 $mod = Join-Path $Repo "mod\PacificTogether"
 $native = Join-Path $Repo "mod\PacificTogetherNative"
 if (-not (Test-Path "$native\dlls\main.dll")) { throw "build the native layer first (tools\build-native.cmd)" }
-if (git -C $Repo status --porcelain -- mod) { throw "mod/ has uncommitted changes; commit first so the zip name matches its contents" }
+if (-not $AllowDirty -and (git -C $Repo status --porcelain -- mod)) { throw "mod/ has uncommitted changes; commit first so the zip name matches its contents" }
 
 $version = [regex]::Match((Get-Content "$mod\Scripts\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
 $name = "PacificTogether-$version-dev-$(git -C $Repo rev-parse --short HEAD)"
@@ -19,8 +25,15 @@ $stage = Join-Path $Repo "dist\$name"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 $game = New-Item -ItemType Directory -Force "$stage\game"
 
-Expand-Archive $UE4SSZip $game
-Remove-Item "$game\ue4ss\UE4SS.pdb", "$game\ue4ss\Docs", "$game\ue4ss\Changelog.md", "$game\ue4ss\README.md" -Recurse -Force
+if ($UE4SSDir) {
+    Copy-Item (Join-Path $UE4SSDir "dwmapi.dll") $game -Force
+    Copy-Item (Join-Path $UE4SSDir "ue4ss") $game -Recurse -Force
+    Remove-Item "$game\ue4ss\UE4SS.log", "$game\ue4ss\UE4SS.pdb", "$game\ue4ss\Docs", "$game\ue4ss\Changelog.md", "$game\ue4ss\README.md" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "$game\ue4ss\Mods\PacificTogether", "$game\ue4ss\Mods\PacificTogetherNative", "$game\ue4ss\Mods\PacificTogetherTest" -Recurse -Force -ErrorAction SilentlyContinue
+} else {
+    Expand-Archive $UE4SSZip $game
+    Remove-Item "$game\ue4ss\UE4SS.pdb", "$game\ue4ss\Docs", "$game\ue4ss\Changelog.md", "$game\ue4ss\README.md" -Recurse -Force
+}
 # players get no UE4SS console windows; the log still goes to ue4ss\UE4SS.log
 $ini = "$game\ue4ss\UE4SS-settings.ini"
 (Get-Content $ini) -replace '^(ConsoleEnabled|GuiConsoleEnabled|GuiConsoleVisible) = 1', '$1 = 0' | Set-Content $ini -Encoding ascii

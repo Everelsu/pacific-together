@@ -1,9 +1,6 @@
 name: Build & Release Pacific Together
 
 on:
-  push:
-    branches: [ main ]
-    tags: [ 'v*' ]
   workflow_dispatch:
     inputs:
       prerelease:
