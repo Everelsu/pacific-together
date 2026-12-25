@@ -52,6 +52,8 @@ if ([IO.File]::ReadAllText("$ndst\dlls\main.dll", [Text.Encoding]::ASCII) -match
 }
 
 Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\install.cmd", "$PSScriptRoot\README.txt", "$PSScriptRoot\GUIDE.md", "$Repo\CHANGELOG.md", "$Repo\LICENSE" $stage
+$paks = New-Item -ItemType Directory -Force "$stage\paks"
+Copy-Item "$Repo\local\pak_patch\PT_Coop_P.pak", "$Repo\local\menu-pak\PT_Multiplayer_P.pak" $paks
 & "$PSScriptRoot\build-app.ps1" -Out "$stage\PacificTogether.exe"
 
 $zip = "$Repo\dist\$name.zip"

@@ -5,7 +5,16 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ## [Unreleased]
 
+### Added
+
+- Open Multiplayer below Play. Host through the standard save picker with a 2–4 player limit and LAN or Steam visibility settings.
+- Join by IPv4 address or pick a discovered local lobby. The multiplayer screen also sets your nickname.
+- Ship the multiplayer entry and lobby as cooked Unreal widgets in `PT_Multiplayer_P.pak`.
+
 ### Fixed
+
+- Replace the launcher with a game-folder installer and uninstaller. Uninstall preserves saves, shared UE4SS files and other mods.
+- Search all active IPv4 broadcast interfaces for local games, including when a VPN is the default route.
 
 - Sanitize repeated guest handshakes before the game writes the display name. Repair stale guest camera and movement state after spawning into a zone.
 - Mirror visible quest markers on the garage map when the host board has rendered them.

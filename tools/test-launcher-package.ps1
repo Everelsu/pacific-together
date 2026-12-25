@@ -19,32 +19,8 @@ foreach ($f in 'PacificTogether.exe', 'install.ps1', 'README.txt', 'GUIDE.md', '
 }
 $asm = [Reflection.Assembly]::LoadFile("$cache\PacificTogether.exe")
 Check ($null -eq $asm.GetManifestResourceStream('payload.zip')) 'launcher carries no embedded payload'
-$app = $asm.GetType('App', $true)
-$flags = [Reflection.BindingFlags]'Static,NonPublic'
-function Call($name, $params) {
-    $values = @($params | ForEach-Object { $_.PSObject.BaseObject })
-    $app.GetMethod($name, $flags).Invoke($null, [object[]]$values)
-}
-
-$bin = Join-Path $root 'launch-probe'
-New-Item -ItemType Directory -Path $bin | Out-Null
-$source = Join-Path $root 'Probe.cs'
-[IO.File]::WriteAllText($source, 'class Probe { static void Main() { System.IO.File.WriteAllText("launch.txt", System.Environment.CurrentDirectory); } }')
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe "/out:$bin\PenDriverPro-Win64-Shipping.exe" $source
-if ($LASTEXITCODE) { throw 'probe compiler failed' }
-$info = Call 'GameStartInfo' @($bin, $false)
-Check ($info.FileName -eq "$bin\PenDriverPro-Win64-Shipping.exe") 'direct launch selects the chosen copy'
-Check ($info.WorkingDirectory -eq $bin) 'direct launch uses the game binary directory'
-[Diagnostics.Process]::Start($info).WaitForExit()
-Check ((Get-Content "$bin\launch.txt" -Raw) -eq $bin) 'selected executable actually runs in that directory'
-$steam = Call 'SteamExe' @()
-if ($steam) {
-    $info = Call 'GameStartInfo' @($bin, $true)
-    Check ($info.FileName -eq $steam -and $info.Arguments -eq '-applaunch 1458140') 'Steam mode builds the explicit app launch command'
-}
-
 Check ((Get-FileHash $GameExe).Hash -eq '568BB63476C6DE5FC2B1878572A655DD631DD25BB44FE304E3D96A51F6B98F7E') 'supported game executable'
-$game = Join-Path $root 'isolated-game'
+$game = Join-Path $root 'Isolated Pacific Drive'
 $gameBin = Join-Path $game 'PenDriverPro\Binaries\Win64'
 New-Item -ItemType Directory -Force $gameBin | Out-Null
 Copy-Item -LiteralPath $GameExe -Destination "$gameBin\PenDriverPro-Win64-Shipping.exe"
@@ -52,9 +28,39 @@ Copy-Item -LiteralPath $GameExe -Destination "$gameBin\PenDriverPro-Win64-Shippi
 if ($LASTEXITCODE) { throw 'isolated installation failed' }
 $module = Join-Path $gameBin 'ue4ss\Mods\PacificTogether\Scripts\worldclock.lua'
 Check (Test-Path $module) 'mod installs into the isolated copy'
+foreach ($pak in 'PT_Coop_P.pak', 'PT_Multiplayer_P.pak') {
+    $installedPak = Join-Path $game "PenDriverPro\Content\Paks\~mods\$pak"
+    Check (Test-Path -LiteralPath $installedPak) "installer placed $pak in ~mods"
+    Check ((Get-FileHash -LiteralPath $installedPak).Hash -eq (Get-FileHash -LiteralPath "$cache\paks\$pak").Hash) "installed $pak matches bundled file"
+}
+$otherMod = Join-Path $gameBin 'ue4ss\Mods\ExampleMod'
+$otherPak = Join-Path $game 'PenDriverPro\Content\Paks\~mods\ExampleMod.pak'
+$config = Join-Path $gameBin 'ue4ss\UE4SS-settings.ini'
+$join = Join-Path $gameBin 'ue4ss\Mods\PacificTogether\join.txt'
+$saves = Join-Path $game 'PenDriverPro\Saved\SaveGames'
+New-Item -ItemType Directory -Path $otherMod, $saves | Out-Null
+Set-Content (Join-Path $otherMod 'enabled.txt') 'enabled'
+Set-Content $otherPak 'unrelated pak'
+Set-Content (Join-Path $saves 'test.sav') 'test save'
+Set-Content $join '127.0.0.1:7777'
+Add-Content $config '; personal settings'
+$settingsHash = (Get-FileHash -LiteralPath $config).Hash
 Remove-Item -LiteralPath $module
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$cache\install.ps1" -GameDir $game -Join '127.0.0.1:7777'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$cache\install.ps1" -GameDir $game
 if ($LASTEXITCODE) { throw 'isolated repair failed' }
 Check (Test-Path $module) 'same-version install repairs missing feature files'
-Check ((Get-Content "$gameBin\ue4ss\Mods\PacificTogether\join.txt" -Raw) -eq '127.0.0.1:7777') 'direct-IP configuration is written to the selected copy'
+Check (!(Test-Path -LiteralPath $join)) 'upgrade clears legacy auto-join configuration'
+Check ((Get-FileHash -LiteralPath $config).Hash -eq $settingsHash) 'repair keeps existing UE4SS settings'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$cache\install.ps1" -GameDir $game -Uninstall
+if ($LASTEXITCODE) { throw 'isolated uninstall failed' }
+foreach ($mod in 'PacificTogether', 'PacificTogetherNative') {
+    Check (!(Test-Path -LiteralPath "$gameBin\ue4ss\Mods\$mod")) "uninstall removed $mod"
+}
+foreach ($pak in 'PT_Coop_P.pak', 'PT_Multiplayer_P.pak') {
+    Check (!(Test-Path -LiteralPath (Join-Path $game "PenDriverPro\Content\Paks\~mods\$pak"))) "uninstall removed $pak"
+}
+foreach ($kept in "$otherMod\enabled.txt", $otherPak, "$saves\test.sav", "$gameBin\ue4ss\UE4SS.dll", "$gameBin\dwmapi.dll") {
+    Check (Test-Path -LiteralPath $kept -PathType Leaf) "uninstall kept $(Split-Path -Leaf $kept)"
+}
+Check ((Get-FileHash -LiteralPath $config).Hash -eq $settingsHash) 'uninstall keeps existing UE4SS settings'
 Write-Output "Results: $root"

@@ -46,8 +46,7 @@ and both need the **same mod version**.
 1. **Download** the latest zip from [Releases](https://github.com/ikeepcalm/pacific-together/releases) and unpack it
    anywhere (for example, your Desktop).
 2. **Close the game.** Open **`PacificTogether.exe`**. It finds your game folder; check that it is right.
-3. Choose **Host** and click **Install & play**. *(Both players pick Host when joining through Steam - "Host" just
-   means "no IP address needed".)*
+3. Click **Install**, then start Pacific Drive through Steam.
 
 Windows may warn that the launcher is from an unknown publisher: click **More info → Run anyway**.
 
@@ -55,14 +54,14 @@ Windows may warn that the launcher is from an unknown publisher: click **More in
 
 **Through Steam (easiest)**
 
-1. The host starts the game and **loads a save**.
+1. The host opens **Multiplayer** below **Play**, enables Steam, then selects **Create lobby** and picks a save.
 2. The guest starts the game too, then either accepts the host's **Steam invite**, or right-clicks the host in the
    Steam friends list and picks **Join game**.
 
-**By IP address**
+**Over LAN or by IP address**
 
-1. In the launcher, the host picks **Host**; the guest picks **Join** and types the host's IP address.
-2. The host loads a save; the guest connects from the main menu.
+1. The host opens **Multiplayer**, sets the player limit, selects **Create lobby** and picks a save.
+2. The guest opens **Multiplayer**, sets a nickname and selects the host under **Local games**, or enters the host's IP address.
 3. The host may need to forward **UDP port 7777** on their router (or you can both use a LAN or a VPN such as Radmin or
    ZeroTier).
 

@@ -1,8 +1,7 @@
 # Installs (or removes) Pacific Together into the Steam copy of Pacific Drive. Run from the unpacked zip:
-#   install.cmd                      host: you start the game and your friend joins you
-#   install.cmd -Join 100.64.1.2     guest: joins that host when the game reaches the main menu
-#   install.cmd -Uninstall           removes UE4SS and the mod; saves are left alone
-#   install.ps1 -Find                prints the game folder it would use (for launcher.ps1)
+#   install.cmd                      installs or repairs the mod
+#   install.cmd -Uninstall           removes Pacific Together
+#   install.ps1 -Find                prints the detected game folder
 param(
     [string]$Join = "",
     [string]$GameDir = "",
@@ -26,24 +25,69 @@ if (-not $GameDir) {
     if ($Find) { return $GameDir }
     if (-not $GameDir) { throw "Pacific Drive not found in your Steam libraries. Run again with -GameDir `"<folder with PenDriverPro>`"" }
 }
+$GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
 $bin = Join-Path $GameDir "PenDriverPro\Binaries\Win64"
 $exe = Join-Path $bin "PenDriverPro-Win64-Shipping.exe"
-if (-not (Test-Path $exe)) { throw "not a Pacific Drive folder: $GameDir" }
-if (Get-Process PenDriverPro* -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$GameDir*" }) { throw "close Pacific Drive first" }
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "not a Pacific Drive folder: $GameDir" }
+if (Get-Process PenDriverPro* -ErrorAction SilentlyContinue | Where-Object { !$_.Path -or $_.Path -eq $exe }) { throw "close Pacific Drive first" }
 Write-Host "Game: $GameDir"
 
-# the startup movies (Ironwood, Kepler, Unreal, Wwise, disclaimer) play for a while at every start. The engine plays only the ones
-# it finds in Content\Movies itself (MoviePlayerSettings.StartupMovies, matched by name), so they wait in a subfolder while the mod is in
+$modNames = @('PacificTogether', 'PacificTogetherNative')
+$modDir = Join-Path $bin 'ue4ss\Mods'
+$modsDir = Join-Path $GameDir 'PenDriverPro\Content\Paks\~mods'
+$pakNames = @('PT_Coop_P.pak', 'PT_Multiplayer_P.pak')
 $movies = Join-Path $GameDir "PenDriverPro\Content\Movies"
 $skipped = Join-Path $movies "PacificTogether-skipped"
 
+function Assert-GamePath($path) {
+    $current = [IO.Path]::GetFullPath($path)
+    if (!$current.StartsWith($GameDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Path is outside the selected game folder: $current"
+    }
+    while ($current -ne $GameDir) {
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Path is redirected: $current" }
+        }
+        $parent = Split-Path -LiteralPath $current
+        $current = $parent
+    }
+}
+
+function Assert-PlainTree($path) {
+    if (!(Test-Path -LiteralPath $path -PathType Container)) { return }
+    foreach ($item in Get-ChildItem -LiteralPath $path -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Path is redirected: $($item.FullName)" }
+        if ($item.PSIsContainer) { Assert-PlainTree $item.FullName }
+    }
+}
+
+foreach ($mod in $modNames) {
+    $path = Join-Path $modDir $mod
+    Assert-GamePath $path
+    Assert-PlainTree $path
+}
+foreach ($pak in $pakNames) { Assert-GamePath (Join-Path $modsDir $pak) }
+
 if ($Uninstall) {
-    if (Test-Path $skipped) { Move-Item (Join-Path $skipped "*") $movies -Force; Remove-Item $skipped -Force }
-    Remove-Item (Join-Path $bin "dwmapi.dll") -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $bin "steam_appid.txt") -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $bin "ue4ss") -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $GameDir "PenDriverPro\Content\Paks\~mods\PT_Coop_P.pak") -Force -ErrorAction SilentlyContinue
-    Write-Host "Removed. Your saves were not touched."
+    # Older installers moved the intro movies. Restore missing originals without replacing existing files.
+    Assert-GamePath $skipped
+    if (Test-Path -LiteralPath $skipped -PathType Container) {
+        foreach ($intro in Get-ChildItem -LiteralPath $skipped -File -Filter 'Intro_Segment_*') {
+            $target = Join-Path $movies $intro.Name
+            if (!(Test-Path -LiteralPath $target)) { Move-Item -LiteralPath $intro.FullName -Destination $target }
+        }
+        if (!(Get-ChildItem -LiteralPath $skipped -Force)) { Remove-Item -LiteralPath $skipped }
+    }
+    foreach ($mod in $modNames) {
+        $path = Join-Path $modDir $mod
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+    foreach ($pak in $pakNames) {
+        $path = Join-Path $modsDir $pak
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+    }
+    Write-Host "Pacific Together removed. Saves and other UE4SS mods were kept."
     exit 0
 }
 
@@ -51,20 +95,15 @@ if ((Get-FileHash $exe).Hash -ne $ExeSha -and -not $Force) {
     throw "your game build differs from the one this mod was tested on (Steam probably updated it). Wait for a new mod build, or run with -Force at your own risk."
 }
 
-$pakSrc = Join-Path $PSScriptRoot "paks\PT_Coop_P.pak"
-if (-not (Test-Path -LiteralPath $pakSrc -PathType Leaf)) { throw "Package incomplete. Native seats require paks\PT_Coop_P.pak." }
-$stamp = "ue4ss\Mods\PacificTogether\version.txt"
-$installed = Get-Content (Join-Path $bin $stamp) -ErrorAction SilentlyContinue
-$source = Join-Path $PSScriptRoot "game"
-$required = @('dwmapi.dll', 'ue4ss\UE4SS.dll')
-foreach ($mod in @('PacificTogether', 'PacificTogetherNative')) {
-    $required += Get-ChildItem (Join-Path $source "ue4ss\Mods\$mod") -Recurse -File | ForEach-Object { $_.FullName.Substring($source.Length + 1) }
+$source = Join-Path $PSScriptRoot 'game'
+foreach ($packed in @('game\dwmapi.dll', 'game\ue4ss\UE4SS.dll',
+    'game\ue4ss\Mods\PacificTogether\Scripts\main.lua', 'game\ue4ss\Mods\PacificTogether\version.txt',
+    'game\ue4ss\Mods\PacificTogetherNative\dlls\main.dll') + @($pakNames | ForEach-Object { "paks\$_" })) {
+    if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $packed) -PathType Leaf)) { throw "Package incomplete: $packed" }
 }
-$missing = @($required | Where-Object {
-    $target = Join-Path $bin $_
-    -not (Test-Path -LiteralPath $target -PathType Leaf) -or (Get-Item -LiteralPath $target).Length -ne (Get-Item -LiteralPath (Join-Path $source $_)).Length
-})
-if ($installed -ne (Get-Content (Join-Path $PSScriptRoot "game\$stamp")) -or $missing.Count -gt 0) {
+$stamp = "ue4ss\Mods\PacificTogether\version.txt"
+$installed = Get-Content -LiteralPath (Join-Path $bin $stamp) -Raw -ErrorAction SilentlyContinue
+if ($installed -ne (Get-Content -LiteralPath (Join-Path $source $stamp) -Raw)) {
     # one backup per install of a new build, before the modded game ever runs
     $saved = Join-Path $env:LOCALAPPDATA "PenDriverPro\Saved"
     if (Test-Path $saved) {
@@ -72,25 +111,33 @@ if ($installed -ne (Get-Content (Join-Path $PSScriptRoot "game\$stamp")) -or $mi
         Compress-Archive -Path $saved -DestinationPath $backup
         Write-Host "Saves backed up to $backup"
     }
-    # older builds kept main.dll in the Lua mod's folder; left there it would load twice
-    Remove-Item (Join-Path $bin "ue4ss\Mods\PacificTogether\dlls") -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item (Join-Path $PSScriptRoot "game\*") $bin -Recurse -Force
 }
-$modsDir = Join-Path $GameDir "PenDriverPro\Content\Paks\~mods"
+$loader = Join-Path $bin 'dwmapi.dll'
+Assert-GamePath $loader
+if (!(Test-Path -LiteralPath $loader)) { Copy-Item -LiteralPath (Join-Path $source 'dwmapi.dll') -Destination $loader }
+$runtime = Join-Path $bin 'ue4ss'
+if (!(Test-Path -LiteralPath $runtime)) {
+    Copy-Item -LiteralPath (Join-Path $source 'ue4ss') -Destination $runtime -Recurse
+} elseif (!(Test-Path -LiteralPath (Join-Path $runtime 'UE4SS.dll') -PathType Leaf)) {
+    Copy-Item -LiteralPath (Join-Path $source 'ue4ss\UE4SS.dll') -Destination $runtime
+}
+New-Item -ItemType Directory -Force -Path $modDir | Out-Null
+foreach ($mod in $modNames) {
+    Copy-Item -LiteralPath (Join-Path $source "ue4ss\Mods\$mod") -Destination $modDir -Recurse -Force
+}
+# The current native module ships separately, while early versions stored main.dll under the Lua mod.
+$legacyDll = Join-Path $modDir 'PacificTogether\dlls\main.dll'
+if (Test-Path -LiteralPath $legacyDll -PathType Leaf) { Remove-Item -LiteralPath $legacyDll -Force }
 New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
-Copy-Item $pakSrc (Join-Path $modsDir "PT_Coop_P.pak") -Force
-Write-Host "Installed PT_Coop_P.pak into ~mods."
-if (Test-Path $movies) {
-    $intro = Get-ChildItem $movies -File -Filter "Intro_Segment_*"
-    if ($intro) { New-Item -ItemType Directory $skipped -Force | Out-Null; $intro | Move-Item -Destination $skipped -Force; Write-Host "Intro movies skipped." }
+foreach ($pak in $pakNames) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "paks\$pak") -Destination (Join-Path $modsDir $pak) -Force
 }
-# lets the exe start directly (launcher, shortcut) instead of restarting itself through Steam, as in the test copies
-[IO.File]::WriteAllText((Join-Path $bin "steam_appid.txt"), "1458140")
+Write-Host "Installed the vehicle and multiplayer menu paks into ~mods."
 $joinFile = Join-Path $bin "ue4ss\Mods\PacificTogether\join.txt"
 if ($Join) {
     [IO.File]::WriteAllText($joinFile, $Join)
     Write-Host "Installed as GUEST: the game joins $Join from the main menu."
 } else {
     Remove-Item $joinFile -Force -ErrorAction SilentlyContinue
-    Write-Host "Installed as HOST: load your save, your friend joins you."
+    Write-Host "Installed. In Pacific Drive, open Multiplayer to create or join a lobby."
 }

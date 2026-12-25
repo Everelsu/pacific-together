@@ -19,7 +19,13 @@
 
 #ifndef PT_MOTIONBIN_SELF_TEST
 #include "transport.hpp"
+#include <Unreal/UObject.hpp>
+#include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 using RC::LuaMadeSimple::Lua;
+using namespace RC::Unreal;
 #endif
 
 namespace
@@ -853,6 +859,247 @@ auto motion_bin_register(const Lua& lua) -> void
         l.set_bool(out.still);
         return 29;
     });
+
+#ifndef PT_MOTIONBIN_SELF_TEST
+    // Native C++ 60 Hz wheel pose read/broadcast & apply: eliminates ~21 Lua->UFunction calls and 13 table
+    // allocations per frame while using the exact same UE4 KismetMathLibrary math and UFunction layouts.
+    struct Vec3f { float x, y, z; };
+    struct Rot3f { float pitch, yaw, roll; };
+    struct WheelUApi
+    {
+        bool resolved = false, ok = false;
+        UObject* kml = nullptr;
+        UFunction *fnGetTransform = nullptr, *fnGetCompLoc = nullptr, *fnGetCompRot = nullptr;
+        UFunction *fnSetWorldLocRot = nullptr;
+        UFunction *fnXformLoc = nullptr, *fnXformRot = nullptr;
+        UFunction *fnInvXformLoc = nullptr, *fnInvXformRot = nullptr, *fnComposeRot = nullptr;
+        UFunction *fnAngPos = nullptr, *fnAngVel = nullptr;
+        int offGetTransformRet = -1, sizeTransform = 0;
+        int offGetLocRet = -1, offGetRotRet = -1;
+        int offSetLoc = -1, offSetRot = -1, offSetSweep = -1, offSetTeleport = -1;
+        int offXL_T = -1, offXL_L = -1, offXL_Ret = -1;
+        int offXR_T = -1, offXR_R = -1, offXR_Ret = -1;
+        int offIXL_T = -1, offIXL_L = -1, offIXL_Ret = -1;
+        int offIXR_T = -1, offIXR_R = -1, offIXR_Ret = -1;
+        int offCR_A = -1, offCR_B = -1, offCR_Ret = -1;
+        int offAngPosRet = -1, offAngVelRet = -1;
+
+        static int propOff(UFunction* fn, const wchar_t* name, int* outSize = nullptr)
+        {
+            if (!fn) return -1;
+            auto* p = fn->GetPropertyByNameInChain(name);
+            if (!p) return -1;
+            if (outSize) *outSize = p->GetSize();
+            return p->GetOffset_Internal();
+        }
+        bool ready()
+        {
+            if (resolved) return ok;
+            resolved = true;
+            kml = UObjectGlobals::StaticFindObject(nullptr, nullptr, STR("/Script/Engine.Default__KismetMathLibrary"));
+            fnGetTransform = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.Actor:GetTransform"));
+            fnGetCompLoc = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            fnGetCompRot = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"));
+            fnSetWorldLocRot = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.SceneComponent:K2_SetWorldLocationAndRotation"));
+            fnXformLoc = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.KismetMathLibrary:TransformLocation"));
+            fnXformRot = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.KismetMathLibrary:TransformRotation"));
+            fnInvXformLoc = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.KismetMathLibrary:InverseTransformLocation"));
+            fnInvXformRot = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.KismetMathLibrary:InverseTransformRotation"));
+            fnComposeRot = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Engine.KismetMathLibrary:ComposeRotators"));
+            offGetTransformRet = propOff(fnGetTransform, STR("ReturnValue"), &sizeTransform);
+            offGetLocRet = propOff(fnGetCompLoc, STR("ReturnValue"));
+            offGetRotRet = propOff(fnGetCompRot, STR("ReturnValue"));
+            offSetLoc = propOff(fnSetWorldLocRot, STR("NewLocation"));
+            offSetRot = propOff(fnSetWorldLocRot, STR("NewRotation"));
+            offSetSweep = propOff(fnSetWorldLocRot, STR("bSweep"));
+            offSetTeleport = propOff(fnSetWorldLocRot, STR("bTeleport"));
+            offXL_T = propOff(fnXformLoc, STR("T")); offXL_L = propOff(fnXformLoc, STR("Location")); offXL_Ret = propOff(fnXformLoc, STR("ReturnValue"));
+            offXR_T = propOff(fnXformRot, STR("T")); offXR_R = propOff(fnXformRot, STR("Rotation")); offXR_Ret = propOff(fnXformRot, STR("ReturnValue"));
+            offIXL_T = propOff(fnInvXformLoc, STR("T")); offIXL_L = propOff(fnInvXformLoc, STR("Location")); offIXL_Ret = propOff(fnInvXformLoc, STR("ReturnValue"));
+            offIXR_T = propOff(fnInvXformRot, STR("T")); offIXR_R = propOff(fnInvXformRot, STR("Rotation")); offIXR_Ret = propOff(fnInvXformRot, STR("ReturnValue"));
+            offCR_A = propOff(fnComposeRot, STR("A")); offCR_B = propOff(fnComposeRot, STR("B")); offCR_Ret = propOff(fnComposeRot, STR("ReturnValue"));
+            ok = kml && fnGetTransform && fnGetCompLoc && fnGetCompRot && fnSetWorldLocRot &&
+                 fnXformLoc && fnXformRot && fnInvXformLoc && fnInvXformRot && fnComposeRot &&
+                 sizeTransform > 0 && sizeTransform <= 64 &&
+                 offGetTransformRet >= 0 && offGetLocRet >= 0 && offGetRotRet >= 0 &&
+                 offSetLoc >= 0 && offSetRot >= 0 && offSetSweep >= 0 && offSetTeleport >= 0 &&
+                 offXL_T >= 0 && offXL_L >= 0 && offXL_Ret >= 0 &&
+                 offXR_T >= 0 && offXR_R >= 0 && offXR_Ret >= 0 &&
+                 offIXL_T >= 0 && offIXL_L >= 0 && offIXL_Ret >= 0 &&
+                 offIXR_T >= 0 && offIXR_R >= 0 && offIXR_Ret >= 0 &&
+                 offCR_A >= 0 && offCR_B >= 0 && offCR_Ret >= 0;
+            return ok;
+        }
+        bool ensureWheelBodyFns(UObject* body)
+        {
+            if (fnAngPos && fnAngVel) return true;
+            if (!body) return false;
+            fnAngPos = body->GetFunctionByNameInChain(STR("GetAngularPosition"));
+            fnAngVel = body->GetFunctionByNameInChain(STR("GetAngularVelocity"));
+            offAngPosRet = propOff(fnAngPos, STR("ReturnValue"));
+            offAngVelRet = propOff(fnAngVel, STR("ReturnValue"));
+            return fnAngPos && fnAngVel && offAngPosRet >= 0 && offAngVelRet >= 0;
+        }
+        static bool validObj(UObject* o)
+        {
+            if (!o) return false;
+            FWeakObjectPtr w(o);
+            return w.Get() == o;
+        }
+        void call(UObject* obj, UFunction* fn, void* parms) const { obj->ProcessEvent(fn, parms); }
+        bool getTransform(UObject* actor, uint8_t out64[64]) const
+        {
+            uint8_t buf[128]{};
+            if (fnGetTransform->GetParmsSize() > sizeof(buf)) return false;
+            call(actor, fnGetTransform, buf);
+            memcpy(out64, buf + offGetTransformRet, sizeTransform);
+            return true;
+        }
+        Vec3f getCompLoc(UObject* comp) const
+        {
+            uint8_t buf[64]{};
+            call(comp, fnGetCompLoc, buf);
+            Vec3f r{}; memcpy(&r, buf + offGetLocRet, sizeof(r)); return r;
+        }
+        Rot3f getCompRot(UObject* comp) const
+        {
+            uint8_t buf[64]{};
+            call(comp, fnGetCompRot, buf);
+            Rot3f r{}; memcpy(&r, buf + offGetRotRet, sizeof(r)); return r;
+        }
+        float getFloatFn(UObject* obj, UFunction* fn, int off) const
+        {
+            uint8_t buf[64]{};
+            call(obj, fn, buf);
+            float r = 0.0f; memcpy(&r, buf + off, sizeof(r)); return r;
+        }
+        Vec3f xformLoc(UFunction* fn, int offT, int offL, int offRet, const uint8_t t[64], Vec3f v) const
+        {
+            uint8_t buf[160]{};
+            memcpy(buf + offT, t, sizeTransform);
+            memcpy(buf + offL, &v, sizeof(v));
+            call(kml, fn, buf);
+            Vec3f r{}; memcpy(&r, buf + offRet, sizeof(r)); return r;
+        }
+        Rot3f xformRot(UFunction* fn, int offT, int offR, int offRet, const uint8_t t[64], Rot3f v) const
+        {
+            uint8_t buf[160]{};
+            memcpy(buf + offT, t, sizeTransform);
+            memcpy(buf + offR, &v, sizeof(v));
+            call(kml, fn, buf);
+            Rot3f r{}; memcpy(&r, buf + offRet, sizeof(r)); return r;
+        }
+        Rot3f composeRot(Rot3f a, Rot3f b) const
+        {
+            uint8_t buf[96]{};
+            memcpy(buf + offCR_A, &a, sizeof(a));
+            memcpy(buf + offCR_B, &b, sizeof(b));
+            call(kml, fnComposeRot, buf);
+            Rot3f r{}; memcpy(&r, buf + offCR_Ret, sizeof(r)); return r;
+        }
+        void setWorldLocRot(UObject* comp, Vec3f loc, Rot3f rot) const
+        {
+            std::vector<uint8_t> buf(fnSetWorldLocRot->GetParmsSize(), 0);
+            memcpy(buf.data() + offSetLoc, &loc, sizeof(loc));
+            memcpy(buf.data() + offSetRot, &rot, sizeof(rot));
+            buf[offSetSweep] = 0;
+            buf[offSetTeleport] = 1;
+            call(comp, fnSetWorldLocRot, buf.data());
+        }
+    };
+    static WheelUApi g_wheel_api;
+    static struct {
+        bool valid = false;
+        double at = 0.0;
+        uint8_t ct[64]{};
+        WheelPoseOut pose{};
+    } g_wheel_parked;
+
+    // PTNative_WheelMotionApply(car_addr, m1, m2, m3, m4) -> bool (true if sampled & applied/skipped while parked)
+    lua.register_function("PTNative_WheelMotionApply", [](const Lua& l) -> int {
+        if (!g_wheel_api.ready() || l.get_stack_size() < 5) { l.set_bool(false); return 1; }
+        auto* car = reinterpret_cast<UObject*>(static_cast<uintptr_t>(l.get_integer()));
+        UObject* meshes[4]{};
+        for (int i = 0; i < 4; ++i)
+            meshes[i] = reinterpret_cast<UObject*>(static_cast<uintptr_t>(l.get_integer()));
+        if (!WheelUApi::validObj(car)) { l.set_bool(false); return 1; }
+        WheelPoseOut out{};
+        const double now = qpc_now();
+        {
+            std::lock_guard lock(g_mb_mx);
+            out = g_wheels.sample(now);
+        }
+        if (!out.valid) { l.set_bool(false); return 1; }
+        uint8_t ct[64]{};
+        if (!g_wheel_api.getTransform(car, ct)) { l.set_bool(false); return 1; }
+        if (out.still && g_wheel_parked.valid && (now - g_wheel_parked.at) < 0.25 &&
+            memcmp(ct, g_wheel_parked.ct, g_wheel_api.sizeTransform) == 0 &&
+            memcmp(&out, &g_wheel_parked.pose, sizeof(out)) == 0)
+        {
+            l.set_bool(true);
+            return 1;
+        }
+        g_wheel_parked.valid = true;
+        g_wheel_parked.at = now;
+        memcpy(g_wheel_parked.ct, ct, g_wheel_api.sizeTransform);
+        g_wheel_parked.pose = out;
+        constexpr double RAD2DEG = 180.0 / PI;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!WheelUApi::validObj(meshes[i])) continue;
+            Vec3f lp{static_cast<float>(out.px[i]), static_cast<float>(out.py[i]), static_cast<float>(out.pz[i])};
+            Rot3f steering{static_cast<float>(out.pitch[i]), static_cast<float>(out.yaw[i]), static_cast<float>(out.roll[i])};
+            Rot3f rolling{static_cast<float>(-out.phase[i] * RAD2DEG), 0.0f, 0.0f};
+            Vec3f wp = g_wheel_api.xformLoc(g_wheel_api.fnXformLoc, g_wheel_api.offXL_T, g_wheel_api.offXL_L, g_wheel_api.offXL_Ret, ct, lp);
+            Rot3f lr = g_wheel_api.composeRot(rolling, steering);
+            Rot3f wr = g_wheel_api.xformRot(g_wheel_api.fnXformRot, g_wheel_api.offXR_T, g_wheel_api.offXR_R, g_wheel_api.offXR_Ret, ct, lr);
+            g_wheel_api.setWorldLocRot(meshes[i], wp, wr);
+        }
+        l.set_bool(true);
+        return 1;
+    });
+
+    // PTNative_WheelMotionBroadcast(world_token, car_addr, m1..m4, b1..b4) -> bool
+    lua.register_function("PTNative_WheelMotionBroadcast", [](const Lua& l) -> int {
+        if (!g_wheel_api.ready() || l.get_stack_size() < 10) { l.set_bool(false); return 1; }
+        auto tok = lua_str_arg(l);
+        if (tok.empty()) { l.set_bool(false); return 1; }
+        auto* car = reinterpret_cast<UObject*>(static_cast<uintptr_t>(l.get_integer()));
+        UObject* meshes[4]{};
+        UObject* bodies[4]{};
+        for (int i = 0; i < 4; ++i) meshes[i] = reinterpret_cast<UObject*>(static_cast<uintptr_t>(l.get_integer()));
+        for (int i = 0; i < 4; ++i) bodies[i] = reinterpret_cast<UObject*>(static_cast<uintptr_t>(l.get_integer()));
+        if (!WheelUApi::validObj(car)) { l.set_bool(false); return 1; }
+        for (int i = 0; i < 4; ++i)
+            if (!WheelUApi::validObj(meshes[i]) || !WheelUApi::validObj(bodies[i])) { l.set_bool(false); return 1; }
+        if (!g_wheel_api.ensureWheelBodyFns(bodies[0])) { l.set_bool(false); return 1; }
+        uint8_t ct[64]{};
+        if (!g_wheel_api.getTransform(car, ct)) { l.set_bool(false); return 1; }
+        constexpr double RAD2DEG = 180.0 / PI;
+        WheelEntryWire w[4]{};
+        for (int i = 0; i < 4; ++i)
+        {
+            Vec3f wp = g_wheel_api.getCompLoc(meshes[i]);
+            Rot3f wr = g_wheel_api.getCompRot(meshes[i]);
+            Vec3f lp = g_wheel_api.xformLoc(g_wheel_api.fnInvXformLoc, g_wheel_api.offIXL_T, g_wheel_api.offIXL_L, g_wheel_api.offIXL_Ret, ct, wp);
+            Rot3f lr = g_wheel_api.xformRot(g_wheel_api.fnInvXformRot, g_wheel_api.offIXR_T, g_wheel_api.offIXR_R, g_wheel_api.offIXR_Ret, ct, wr);
+            float phase = g_wheel_api.getFloatFn(bodies[i], g_wheel_api.fnAngPos, g_wheel_api.offAngPosRet);
+            float omega = g_wheel_api.getFloatFn(bodies[i], g_wheel_api.fnAngVel, g_wheel_api.offAngVelRet);
+            Rot3f steering = g_wheel_api.composeRot({static_cast<float>(phase * RAD2DEG), 0.0f, 0.0f}, lr);
+            w[i].px = lp.x; w[i].py = lp.y; w[i].pz = lp.z;
+            w[i].pitch = steering.pitch; w[i].yaw = steering.yaw; w[i].roll = steering.roll;
+            w[i].phase = phase; w[i].omega = omega;
+        }
+        uint32_t h = fnv1a_32(tok.data(), tok.size());
+        WheelMotionWire pkt{};
+        {
+            std::lock_guard lock(g_mb_mx);
+            pkt = g_wheels.make_tx(h, qpc_now(), w);
+        }
+        l.set_bool(transport_send_raw_unreliable_all(5, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)));
+        return 1;
+    });
+#endif
 
     // --- Frame 6: Cosmetics + Antenna Batch ---
     lua.register_function("PTNative_CosmeticMotionReset", [](const Lua& l) -> int {

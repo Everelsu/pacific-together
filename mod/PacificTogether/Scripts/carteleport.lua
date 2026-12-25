@@ -130,6 +130,7 @@ local function finish(success)
     finishedDestination = common.identity(common.resolve(localDestLease)) or finishedDestination
     localActive, localDestLease, localOrigLease, attempt = false, nil, nil, nil
     net.send("g.car.tpfx", success and "E|1" or "E|0")
+    if success and PTNative_CarSyncRequestSnap then pcall(PTNative_CarSyncRequestSnap) end
     log("PT|carteleport local ended (success=%s)", tostring(success))
 end
 
@@ -211,7 +212,7 @@ LoopInGameThreadWithDelay(33, function()
     end
 
     local dfx = common.resolve(localDestLease)
-    if not dfx and t - scanAt >= 0.15 then
+    if not dfx and t - scanAt >= 0.5 then
         scanAt = t
         dfx = findLive("BP_CarTeleportDestination_C")
         if dfx then localDestLease = common.lease(dfx) end

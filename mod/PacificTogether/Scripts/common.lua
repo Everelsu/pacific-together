@@ -118,7 +118,8 @@ local SINGLE = { DrivingGameInstance = true, BP_ResourceManager_C = true, BP_Inv
     BP_CarManager_C = true, BP_StatusEffectManager_C = true, BP_ProgressionManager_C = true, BP_QuestManager_C = true,
     BP_DialogueManager_C = true, MessageSystem = true, InventorySystem = true, BP_SaveGameManager_C = true, BP_MusicManager_C = true,
     BP_ToDManager_C = true, BP_StormManager_C = true, BP_AmbienceManager_C = true, BP_Garage_LuckyJunkHeap_C = true,
-    BP_FeedbackManager_C = true, BP_HighlightManager_C = true } -- carfeel.lua: ~500 lookups a minute on a rendered host (PT|perf 2026-11-12)
+    BP_FeedbackManager_C = true, BP_HighlightManager_C = true, SpatialTickController = true,
+    BP_Carpart_Internal_GobblerScreen_C = true, UMG_GobblerScreen_C = true, BP_FoliageManager_C = true } -- carfeel.lua: ~500 lookups a minute on a rendered host (PT|perf 2026-11-12)
 local singles, singleMiss = {}, {}
 local rawFirst = FindFirstOf
 function FindFirstOf(class)
@@ -164,6 +165,20 @@ local ALL_TTL = {
     BP_Base_Hazard_C = 0.25,
     BP_Crash_Complex_Foliage_Base_C = 0.25,
     AC_PlayerHealthReceiverHelper_C = 0.25,
+    SMStateMachineComponent = 0.5,
+    BP_CarPart_Hanging_Base_C = 1.0,
+    LevelSequenceActor = 0.5,
+    UMG_RouteShape_Leg_C = 1.0,
+    BP_WorldItem_C = 0.25,
+    BP_Hazard_PhysicsGrabber_C = 0.5,
+    BP_WaypointActor_C = 0.5,
+    BP_Boon_LootCreature_C = 0.5,
+    BP_AbilityProviderComponent_C = 1.0,
+    BP_WorldStation_FriendlyDumpster_C = 1.0,
+    UMG_GobblerScreen_C = 1.0,
+    BP_LevelTransition_EnterExit_C = 1.0,
+    BP_CarTeleportDestination_C = 0.25,
+    BP_CarTeleportOrigin_C = 0.25,
 }
 local allCache, indexed = {}, {}
 local rawAll = FindAllOf
@@ -256,12 +271,15 @@ end
 function M.findPortal(key)
     local x, y, z = key:match("^(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+)$")
     if not x then return nil end
-    local best, bestD = nil, 500 * 500 -- within 5 m
+    local best, bestD, bestRep = nil, 500 * 500, false -- within 5 m; prefer host-replicated (Role == 1)
     for _, p in ipairs(FindAllOf("BP_LevelTransition_ExitPortal_C") or {}) do
         if live(p) then
             local l = p:K2_GetActorLocation()
             local d = (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2
-            if d < bestD then best, bestD = p, d end
+            local rep = p.Role == 1
+            if d < 500 * 500 and ((rep and not bestRep) or (rep == bestRep and d < bestD)) then
+                best, bestD, bestRep = p, d, rep
+            end
         end
     end
     return best

@@ -1,13 +1,11 @@
-// Pacific Together launcher. C# 5 (the .NET Framework csc every Windows has), WinForms, no dependencies.
+﻿// Pacific Together installer. C# 5 (the .NET Framework csc every Windows has), WinForms, no dependencies.
 // Install logic stays in install.ps1; this app only drives it and shows the bundled texts. A release is a zip: this exe next to
 // install.ps1, the docs and game/. No embedded payload: Defender flagged the 0.9.0 exe that unpacked DLLs (Wacatac.C!ml).
-// Test flags: --shot <png> [--tab 0-3] [--scale 1.5] renders the window to a PNG and exits.
+// Test flag: --shot <png> renders the window to a PNG and exits.
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -15,7 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyTitle("Pacific Together launcher")]
+[assembly: System.Reflection.AssemblyTitle("Pacific Together installer")]
 [assembly: System.Reflection.AssemblyProduct("Pacific Together")]
 [assembly: System.Reflection.AssemblyDescription("Installs the Pacific Together co-op mod for Pacific Drive")]
 [assembly: System.Reflection.AssemblyVersion("0.9.4.1")]
@@ -42,17 +40,17 @@ static class UI
     }
 }
 
-enum Kind { Normal, Primary, Danger, Tab }
+enum Kind { Normal, Primary, Danger }
 
 class PtButton : Button
 {
     public Kind K = Kind.Normal;
-    public bool Selected;
+
     bool hover, down;
     public PtButton(string text, Kind k)
     {
         K = k; Text = text; FlatStyle = FlatStyle.Flat; UseMnemonic = true;
-        Font = k == Kind.Tab ? UI.Head(11.5f, false) : UI.Head(10f, false);
+        Font = UI.Head(10f, false);
         SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint, true);
         MouseEnter += delegate { hover = true; Invalidate(); };
         MouseLeave += delegate { hover = false; down = false; Invalidate(); };
@@ -68,12 +66,12 @@ class PtButton : Button
         Color fill = Pal.Bg, fg = Pal.Text, border = Pal.Edge;
         if (K == Kind.Primary) { fill = down ? Color.FromArgb(0xB8, 0x86, 0x28) : hover ? Color.FromArgb(0xF2, 0xBD, 0x58) : Pal.Amber; fg = Color.FromArgb(0x1B, 0x14, 0x06); border = fill; }
         else if (K == Kind.Danger) { fg = Pal.Rust; border = Pal.Rust; if (hover) fill = Color.FromArgb(0x2A, 0x1C, 0x18); }
-        else if (K == Kind.Tab) { border = Pal.Bg; fg = Selected ? Pal.Amber : hover ? Pal.Text : Pal.Dim; }
+
         else if (hover) { fill = Pal.Panel; border = Pal.Dim; }
         if (!Enabled) { fg = Color.FromArgb(0x5E, 0x69, 0x68); border = Pal.Edge; if (K == Kind.Primary) fill = Pal.Panel; }
         using (var b = new SolidBrush(fill)) g.FillRectangle(b, 0, 0, Width, Height);
-        if (K != Kind.Tab) using (var p = new Pen(border)) g.DrawRectangle(p, r);
-        if (K == Kind.Tab && Selected) using (var b = new SolidBrush(Pal.Amber)) g.FillRectangle(b, 0, Height - UI.S(3), Width, UI.S(3));
+        using (var p = new Pen(border)) g.DrawRectangle(p, r);
+
         var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | (ShowKeyboardCues ? 0 : TextFormatFlags.HidePrefix);
         TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height), fg, flags);
         if (Focused && ShowFocusCues) using (var p = new Pen(Pal.Teal, Math.Max(2, UI.S(2)))) g.DrawRectangle(p, UI.S(2), UI.S(2), Width - 1 - UI.S(4), Height - 1 - UI.S(4));
@@ -92,7 +90,7 @@ class Header : Control
         using (var f = UI.Head(24f, false))
             TextRenderer.DrawText(g, "PACIFIC TOGETHER", f, new Point(pad, UI.S(10)), Pal.Text, TextFormatFlags.NoPadding);
         using (var f = UI.Body(9f))
-            TextRenderer.DrawText(g, "TWO-PLAYER CO-OP FOR PACIFIC DRIVE  ·  ONLINE  ·  DEV PREVIEW", f, new Point(pad + UI.S(2), UI.S(52)), Pal.Teal, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, "MOD INSTALLER FOR PACIFIC DRIVE", f, new Point(pad + UI.S(2), UI.S(52)), Pal.Teal, TextFormatFlags.NoPadding);
         using (var f = UI.Mono(9.5f))
         {
             var sz = TextRenderer.MeasureText(g, Version, f);
@@ -106,496 +104,252 @@ class Header : Control
     }
 }
 
-class DocView : RichTextBox
-{
-    public DocView()
-    {
-        ReadOnly = true; BorderStyle = BorderStyle.None; BackColor = Pal.Panel; ForeColor = Pal.Text; Font = UI.Body(10.5f);
-        DetectUrls = false; TabStop = true; ScrollBars = RichTextBoxScrollBars.Vertical;
-        LinkClicked += delegate (object s, LinkClickedEventArgs a) { try { Process.Start(a.LinkText); } catch { } };
-    }
-    void Add(string text, Font f, Color c, int indent, int hang, int before)
-    {
-        if (before > 0 && TextLength > 0) { SelectionStart = TextLength; SelectionFont = UI.Body(before); AppendText("\n"); }
-        int at = TextLength;
-        AppendText(text + "\n");
-        Select(at, TextLength - at);  // format the finished paragraph; formatting before AppendText lost wrapped lines
-        SelectionFont = f; SelectionColor = c; SelectionIndent = indent; SelectionHangingIndent = 0; SelectionBullet = hang > 0; if (hang > 0) BulletIndent = UI.S(12);
-        SelectionLength = 0;
-    }
-    static string Clean(string s)
-    {
-        s = Regex.Replace(s, @"\[([^\]]+)\]\(([^)]+)\)", "$1 ($2)");
-        return s.Replace("**", "").Replace("`", "");
-    }
-    // minimal markdown: # ## ### headings, "- " bullets, blank-line separated paragraphs
-    public void Render(string md)
-    {
-        Clear(); SuspendLayout();
-        var joined = new List<string>();  // hard-wrapped source lines (indented, or plain after plain/bullet text) belong to the line above
-        foreach (var raw in md.Replace("\r", "").Split('\n'))
-        {
-            var l = raw.TrimEnd();
-            bool cont = l.Length > 0 && joined.Count > 0 && joined[joined.Count - 1].Length > 0 && !l.StartsWith("#") && !l.StartsWith("- ");
-            if (cont) joined[joined.Count - 1] += " " + l.Trim(); else joined.Add(l);
-        }
-        foreach (var l in joined)
-        {
-            if (l.Length == 0) continue;
-            if (l.StartsWith("### ")) Add(Clean(l.Substring(4)), UI.Head(11.5f, false), Pal.Teal, 0, 0, 6);
-            else if (l.StartsWith("## ")) Add(Clean(l.Substring(3)), UI.Head(15f, false), Pal.Amber, 0, 0, 12);
-            else if (l.StartsWith("# ")) Add(Clean(l.Substring(2)), UI.Head(20f, false), Pal.Text, 0, 0, 0);
-            else if (l.StartsWith("- ")) Add(Clean(l.Substring(2)), UI.Body(10.5f), Pal.Text, UI.S(22), 1, 0);
-            else Add(Clean(l), UI.Body(10.5f), Pal.Dim, 0, 0, 0);
-        }
-        SelectionStart = 0; ScrollToCaret(); ResumeLayout();
-    }
-}
-
 class App : Form
 {
-    static readonly string baseDir = AppDomain.CurrentDomain.BaseDirectory;  // the unzipped package
-    static readonly string Data = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "", "PacificTogether");
-    static readonly string Archive = Path.Combine(Data, "logs");  // UE4SS.log of earlier runs (the game empties it at every start)
-    readonly string settingsFile = Path.Combine(Environment.GetEnvironmentVariable("APPDATA") ?? "", @"PacificTogether\launcher.txt");  // line 1 folder, 2 IP, 3 host|join
-    TextBox folder, ip, output;
-    RadioButton rHost, rJoin;
-    CheckBox throughSteam;
-    Label status, versions;
-    PtButton install, uninstall, openLogs, collect, browse;
-    readonly List<PtButton> tabs = new List<PtButton>();
-    readonly List<Control> pages = new List<Control>();
+    static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
+    static readonly string Script = Path.Combine(BaseDir, "install.ps1");
+    static readonly string Settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        @"PacificTogether\launcher.txt");
+    const string GameBinary = @"PenDriverPro\Binaries\Win64";
+
+    readonly TextBox folder, output;
+    readonly Label state;
+    readonly PtButton browse, install, uninstall;
     bool busy;
 
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
 
-    static Label Cap(string t) { return new Label { Text = t, AutoSize = true, ForeColor = Pal.Dim, Font = UI.Head(9f, false), Margin = new Padding(0, UI.S(14), 0, UI.S(4)) }; }
-    static TextBox Box() { return new TextBox { BackColor = Pal.Bg, ForeColor = Pal.Text, BorderStyle = BorderStyle.FixedSingle, Font = UI.Body(11f), Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 0) }; }
-
-    public App(int startTab)
+    public App()
     {
-        Text = "Pacific Together"; BackColor = Pal.Bg; ForeColor = Pal.Text; Font = UI.Body(10f);
-        AutoScaleMode = AutoScaleMode.None; StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(UI.S(880), UI.S(660)); MinimumSize = new Size(UI.S(760), UI.S(620));
+        Text = "Pacific Together Installer";
+        BackColor = Pal.Bg;
+        ForeColor = Pal.Text;
+        Font = UI.Body(10f);
+        AutoScaleMode = AutoScaleMode.None;
+        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(UI.S(690), UI.S(380));
+        MinimumSize = new Size(UI.S(540), UI.S(375));
 
-        var header = new Header { Dock = DockStyle.Top, Height = UI.S(86), Version = "v" + Regex.Replace(BundledVersion(), "^PacificTogether-", "") };
-        var tabRow = new FlowLayoutPanel { Dock = DockStyle.Top, Height = UI.S(48), BackColor = Pal.Bg, Padding = new Padding(UI.S(16), UI.S(4), 0, 0), WrapContents = false };
-        var foot = new Panel { Dock = DockStyle.Bottom, Height = UI.S(36), BackColor = Pal.Panel };
-        versions = new Label { Dock = DockStyle.Fill, ForeColor = Pal.Dim, Font = UI.Mono(9f), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(UI.S(24), 0, 0, 0) };
-        foot.Controls.Add(versions);
-        var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(UI.S(24), UI.S(8), UI.S(24), UI.S(8)) };
-
-        pages.Add(BuildPlay());
-        var news = new DocView(); pages.Add(news);
-        var limits = new DocView(); pages.Add(limits);
-        var guide = new DocView(); pages.Add(guide);
-        news.Render(ReadFile("CHANGELOG.md", "CHANGELOG.md is missing next to the app."));
-        limits.Render(LimitsMarkdown());
-        guide.Render(ReadFile("GUIDE.md", "GUIDE.md is missing next to the app."));
-
-        string[] names = { "&Play", "What's &new", "&Known limitations", "Playtester &guide" };
-        for (int i = 0; i < 4; i++)
-        {
-            int idx = i;
-            var t = new PtButton(names[i], Kind.Tab) { Size = new Size(UI.S(i == 2 ? 190 : i == 3 ? 170 : i == 1 ? 130 : 80), UI.S(40)), Margin = new Padding(0, 0, UI.S(8), 0) };
-            t.Click += delegate { ShowTab(idx); };
-            tabs.Add(t); tabRow.Controls.Add(t);
-            pages[i].Dock = DockStyle.Fill; body.Controls.Add(pages[i]);
-        }
-        Controls.Add(body); Controls.Add(tabRow); Controls.Add(header); Controls.Add(foot);
-        AcceptButton = null;
-
-        var wa = Screen.PrimaryScreen.WorkingArea;  // never taller than the screen at high scaling
-        ClientSize = new Size(Math.Min(ClientSize.Width, wa.Width - UI.S(40)), Math.Min(ClientSize.Height, wa.Height - UI.S(80)));
-        MinimumSize = new Size(Math.Min(MinimumSize.Width, Width), Math.Min(MinimumSize.Height, Height));
-        Location = new Point(wa.Left + Math.Max(0, (wa.Width - Width) / 2), wa.Top + Math.Max(0, (wa.Height - Height) / 2));
-        LoadSettings(); ShowTab(startTab); Refresh2();
-        Shown += delegate { install.Focus(); };
-        // while the launcher is open: each time the game has closed, its log is kept (a restart from Steam would empty it)
-        bool wasRunning = false;
-        var watch = new System.Windows.Forms.Timer { Interval = 5000 };
-        watch.Tick += delegate { bool r = GameRunning(); if (wasRunning && !r && GameOk) ArchiveLog(); wasRunning = r; };
-        watch.Start();
-        folder.TextChanged += delegate { Refresh2(); };
-        Load += delegate { int v = 1; try { DwmSetWindowAttribute(Handle, 20, ref v, 4); } catch { } };
-    }
-
-    void ShowTab(int i)
-    {
-        for (int k = 0; k < pages.Count; k++) { pages[k].Visible = k == i; tabs[k].Selected = k == i; tabs[k].Invalidate(); }
-    }
-
-    Control BuildPlay()
-    {
-        var t = new TableLayoutPanel { ColumnCount = 1, RowCount = 0, AutoScroll = false };
-        t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        Action<Control, SizeType, float> row = (c, st, h) => { t.RowStyles.Add(new RowStyle(st, h)); t.Controls.Add(c, 0, t.RowCount); t.RowCount++; c.Dock = c is Label ? DockStyle.None : DockStyle.Fill; };
-
-        row(Cap("GAME FOLDER  (THE ONE WITH PENDRIVERPRO IN IT)"), SizeType.AutoSize, 0);
-        var fr = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Height = UI.S(34), Margin = new Padding(0) };
-        fr.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); fr.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.S(110)));
-        folder = Box(); folder.Margin = new Padding(0, 0, UI.S(8), 0);
-        browse = new PtButton("&Browse...", Kind.Normal) { Dock = DockStyle.Fill, Margin = new Padding(0) };
-        browse.Click += delegate
-        {
-            using (var d = new FolderBrowserDialog { Description = "Select the Pacific Drive folder", SelectedPath = folder.Text })
-                if (d.ShowDialog(this) == DialogResult.OK) folder.Text = d.SelectedPath;
+        var header = new Header { Dock = DockStyle.Top, Height = UI.S(86), Version = BundledVersion() };
+        var body = new TableLayoutPanel {
+            ColumnCount = 1, RowCount = 5, Dock = DockStyle.Fill,
+            Padding = new Padding(UI.S(24), UI.S(18), UI.S(24), UI.S(20))
         };
-        fr.Controls.Add(folder, 0, 0); fr.Controls.Add(browse, 1, 0);
-        row(fr, SizeType.Absolute, UI.S(36));
-        status = new Label { AutoSize = true, ForeColor = Pal.Dim, Margin = new Padding(0, UI.S(4), 0, 0) };
-        row(status, SizeType.AutoSize, 0);
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        body.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.S(24)));
+        body.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.S(36)));
+        body.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.S(33)));
+        body.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.S(51)));
+        body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var caption = new Label { Text = "&Pacific Drive folder", AutoSize = true, Font = UI.Head(10f, false) };
+        body.Controls.Add(caption, 0, 0);
 
-        row(Cap("HOW ARE YOU PLAYING?"), SizeType.AutoSize, 0);
-        rHost = new RadioButton { Text = "I am the &host: I load my save and my friend joins me", AutoSize = true, ForeColor = Pal.Text, Checked = true, Margin = new Padding(0, 0, 0, UI.S(6)), Font = UI.Body(10.5f) };
-        // both radios share one container so they exclude each other
-        var jr = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, Margin = new Padding(0) };
-        jr.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); jr.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        jr.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.S(32))); jr.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.S(38)));
-        rHost.Anchor = AnchorStyles.Left; jr.Controls.Add(rHost, 0, 0); jr.SetColumnSpan(rHost, 2);
-        rJoin = new RadioButton { Text = "I am the &guest: join host address", AutoSize = true, ForeColor = Pal.Text, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, UI.S(12), 0), Font = UI.Body(10.5f) };
-        ip = Box(); ip.Margin = new Padding(0); ip.Anchor = AnchorStyles.Left | AnchorStyles.Right; ip.Dock = DockStyle.None; ip.Width = UI.S(300);
-        jr.Controls.Add(rJoin, 0, 1); jr.Controls.Add(ip, 1, 1);
-        row(jr, SizeType.Absolute, UI.S(70));
-        rJoin.CheckedChanged += delegate { ip.Enabled = rJoin.Checked; if (rJoin.Checked && !busy) ip.Focus(); };
-        ip.Enabled = false;
+        var path = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Dock = DockStyle.Fill, Margin = new Padding(0) };
+        path.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        path.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.S(108)));
+        folder = new TextBox {
+            Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, BackColor = Pal.Panel,
+            ForeColor = Pal.Text, Font = UI.Body(11f), Margin = new Padding(0, UI.S(3), UI.S(10), 0),
+            AccessibleName = "Pacific Drive folder"
+        };
+        browse = new PtButton("&Browse…", Kind.Normal) { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, UI.S(3)) };
+        browse.Click += delegate {
+            using (var dialog = new FolderBrowserDialog { Description = "Select the Pacific Drive folder",
+                SelectedPath = Directory.Exists(folder.Text.Trim()) ? folder.Text.Trim() : "",
+                ShowNewFolderButton = false })
+                if (dialog.ShowDialog(this) == DialogResult.OK) folder.Text = dialog.SelectedPath;
+        };
+        path.Controls.Add(folder, 0, 0);
+        path.Controls.Add(browse, 1, 0);
+        body.Controls.Add(path, 0, 1);
 
-        throughSteam = new CheckBox { Text = "Launch through Steam", AutoSize = true, ForeColor = Pal.Text, Font = UI.Body(10.5f) };
-        row(throughSteam, SizeType.Absolute, UI.S(28));
+        state = new Label { Dock = DockStyle.Fill, ForeColor = Pal.Dim, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+        body.Controls.Add(state, 0, 2);
 
-        var bf = new FlowLayoutPanel { Height = UI.S(52), WrapContents = false, Margin = new Padding(0, UI.S(14), 0, 0) };
-        install = new PtButton("In&stall && play", Kind.Primary) { Size = new Size(UI.S(190), UI.S(44)), Margin = new Padding(0, 0, UI.S(10), 0) };
-        install.Font = UI.Head(12f, false);
-        uninstall = new PtButton("&Uninstall", Kind.Danger) { Size = new Size(UI.S(110), UI.S(44)), Margin = new Padding(0, 0, UI.S(10), 0) };
-        openLogs = new PtButton("Open &log folder", Kind.Normal) { Size = new Size(UI.S(150), UI.S(44)), Margin = new Padding(0, 0, UI.S(10), 0) };
-        collect = new PtButton("&Copy logs", Kind.Normal) { Size = new Size(UI.S(130), UI.S(44)), Margin = new Padding(0) };
-        bf.Controls.AddRange(new Control[] { install, uninstall, openLogs, collect });
-        row(bf, SizeType.Absolute, UI.S(66));
-        install.Click += delegate { DoInstall(); };
-        uninstall.Click += delegate { DoUninstall(); };
-        openLogs.Click += delegate { OpenLogs(); };
-        collect.Click += delegate { CollectLogs(); };
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0), WrapContents = false };
+        install = new PtButton("&Install", Kind.Primary) { Size = new Size(UI.S(142), UI.S(39)), Margin = new Padding(0, 0, UI.S(10), 0) };
+        uninstall = new PtButton("&Uninstall", Kind.Danger) { Size = new Size(UI.S(116), UI.S(39)), Margin = new Padding(0) };
+        actions.Controls.AddRange(new Control[] { install, uninstall });
+        body.Controls.Add(actions, 0, 3);
 
-        output = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Pal.Panel, ForeColor = Pal.Dim, BorderStyle = BorderStyle.None, Font = UI.Mono(9.5f), Margin = new Padding(0, UI.S(6), 0, 0), Text = "Installer output shows up here." };
-        row(output, SizeType.Percent, 100);
-        t.Dock = DockStyle.Fill;
-        return t;
-    }
+        output = new TextBox {
+            Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+            BackColor = Pal.Panel, ForeColor = Pal.Dim, BorderStyle = BorderStyle.None, Font = UI.Mono(9.5f),
+            Margin = new Padding(0), AccessibleName = "Installer output"
+        };
+        body.Controls.Add(output, 0, 4);
+        Controls.Add(body);
+        Controls.Add(header);
 
-    // ---- paths and versions ----
-    string Bin { get { return Path.Combine(folder.Text.Trim(), @"PenDriverPro\Binaries\Win64"); } }
-    string Stamp(string root) { try { return File.ReadAllText(Path.Combine(root, @"ue4ss\Mods\PacificTogether\version.txt")).Trim(); } catch { return null; } }
-    string BundledVersion() { return Stamp(Path.Combine(baseDir, "game")) ?? "dev"; }
-    bool GameOk { get { return File.Exists(Path.Combine(Bin, "PenDriverPro-Win64-Shipping.exe")); } }
-
-    void Refresh2()
-    {
-        bool ok = GameOk;
-        status.Text = ok ? "Pacific Drive found." : "No Pacific Drive here. Browse to the folder that contains PenDriverPro.";
-        status.ForeColor = ok ? Pal.Teal : Pal.Rust;
-        var inst = ok ? Stamp(Bin) : null;
-        var mine = BundledVersion();
-        versions.Text = "This download: " + mine + "     Installed: " + (inst ?? "not installed") + (inst != null && inst != mine ? "  (will be updated)" : "");
-    }
-
-    string ReadFile(string name, string missing) { try { return File.ReadAllText(Path.Combine(baseDir, name), Encoding.UTF8); } catch { return missing; } }
-
-    // source of truth stays tools/package/README.txt: its "What works" and "Not done yet" sections up to "Install and start"
-    string LimitsMarkdown()
-    {
-        var txt = ReadFile("README.txt", null);
-        if (txt == null) return "README.txt is missing next to the app.";
-        var lines = txt.Replace("\r", "").Split('\n');
-        int a = Array.FindIndex(lines, l => l.StartsWith("What works")), b = Array.FindIndex(lines, l => l.StartsWith("Install and start"));
-        if (a < 0 || b < a) return string.Join("\n", lines);
-        var sb = new StringBuilder("# Known limitations\n");
-        for (int i = a; i < b; i++)
+        folder.Text = LoadFolder();
+        folder.TextChanged += delegate { RefreshState(); };
+        install.Click += delegate { Execute(false); };
+        uninstall.Click += delegate
         {
-            var l = lines[i];
-            if (l.Trim().Length == 0) continue;
-            if (l.StartsWith("- ")) sb.Append("\n").Append(l);
-            else if (l.StartsWith(" ")) sb.Append(" ").Append(l.Trim());
-            else sb.Append("\n## ").Append(l);
-        }
-        return sb.ToString();
+            if (MessageBox.Show(this, "Remove Pacific Together from this folder? Saves and other mods will be kept.",
+                Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK)
+                Execute(true);
+        };
+        FormClosing += delegate (object sender, FormClosingEventArgs e) { if (busy) e.Cancel = true; };
+        Load += delegate { int v = 1; try { DwmSetWindowAttribute(Handle, 20, ref v, 4); } catch { } };
+        RefreshState();
     }
 
-    // ---- settings ----
-    void LoadSettings()
+    static string Stamp(string bin)
     {
-        var s = new List<string>();
-        try { s.AddRange(File.ReadAllLines(settingsFile)); } catch { }
-        while (s.Count < 4) s.Add("");
-        folder.Text = s[0].Length > 0 ? s[0] : FindGame();
-        ip.Text = s[1];
-        throughSteam.Checked = s[3] == "steam";
-        if (s[2] == "join" || (s[2] == "" && s[1] != "")) rJoin.Checked = true;
-    }
-    void SaveSettings()
-    {
-        try { Directory.CreateDirectory(Path.GetDirectoryName(settingsFile)); File.WriteAllLines(settingsFile, new[] { folder.Text.Trim(), ip.Text.Trim(), rJoin.Checked ? "join" : "host", throughSteam.Checked ? "steam" : "direct" }); } catch { }
-    }
-    string FindGame()
-    {
-        var script = Path.Combine(baseDir, "install.ps1");
-        if (!File.Exists(script)) return "";
-        var o = new StringBuilder();
-        try { Run(script, "-Find", l => o.AppendLine(l), true); } catch { }
-        return o.ToString().Trim().Split('\n').Last().Trim();
+        try { return File.ReadAllText(Path.Combine(bin, @"ue4ss\Mods\PacificTogether\version.txt")).Trim(); }
+        catch (IOException) { return ""; }
+        catch (UnauthorizedAccessException) { return ""; }
     }
 
-    // ---- install.ps1 ----
-    int Run(string script, string args, Action<string> line, bool wait)
+    static string BundledVersion()
     {
-        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" " + args)
-        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = baseDir };
-        using (var p = Process.Start(psi))
+        var stamp = Stamp(Path.Combine(BaseDir, "game"));
+        var version = Regex.Match(stamp, @"^PacificTogether-([\d.]+)");
+        return version.Success ? "v" + version.Groups[1].Value : "";
+    }
+
+    string GameRoot()
+    {
+        try
         {
-            DataReceivedEventHandler h = (s, e) => { if (e.Data != null) line(e.Data); };
-            p.OutputDataReceived += h; p.ErrorDataReceived += h;
-            p.BeginOutputReadLine(); p.BeginErrorReadLine(); p.WaitForExit();
-            return p.ExitCode;
+            var text = folder.Text.Trim();
+            if (text.Length == 0) return null;
+            var root = Path.GetFullPath(text);
+            return File.Exists(Path.Combine(root, GameBinary, "PenDriverPro-Win64-Shipping.exe")) ? root : null;
+        }
+        catch (ArgumentException) { return null; }
+        catch (NotSupportedException) { return null; }
+        catch (PathTooLongException) { return null; }
+    }
+
+    void RefreshState()
+    {
+        var root = GameRoot();
+        folder.ReadOnly = busy;
+        browse.Enabled = !busy;
+        install.Enabled = !busy && root != null;
+        uninstall.Enabled = false;
+        state.ForeColor = root == null ? Pal.Dim : Pal.Teal;
+        if (root == null)
+        {
+            state.Text = "Choose the game folder containing PenDriverPro.";
+            return;
+        }
+
+        var bin = Path.Combine(root, GameBinary);
+        var paks = Path.Combine(root, @"PenDriverPro\Content\Paks\~mods");
+        bool lua = Directory.Exists(Path.Combine(bin, @"ue4ss\Mods\PacificTogether"));
+        bool native = Directory.Exists(Path.Combine(bin, @"ue4ss\Mods\PacificTogetherNative"));
+        bool cabin = File.Exists(Path.Combine(paks, "PT_Coop_P.pak"));
+        bool menu = File.Exists(Path.Combine(paks, "PT_Multiplayer_P.pak"));
+        bool installed = lua && native && cabin && menu;
+        bool present = lua || native || cabin || menu;
+        uninstall.Enabled = !busy && present;
+        var stamp = Stamp(bin);
+        state.Text = busy ? "Applying changes…" : installed
+            ? "Installed" + (stamp.Length != 0 ? "  ·  " + stamp : "")
+            : present ? "Partial installation. Install to repair." : "Pacific Drive found. Mod not installed.";
+    }
+
+    static string LoadFolder()
+    {
+        try
+        {
+            var previous = File.ReadLines(Settings).FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(previous)) return previous;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        if (!File.Exists(Script)) return "";
+        var text = new StringBuilder();
+        try { if (Run("-Find", line => text.AppendLine(line)) == 0) return text.ToString().Trim(); }
+        catch (Exception) { }
+        return "";
+    }
+
+    static string QuotePath(string path)
+    {
+        int slashCount = path.Length - path.TrimEnd('\\').Length;
+        return "\"" + path + new string('\\', slashCount) + "\"";
+    }
+
+    static int Run(string args, Action<string> line)
+    {
+        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File " + QuotePath(Script) + " " + args) {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = BaseDir
+        };
+        using (var process = Process.Start(psi))
+        {
+            DataReceivedEventHandler receive = (s, e) => { if (e.Data != null) line(e.Data); };
+            process.OutputDataReceived += receive;
+            process.ErrorDataReceived += receive;
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            process.WaitForExit();
+            return process.ExitCode;
         }
     }
 
-    void Log(string s) { if (output.InvokeRequired) { output.BeginInvoke(new Action<string>(Log), s); return; } output.AppendText(s + "\r\n"); }
-
-    void SetBusy(bool b)
+    void Log(string text)
     {
-        busy = b; UseWaitCursor = b;
-        foreach (var c in new[] { install, uninstall, collect, browse }) c.Enabled = !b;
+        if (output.InvokeRequired) { output.BeginInvoke(new Action<string>(Log), text); return; }
+        output.AppendText(text + Environment.NewLine);
     }
 
-    static readonly Regex AddrOk = new Regex(@"^[A-Za-z0-9.:\-\[\]]{1,253}$");
-
-    void Execute(string extra, string doneOk, bool launch)
+    void Execute(bool remove)
     {
-        var script = Path.Combine(baseDir, "install.ps1");
-        if (!File.Exists(script)) { Fail("Installer files are missing. Extract the whole Pacific Together zip to a folder and start PacificTogether.exe from there."); return; }
-        if (!GameOk) { Fail("Pick the folder that contains PenDriverPro first."); return; }
-        output.Clear(); SetBusy(true);
-        var path = folder.Text.Trim();
+        var root = GameRoot();
+        if (busy || root == null) return;
+        output.Clear();
+        if (!File.Exists(Script))
+        {
+            Log("Extract the entire archive and run PacificTogether.exe from the extracted folder.");
+            return;
+        }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Settings));
+            File.WriteAllText(Settings, root);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        busy = true;
+        UseWaitCursor = true;
+        RefreshState();
         ThreadPool.QueueUserWorkItem(delegate
         {
-            int code = -1;
-            try { code = Run(script, "-GameDir \"" + path + "\" " + extra, Log, true); } catch (Exception ex) { Log("ERROR: " + ex.Message); }
+            int code = 1;
+            try { code = Run("-GameDir " + QuotePath(root) + (remove ? " -Uninstall" : ""), Log); }
+            catch (Exception ex) { Log("ERROR: " + ex.Message); }
             BeginInvoke(new Action(delegate
             {
-                SetBusy(false); Refresh2();
-                if (code != 0) { Fail("The installer stopped. Read its message in the box below."); return; }
-                Log(doneOk);
-                if (launch) StartGame();
+                busy = false;
+                UseWaitCursor = false;
+                RefreshState();
+                if (code != 0) Log("The operation stopped. See the details above.");
             }));
         });
     }
 
-    void Fail(string m) { MessageBox.Show(this, m, "Pacific Together", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-
-    // Direct launch always uses the selected copy, even when Steam is installed.
-    static string SteamExe()
-    {
-        try { var v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamExe", null) as string; return v != null && File.Exists(v) ? v : null; }
-        catch { return null; }
-    }
-    static ProcessStartInfo GameStartInfo(string bin, bool useSteam)
-    {
-        if (!useSteam) return new ProcessStartInfo(Path.Combine(bin, "PenDriverPro-Win64-Shipping.exe")) { WorkingDirectory = bin };
-        var steam = SteamExe();
-        if (steam == null) throw new InvalidOperationException("Steam was not found. Disable 'Launch through Steam' to start the selected copy directly.");
-        return new ProcessStartInfo(steam, "-applaunch 1458140") { WorkingDirectory = Path.GetDirectoryName(steam) };
-    }
-    void StartGame()
-    {
-        ArchiveLog();
-        try
-        {
-            Process.Start(GameStartInfo(Bin, throughSteam.Checked));
-            Log(throughSteam.Checked ? "Starting Pacific Drive through Steam." : "Starting the selected Pacific Drive copy directly.");
-        }
-        catch (Exception ex) { Fail("Could not start the game: " + ex.Message); }
-    }
-
-    static bool GameRunning() { return Process.GetProcessesByName("PenDriverPro-Win64-Shipping").Length > 0; }
-    // keeps a copy of UE4SS.log named after its last write (the game empties it at the next start); the newest 30 are kept
-    void ArchiveLog()
-    {
-        try
-        {
-            var log = Path.Combine(Bin, @"ue4ss\UE4SS.log");
-            if (!File.Exists(log) || new FileInfo(log).Length == 0) return;
-            Directory.CreateDirectory(Archive);
-            var dst = Path.Combine(Archive, "UE4SS-" + File.GetLastWriteTime(log).ToString("yyyyMMdd-HHmmss") + ".log");
-            if (!File.Exists(dst)) CopyShared(log, dst);
-            foreach (var old in new DirectoryInfo(Archive).GetFiles("UE4SS-*.log").OrderByDescending(f => f.Name).Skip(30)) old.Delete();
-        }
-        catch { }
-    }
-
-    void DoInstall()
-    {
-        var addr = ip.Text.Trim();
-        if (rJoin.Checked && !AddrOk.IsMatch(addr)) { Fail("Type the host's address (for example 100.64.1.2) in the Join box."); ip.Focus(); return; }
-        SaveSettings();
-        Execute(rJoin.Checked ? "-Join \"" + addr + "\"" : "", "Done.", true);
-    }
-
-    void DoUninstall()
-    {
-        if (MessageBox.Show(this, "Remove UE4SS and the mod from this game folder?\nThis deletes the whole ue4ss folder, including other UE4SS mods. Your saves are not touched.",
-            "Uninstall", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-        Execute("-Uninstall", "Done.", false);
-    }
-
-    // ---- logs ----
-    void OpenLogs()
-    {
-        var d = Path.Combine(Bin, "ue4ss");
-        if (!Directory.Exists(d)) { Fail("Nothing installed in this game folder yet, so there are no logs."); return; }
-        Process.Start("explorer.exe", "\"" + d + "\"");
-    }
-
-    static void CopyShared(string src, string dst)
-    {
-        using (var i = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-        using (var o = new FileStream(dst, FileMode.Create)) i.CopyTo(o);
-    }
-
-    // Copy logs: everything a bug report needs from this PC in one Desktop zip (list.txt says what is in it):
-    //   ue4ss/     UE4SS.log now, the launcher's copies of earlier runs, the mod's own run-01..10 logs (every run, however started),
-    //              version, join address, performance check results, UE4SS settings
-    //   engine/    the game's own logs of the last 7 days (PenDriverPro.log and its per-run backups)
-    //   crashes/   crash folders of the last 7 days: our marker, the engine's native call stack, its log
-    //   saves/     each slot's current save, backups of the last 2 days, the guest backpack side files, game settings
-    //   system.txt OS, CPU, GPU, memory, game exe check, Steam, launcher version
-    void CollectLogs()
-    {
-        var tmp = Path.Combine(Path.GetTempPath(), "PacificTogether-logs-" + Guid.NewGuid().ToString("N"));
-        var list = new StringBuilder();
-        try
-        {
-            if (!GameRunning()) ArchiveLog();
-            Directory.CreateDirectory(tmp);
-            int n = 0;
-            Action<string, string> take = (src, rel) =>
-            {
-                try
-                {
-                    if (!File.Exists(src)) return;
-                    var dst = Path.Combine(tmp, rel);
-                    Directory.CreateDirectory(Path.GetDirectoryName(dst));
-                    CopyShared(src, dst); n++;
-                    list.AppendLine(string.Format("{0,10:N0}  {1:yyyy-MM-dd HH:mm}  {2}", new FileInfo(src).Length, File.GetLastWriteTime(src), rel));
-                }
-                catch (Exception ex) { list.AppendLine("  (could not copy " + rel + ": " + ex.Message + ")"); }
-            };
-            var week = DateTime.Now.AddDays(-7);
-            var mod = Path.Combine(Bin, @"ue4ss\Mods\PacificTogether");
-            take(Path.Combine(Bin, @"ue4ss\UE4SS.log"), @"ue4ss\UE4SS.log");
-            if (Directory.Exists(Archive)) foreach (var f in Directory.GetFiles(Archive, "UE4SS-*.log")) take(f, @"ue4ss\earlier\" + Path.GetFileName(f));
-            if (Directory.Exists(mod))
-                foreach (var f in Directory.GetFiles(mod).Where(f => Regex.IsMatch(Path.GetFileName(f), @"^(run-\d+\.log|runs\.txt|version\.txt|join\.txt|performance\.txt)$")))
-                    take(f, @"ue4ss\" + Path.GetFileName(f));
-            take(Path.Combine(Bin, @"ue4ss\UE4SS-settings.ini"), @"ue4ss\UE4SS-settings.ini");
-
-            var saved = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "", @"PenDriverPro\Saved");
-            var logs = Path.Combine(saved, "Logs");
-            if (Directory.Exists(logs)) foreach (var f in Directory.GetFiles(logs, "*.log").Where(f => File.GetLastWriteTime(f) > week)) take(f, @"engine\" + Path.GetFileName(f));
-            var crashes = Path.Combine(saved, "Crashes");
-            if (Directory.Exists(crashes))
-                foreach (var d in Directory.GetDirectories(crashes).Where(d => Directory.GetLastWriteTime(d) > week))
-                    foreach (var f in Directory.GetFiles(d).Where(f => Regex.IsMatch(Path.GetFileName(f), @"(\.txt|\.xml|\.log|\.runtime-xml)$", RegexOptions.IgnoreCase)))
-                        take(f, @"crashes\" + Path.GetFileName(d) + @"\" + Path.GetFileName(f));
-            var saves = Path.Combine(saved, "SaveGames");
-            if (Directory.Exists(saves))
-                foreach (var f in Directory.GetFiles(saves, "*.sav").Where(f => !Path.GetFileName(f).Contains("-backup-") || File.GetLastWriteTime(f) > DateTime.Now.AddDays(-2)))
-                    take(f, @"saves\" + Path.GetFileName(f));
-            var side = Path.Combine(folder.Text.Trim(), @"PenDriverPro\Saved\SaveGames");  // backpack.lua's side files (guest backpacks per host slot)
-            if (Directory.Exists(side)) foreach (var f in Directory.GetFiles(side, "*.pt-*.txt")) take(f, @"saves\side\" + Path.GetFileName(f));
-            take(Path.Combine(saved, @"Config\Windows\GameUserSettings.ini"), @"saves\GameUserSettings.ini");
-
-            File.WriteAllText(Path.Combine(tmp, "system.txt"), SystemInfo());
-            if (n == 0) { Fail("No logs found yet. Start the game once with the mod installed."); return; }
-            File.WriteAllText(Path.Combine(tmp, "list.txt"), "Copied " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" + list);
-            var desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            var zip = Path.Combine(desk, "PacificTogether-logs-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip");
-            ZipFile.CreateFromDirectory(tmp, zip, CompressionLevel.Optimal, false);
-            Log(string.Format("{0} files saved to {1} ({2:N1} MB)", n, zip, new FileInfo(zip).Length / 1048576.0));
-            Process.Start("explorer.exe", "/select,\"" + zip + "\"");
-        }
-        catch (Exception ex) { Fail("Could not copy logs: " + ex.Message); }
-        finally { try { Directory.Delete(tmp, true); } catch { } }
-    }
-
-    string SystemInfo()
-    {
-        var s = new StringBuilder();
-        Action<string, string, string> wmi = (label, cls, props) =>
-        {
-            try
-            {
-                using (var q = new System.Management.ManagementObjectSearcher("SELECT " + props + " FROM " + cls))
-                    foreach (System.Management.ManagementObject o in q.Get())
-                        s.AppendLine(label + ": " + string.Join("  ", props.Split(',').Select(p => p.Trim() + "=" + o[p.Trim()])));
-            }
-            catch (Exception ex) { s.AppendLine(label + ": ? (" + ex.Message + ")"); }
-        };
-        s.AppendLine("Launcher: " + BundledVersion() + "   installed: " + (Stamp(Bin) ?? "not installed"));
-        wmi("OS", "Win32_OperatingSystem", "Caption, Version, OSArchitecture");
-        wmi("CPU", "Win32_Processor", "Name, NumberOfCores, NumberOfLogicalProcessors");
-        wmi("Memory", "Win32_ComputerSystem", "TotalPhysicalMemory");
-        wmi("GPU", "Win32_VideoController", "Name, DriverVersion, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate");
-        s.AppendLine("Screens: " + string.Join(", ", Screen.AllScreens.Select(x => x.Bounds.Width + "x" + x.Bounds.Height + (x.Primary ? " primary" : ""))));
-        s.AppendLine("Steam: " + (SteamExe() ?? "not found") + "   game running: " + GameRunning());
-        var exe = Path.Combine(Bin, "PenDriverPro-Win64-Shipping.exe");
-        try
-        {
-            using (var sha = System.Security.Cryptography.SHA256.Create()) using (var f = File.OpenRead(exe))
-            {
-                var h = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "");
-                s.AppendLine("Game exe SHA-256: " + h + (h == "568BB63476C6DE5FC2B1878572A655DD631DD25BB44FE304E3D96A51F6B98F7E" ? " (the tested build)" : " (NOT the tested build)"));
-            }
-        }
-        catch (Exception ex) { s.AppendLine("Game exe: ? (" + ex.Message + ")"); }
-        s.AppendLine("Game folder: " + folder.Text.Trim());
-        return s.ToString();
-    }
-
-    // ---- entry ----
     [STAThread]
-    static void Main(string[] a)
+    static void Main(string[] args)
     {
-        string shot = null; int tab = 0; float scale = 1f; bool doCollect = false;
-        for (int i = 0; i < a.Length; i++)
-        {
-            if (a[i] == "--shot" && i + 1 < a.Length) shot = a[++i];
-            else if (a[i] == "--tab" && i + 1 < a.Length) tab = int.Parse(a[++i]);
-            else if (a[i] == "--collect") doCollect = true;
-            else if (a[i] == "--scale" && i + 1 < a.Length) scale = float.Parse(a[++i], System.Globalization.CultureInfo.InvariantCulture);
-        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        using (var g = Graphics.FromHwnd(IntPtr.Zero)) UI.Px = g.DpiX / 96f * scale;
-        UI.Pt = scale;
-        var f = new App(tab);
-        if (doCollect) f.Shown += delegate { f.collect.PerformClick(); f.Close(); };  // test hook
-        if (shot != null)
-        {
-            f.Shown += delegate
+        using (var graphics = Graphics.FromHwnd(IntPtr.Zero)) UI.Px = graphics.DpiX / 96f;
+        var form = new App();
+        if (args.Length == 2 && args[0] == "--shot")
+            form.Shown += delegate
             {
-                var t = new System.Windows.Forms.Timer { Interval = 600 };
-                t.Tick += delegate
+                using (var bitmap = new Bitmap(form.Width, form.Height))
                 {
-                    t.Stop();
-                    using (var bmp = new Bitmap(f.Width, f.Height))
-                    {
-                        using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(f.Left, f.Top, 0, 0, f.Size);
-                        bmp.Save(shot, System.Drawing.Imaging.ImageFormat.Png);
-                    }
-                    f.Close();
-                };
-                t.Start();
+                    form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.Size));
+                    bitmap.Save(args[1], System.Drawing.Imaging.ImageFormat.Png);
+                }
+                form.Close();
             };
-        }
-        Application.Run(f);
+        Application.Run(form);
     }
 }

@@ -270,6 +270,23 @@ end
 
 local greeted = {} -- remote PC full name -> true once its hello was accepted
 local guests = {} -- remote PC full name -> { login = name it came with, sid = SteamID or nil, pid = player_id.txt or nil, dlc = string or nil }
+local lobby = { limit = 2, lan = true, steam = true, armed = false }
+function M.lobbySettings() return lobby end
+function M.cancelHosting()
+    lobby.armed = false
+    if PTNative_SetAutoListen then PTNative_SetAutoListen(false) end
+end
+function M.prepareLobby(limit, lan, steam)
+    if mapOf(world()) ~= MENU or not PTNative_SetAutoListen then return false end
+    lobby.limit = math.max(2, math.min(4, math.floor(tonumber(limit) or 2)))
+    lobby.lan, lobby.steam, lobby.armed = lan == true, steam == true, true
+    if not PTNative_SetAutoListen(true) then lobby.armed = false; return false end
+    M.setClosed(false)
+    return true
+end
+function M.listenPort()
+    return tonumber((PTNative_CommandLine and PTNative_CommandLine() or ""):match("%-port=(%d+)")) or 7777
+end
 local sessionClosed = false -- S8: host closed the session to new joins
 
 -- for backpack.lua: who a guest is as the host's hello learned it
@@ -451,6 +468,12 @@ local function onHello(pc, s)
         refuse(pc, "host closed the session to new players.")
         return
     end
+    local admitted = 0
+    for _, peer in pairs(guests) do if common.resolve(peer.lease) then admitted = admitted + 1 end end
+    if lobby.armed and admitted >= lobby.limit - 1 then
+        refuse(pc, "lobby is full.")
+        return
+    end
     greeted[key] = true
     -- S2: a guest with Steam is named by its persona and keyed by its SteamID; the login name stays as the backpack's old key
     guests[key] = { lease = common.lease(pc), caps = h.caps, login = name, sid = h.sid and h.sid:match("^%d+$"), pid = h.pid and h.pid:match("^%x+$"), dlc = h.dlc }
@@ -577,11 +600,15 @@ end
 
 -- In-game Direct IP connect / disconnect (called from coopmenu.lua)
 function M.connectDirect(rawAddr)
-    local addr = type(rawAddr) == "string" and rawAddr:match("^%s*(%S+)%s*$") or ""
-    if addr == "" then return false, "Empty address" end
-    if not addr:find(":", 1, true) then addr = addr .. ":7777" end
-    local f = io.open(DIR .. "join.txt", "w")
-    if f then f:write(addr, "\n"); f:close() end
+    local entered = type(rawAddr) == "string" and rawAddr:match("^%s*(%S+)%s*$") or ""
+    local ip, port = entered:match("^([%d%.]+):(%d+)$")
+    if not ip then ip, port = entered, "7777" end
+    local octets = { ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$") }
+    if #octets ~= 4 then return false, "Invalid IPv4 address" end
+    for _, octet in ipairs(octets) do if #octet > 3 or tonumber(octet) > 255 then return false, "Invalid IPv4 address" end end
+    port = tonumber(port)
+    if not port or port < 1 or port > 65535 then return false, "Invalid port" end
+    local addr = ip .. ":" .. port
     JOIN, M.join, guestActive, lastJoin = addr, addr, true, -100
     if PTNative_SetAutoListen then PTNative_SetAutoListen(false) end
     connectTimeouts()
@@ -593,7 +620,7 @@ end
 function M.disconnectDirect()
     os.remove(DIR .. "join.txt")
     JOIN, M.join, guestActive = nil, nil, false
-    if PTNative_SetAutoListen then PTNative_SetAutoListen(true) end
+    M.cancelHosting()
     if PTNative_SetRejoin then PTNative_SetRejoin("") end
     if PTNative_TunnelDirect then PTNative_TunnelDirect(false) end
     log("PT|session disconnected / cleared join.txt")
@@ -712,6 +739,7 @@ RegisterLoadMapPostHook(function(engine, worldp)
     local ok, err = pcall(function()
         hookAll()
         local m = mapOf(worldp:get())
+        if m == MENU and lobby.armed then M.cancelHosting() end
         if JOIN and guestActive and m == MENU then ExecuteInGameThreadWithDelay(2000, join) end
         -- Apply host custom nickname after map load so guests see it instead of DESKTOP-XXXX
         if NICKNAME ~= "" and m ~= MENU then
@@ -738,7 +766,9 @@ ExecuteInGameThreadWithDelay(1000, function()
     if viaSteam then M.join, guestActive = "via Steam", true end
     local host = JOIN == nil and not viaSteam
     if host and not PTNative_SetAutoListen then log("PT|error session native layer missing, cannot host") end
-    local patched = host and PTNative_SetAutoListen and PTNative_SetAutoListen(true)
+    local scenario = os.getenv("PT_SCENARIO")
+    if host and PTNative_SetKeepListen then PTNative_SetKeepListen(true) end
+    local patched = host and PTNative_SetAutoListen and PTNative_SetAutoListen(scenario ~= nil and scenario ~= "menunative")
     log("PT|session ready role=%s join=%s autolisten=%s game=%s build=%d", host and "host" or "guest", viaSteam and "steam" or tostring(JOIN), tostring(patched), gameVersion(), gameBuild())
     if JOIN then
         -- the host's map changes drop us: go straight back to the host instead of through the menu (native Browse swap)

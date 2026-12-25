@@ -319,8 +319,7 @@ local function show(note)
             L[#L + 1] = T("rescue.tasks")
             L[#L + 1] = T("rescue.perf", require("perf").label())
             L[#L + 1] = T("rescue.perf_check")
-            local ga = package.loaded.guestauth
-            -- guest only: the host switching it off would ignore a guest that still simulates
+            local ga = package.loaded.car_sync
             if safety.guest() and type(ga) == "table" and ga.toggle then
                 L[#L + 1] = T("rescue.guest_drive", ga.off and T("rescue.off") or T("rescue.on"))
             end
@@ -380,7 +379,7 @@ end
 
 local ACTIONS = { teleport, resync, unstick, nil, function() return require("perf").toggle() end,
     function() return require("perf").check(function(text) if page then show(text) else ov.post(text, "info", "perfcheck") end end) end,
-    function() local ga = package.loaded.guestauth; if safety.guest() and type(ga) == "table" and ga.toggle then return ga.toggle() end end,
+    function() local ga = package.loaded.car_sync; if safety.guest() and type(ga) == "table" and ga.toggle then return ga.toggle() end end,
     function() local w = package.loaded.world; if not safety.guest() and type(w) == "table" and w.toggleWeather then return w.toggleWeather() end end }
 local function press(n)
     if page == "main" then

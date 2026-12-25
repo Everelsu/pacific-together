@@ -27,7 +27,7 @@ local FAKE_HOST = "10.77.0.1"
 -- tests only: the tunnel's link is loopback UDP (host binds this port) instead of Steam, for runs that cannot reach each other over Steam
 local TEST_LINK = tonumber(os.getenv("PT_STEAM_UDP") or "")
 local INBOX = os.getenv("PT_STEAM_INBOX") -- tests only: a file whose text is handled like the command line Steam would give us
-local LEAVE_AFTER = 30 -- seconds without listening before the lobby is dropped (a map load is not listening for a few seconds)
+local LEAVE_AFTER = 90 -- seconds without listening before the lobby is dropped (slow zone loads can exceed 30 s)
 local JOIN_TIMEOUT, WARM_TIMEOUT = 60, 20
 
 local enabled, id, persona = false, nil, ""
@@ -112,7 +112,10 @@ end
 local function hostTick()
     if common.netMode() ~= "listen" then
         notListening = notListening + 1
-        if lobby and notListening >= LEAVE_AFTER then log("PT|steam lobby %s closed", lobby); leaveLobby() end
+        local w = UEHelpers.GetWorld()
+        local onMenu = w and w:IsValid() and UEHelpers.GetGameplayStatics():GetCurrentLevelName(w, true):ToString() == "RB_MainMenu"
+        local limit = onMenu and 5 or LEAVE_AFTER
+        if lobby and notListening >= limit then log("PT|steam lobby %s closed", lobby); leaveLobby() end
         return
     end
     notListening = 0
@@ -135,7 +138,11 @@ local function hostTick()
         return
     end
     creating = os.clock()
-    log("PT|steam creating lobby, create=%s", tostring(PTNative_SteamCreateLobby(4))) -- host + 3 guests (D1)
+    local setup = package.loaded.session
+    local settings = setup and setup.lobbySettings and setup.lobbySettings()
+    if settings and settings.armed and not settings.steam then return end
+    local limit = settings and settings.armed and settings.limit or 4
+    log("PT|steam creating lobby, create=%s", tostring(PTNative_SteamCreateLobby(limit)))
 end
 
 -- answers the guests' warm-up pings on channel 1 (a reliable ping gets a reliable echo, an unreliable one an unreliable echo), 4 times a second

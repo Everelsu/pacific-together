@@ -1,11 +1,11 @@
-Pacific Together 0.9.2 - co-op for Pacific Drive
+Pacific Together 0.9.7 - co-op for Pacific Drive
 ================================================
 
 Play Pacific Drive with a friend: one drives, one rides shotgun, both scavenge.
-Development tree: protocol 7; both players need the same development build.
+Development tree: protocol 11. Both players need the same development build.
 Early access: fully playable, still being polished. If something breaks mid-run, press F9 for the rescue menu.
 
-Both players need this same mod version (0.9.2, protocol 7) and the supported Pacific Drive build, v1.15.0 (build 21896301), on Windows.
+Both players need this same mod version (0.9.7, protocol 11) and the supported Pacific Drive build, v1.15.0 (build 21896301), on Windows.
 
 Features
 - One car, two players: the host drives, the guest rides in the passenger seat and can start the engine or shift gears.
@@ -24,16 +24,15 @@ Install
 1. Close the game. Extract PacificTogether-<version>.zip to a folder (right-click, Extract All) and open
    PacificTogether.exe inside it. Check the game folder it found. The Nexus Mods download has no PacificTogether.exe:
    use install.cmd instead (see "Command line" below).
-2. Choose Host and click Install & play. (Both players choose Host when joining through Steam: it just means "no IP".)
+2. Click Install. When it finishes, start Pacific Drive through Steam.
    Windows may warn about an unknown publisher: More info, Run anyway.
 
 Play with a friend
-- Steam: the host starts the game and loads a save. The guest starts the game too, then accepts the host's Steam invite
-  or picks Join game on the host in the Steam friends list.
-- IP address: in the launcher the host picks Host, the guest picks Join and types the host's IP. The host loads a save,
-  the guest connects from the main menu. The host may need to forward UDP port 7777 (or use a LAN or VPN).
-Install & play starts the selected copy directly. Enable Launch through Steam to use the Steam library instead.
-Command line instead of the launcher (in the extracted folder): install.cmd (Host/Steam), install.cmd -Join <host IP>, install.cmd -Uninstall.
+- The host opens Multiplayer below Play, sets the player limit and visibility, then chooses Create lobby and selects a save.
+- The guest opens Multiplayer, enters a nickname and selects the host under Local games or enters the host's IP address.
+- To use Steam, both players launch through Steam and the host leaves Steam enabled in the lobby settings. The guest accepts
+  the host's invite or picks Join game in the Steam friends list.
+Run install.cmd from the extracted folder to install without the launcher. Then start Pacific Drive and open Multiplayer.
 
 Controls
 - E on the passenger door: get in (guest). X: get out.
@@ -52,13 +51,12 @@ Known issues
 - Tutorial steps done by the guest alone do not count for the host. Mixed DLC between players is untested.
 
 When something breaks
-Click Copy logs in the launcher on BOTH PCs (earlier runs' logs, saves and system info go along) and send the zips
-with what you were doing: https://github.com/ikeepcalm/pacific-together/issues
-Log: PenDriverPro\Binaries\Win64\ue4ss\UE4SS.log. The mod blocks the game's crash uploader: report crashes here, not
-to the game's developer. More help: GUIDE.md. Changes: CHANGELOG.md.
+Attach UE4SS.log from both PCs and describe what you were doing at https://github.com/ikeepcalm/pacific-together/issues.
+The log is in PenDriverPro\Binaries\Win64\ue4ss. More help is in GUIDE.md. Release notes are in CHANGELOG.md.
 
 Uninstall
-Uninstall in the launcher. Saves are not touched, but it removes the whole ue4ss folder, including other UE4SS mods.
+Close Pacific Drive and click Uninstall in the installer, or run install.cmd -Uninstall.
+This removes Pacific Together's mod folders and both paks. Saves, shared UE4SS files and other mods are kept.
 Every first install of a build backs up your saves to Documents\PacificDrive-saves-backup-<date>.zip; to restore, close
 the game and extract it over %LOCALAPPDATA%\PenDriverPro\.
 

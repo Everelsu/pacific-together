@@ -622,6 +622,7 @@ net.on("g.car.occ", function(_, data)
     if common.netMode() ~= "client" then return end
     remoteOcc = data or ""
 end)
+function M.remoteOcc() return remoteOcc end
 
 
 local lastSent, lastAt, lastGuests, lastH = nil, 0, 0, nil
@@ -718,11 +719,8 @@ local function hostTick()
     end
 end
 
--- Native wheel phase and steering live in car_wheels.lua (binary C++ Frame Type 5 with text fallback).
-local wheels = require("car_wheels")({
-    common = common, net = net, M = M, valid = valid, same = same,
-    vec = vec, kml = kml, toLocal = toLocal, theCar = theCar,
-})
+-- CarSync v3 keeps all 4 wheels simulating natively inside IWCarPhysics (no Lua wheel loop).
+local wheels = { setHostKey = function() end, hostKey = function() return nil end, step = function() end }
 
 -- C1: seat the guest at the mirrored seat and attach it (movement and collision off on both sides)
 -- Steam playtest #12: a seated guest body stands at seat height, its legs hang under the car. The game has no sitting pose (its own
@@ -816,26 +814,28 @@ protectCarDoors = function(car)
                     door.PhysicsConstraint:SetLinearBreakable(false, 0)
                 end
             end
-            if valid(door.MainMesh) and door.MainMesh:GetCollisionResponseToChannel(2) ~= 2 then
+            if not M.ga.mine and valid(door.MainMesh) and door.MainMesh:GetCollisionResponseToChannel(2) ~= 2 then
                 door.MainMesh:SetCollisionResponseToChannel(2, 2)
             end
         end
     end
 end
 
-function M.pushOpenParts(car, char)
+function M.pushOpenParts(car, char, cachedDoors)
     if not valid(char) or same(char:GetAttachParentActor(), car) then return end
     local movement = char.CharacterMovement
     if not valid(movement) or movement.MovementMode ~= 1 then return end
-    local p, v = char:K2_GetActorLocation(), movement:GetCurrentAcceleration()
+    local p = char:K2_GetActorLocation()
+    if dist(p, car:K2_GetActorLocation()) > 380 then return end
+    local v = movement:GetCurrentAcceleration()
     local speed = math.sqrt(v.X^2 + v.Y^2)
     if speed < 50 then
         v = char:GetVelocity()
         speed = math.sqrt(v.X^2 + v.Y^2)
     end
-    if speed < 50 or dist(p, car:K2_GetActorLocation()) > 380 then return end
+    if speed < 50 then return end
     local direction = vec(v.X/speed,v.Y/speed,0)
-    for slot, part in pairs(doorsOf(car)) do
+    for slot, part in pairs(cachedDoors or doorsOf(car)) do
         local mesh, hinge = part.MainMesh, part.PhysicsConstraint
         if slot ~= "SLOT_Hood" and valid(mesh) and valid(hinge) and not hinge:IsBroken() and mesh:IsSimulatingPhysics(NONE) then
             local contact = {}
@@ -852,7 +852,7 @@ function M.pushOpenParts(car, char)
     end
 end
 
-LoopInGameThreadWithDelay(80, function()
+LoopInGameThreadWithDelay(100, function()
     if common.netMode() ~= "listen" or M.ga.host then return end
     local peers = net.guests()
     if #peers == 0 then return end
@@ -860,9 +860,22 @@ LoopInGameThreadWithDelay(80, function()
     if not car then return end
     local v = car:GetVelocity()
     if v.X^2 + v.Y^2 + v.Z^2 > 80^2 then return end
-    pcall(M.pushOpenParts, car, hostCharacter(car))
+    local cp = car:K2_GetActorLocation()
+    local candidates = {}
+    local hc = hostCharacter(car)
+    if valid(hc) and not same(hc:GetAttachParentActor(), car) and dist(hc:K2_GetActorLocation(), cp) <= 380 then
+        candidates[#candidates + 1] = hc
+    end
     for _, pc in ipairs(peers) do
-        if valid(pc) then pcall(M.pushOpenParts, car, pc.Pawn) end
+        local p = valid(pc) and pc.Pawn or nil
+        if valid(p) and not same(p:GetAttachParentActor(), car) and dist(p:K2_GetActorLocation(), cp) <= 380 then
+            candidates[#candidates + 1] = p
+        end
+    end
+    if #candidates == 0 then return end
+    local cachedDoors = doorsOf(car)
+    for i = 1, #candidates do
+        pcall(M.pushOpenParts, car, candidates[i], cachedDoors)
     end
 end)
 -- The local player runs the native timeline. Only its remote representative
@@ -953,6 +966,7 @@ net.on("g.car.ctl", function(pc, what)
         if M.getTopLight(cm) ~= want then
             M.setTopLight(car, cm, want)
             log("PT|car dashboard toplight=%s", tlVal)
+            pcall(hostTick)
         end
         return
     end
@@ -1075,174 +1089,41 @@ end)
 
 -- guest ------------------------------------------------------------------------------------------------------------------
 
--- Car motion interpolation fallback (Lua Hermite), host-timed motion ingestion, and 33ms host broadcaster live in car_motion_lua.lua.
-local carMotionMod = require("car_motion_lua")({
-    common = common, net = net, M = M, log = log,
-    vec = vec, theCar = theCar, getDriverGuest = function() return driverGuest end,
-})
-local wrap, sample_at, motionTime = carMotionMod.wrap, carMotionMod.sample_at, carMotionMod.motionTime
+-- CarSync v3 runs Dual-Physics Co-Simulation natively inside C++ car_sync.cpp (Frame 10).
+-- Chassis + VehicleController + 4 wheels + doors + cosmetics stay simulating real PhysX on BOTH Host and Client!
+local function wrap(a) return (a + 180) % 360 - 180 end
 
--- The guest's camera is set after the actors tick; a car placed from the UE4SS loop came after it, so the view lagged the car one
--- frame and the interior shook against it at speed (POV in car space p5-p95 ~8 uu, 2026-10-30). The car's own ReceiveTick runs in
--- the actor ticks, before the camera: the step runs there, the loop only stands in when the tick stops (mutation nocartick: loop only).
-local TICK = os.getenv("PT_MUTATE") ~= "nocartick"
-local LOOK = os.getenv("PT_MUTATE") ~= "nocarlook"
-local followed, followLoop, followUnmute = nil, nil, nil
-local tickStep, tickAt, tickHooked = nil, 0, false
-local function hookTick(car)
-    if tickHooked or not TICK then return end
-    tickHooked = pcall(RegisterHook, car:GetClass():GetFullName():gsub("^%S+ ", "") .. ":ReceiveTick", function(self)
-        if tickStep and self:get():GetFullName() == followed then
-            tickAt = os.clock(); tickStep()
-        end
-    end)
-    log("PT|car follow on the car's tick: %s", tostring(tickHooked))
-end
-
--- Cosmetics (bobblehead, hanging ornament, ignition key) and antenna live in car_cosmetics.lua.
+-- Cosmetics (bobblehead tap sync + constraint binding) live in car_cosmetics.lua.
 local cosmetics = require("car_cosmetics")({
     common = common, net = net, valid = valid, same = same,
     vec = vec, kml = kml, wrap = wrap, theCar = theCar, NONE = NONE,
 })
 
+local followed = nil
 local function follow(car)
-    if followLoop then CancelDelayedAction(followLoop) end
-    if followUnmute then followUnmute() end
-    pcall(function() car.Chassis:SetSimulatePhysics(false) end)
-    pcall(function() car.VehicleController:SetComponentTickEnabled(false) end)
-    local buf, gaps, last, delay, target = {}, {}, nil, 0.1, 0.1
-    -- placed on the last sample's end point: nothing to do until the host's car moves again (a parked car cost the guest this
-    -- loop's full price every frame, ~0.5 ms; part of 1-4 s a minute in the rendered profile, 2026-10-24)
-    local settled = false
-    local lookYaw = car:K2_GetActorRotation().Yaw
-    local name = car:GetFullName()
-    log("PT|car follow %s", name)
-    followed = name
+    if not valid(car) then return end
+    followed = car:GetFullName()
     M.zoneGraceUntil = now() + 25
-    local physical, previousAt, stoppedAt, poseMuted = false, os.clock(), nil, false
-    local carAddress=car:GetAddress()
-    followUnmute=function() if poseMuted then PTNative_Unmute(carAddress);poseMuted=false end end
-    local function step()
-        local ok, err = pcall(function()
-            local t, rm = os.clock(), car.ReplicatedMovement -- os.clock: wall time on Windows, no engine call each frame
-            local dt = math.min(0.1, math.max(0, t - previousAt)); previousAt = t
-            local physical = false
-            local to, rot
-            local nativeApplied, appliedYaw = false, nil
-            local useNative = not physical and (PTNative_CarMotionApply or PTNative_CarMotionSample) and (net.hostSupports("car-motion-bin") or M.ga.host)
-            if useNative then
-                local cosmeticPose
-                if PTNative_CarMotionApply then
-                    if not poseMuted and PTNative_Mute and os.getenv('PT_MUTATE') ~= 'nativecarpose' then
-                        poseMuted = PTNative_Mute(carAddress, 'OnRep_ReplicatedMovement')
-                    end
-                    cosmeticPose = (os.getenv("PT_MUTATE") ~= "nocosmeticcarry") and cosmetics.carryBefore(car) or {}
-                    local nx, _, _, _, nyaw, _, nsettled = PTNative_CarMotionApply(carAddress, not M.ga.host)
-                    if nx then
-                        if nsettled then return end
-                        cosmetics.carryAfter(car, cosmeticPose)
-                        nativeApplied, appliedYaw = true, nyaw
-                    end
-                else
-                    local nx, ny, nz, np, nyaw, nr, nsettled = PTNative_CarMotionSample()
-                    if nx then
-                        if not poseMuted and PTNative_Mute and os.getenv('PT_MUTATE') ~= 'nativecarpose' then
-                            poseMuted = PTNative_Mute(carAddress, 'OnRep_ReplicatedMovement')
-                        end
-                        if nsettled then return end
-                        to, rot = vec(nx, ny, nz), { Pitch = np, Yaw = nyaw, Roll = nr }
-                    end
-                end
-            end
-            if not nativeApplied and not to then
-                local motion = (net.hostSupports("car-motion") or M.ga.host) and carMotionMod.getMotion() or nil
-                -- Only the negotiated visual follower owns this car's pose; raw OnRep writes bypass its buffer.
-                if motion and not physical and not poseMuted and PTNative_Mute and os.getenv('PT_MUTATE')~='nativecarpose' then
-                    poseMuted=PTNative_Mute(carAddress,'OnRep_ReplicatedMovement')
-                elseif physical and poseMuted then
-                    PTNative_Unmute(car:GetAddress());poseMuted=false
-                end
-                if motion and last and not last.source then buf,gaps,last={},{},nil end
-                local p = motion and motion.p or rm.Location
-                local fresh = not last or (motion and motion.source~=last.source) or (not motion and (p.X ~= last.x or p.Y ~= last.y or p.Z ~= last.z))
-                if not fresh and settled and not physical then return end
-                if fresh then
-                    settled = false
-                    local r, v = motion and motion.r or rm.Rotation, motion and motion.v or rm.LinearVelocity
-                    local tm = motion and motion.tm or motionTime(last, t, p, v)
-                    if last then
-                        table.insert(gaps, t - last.t)
-                        if #gaps > 60 then table.remove(gaps, 1) end
-                        local s = {}
-                        for i, g in ipairs(gaps) do s[i] = g end
-                        table.sort(s)
-                        local pc = localPC()
-                        local me = pc and pc.Pawn
-                        local driving = riding and valid(me) and same(me:GetAttachParentActor(), car) and toLocal(car, me:K2_GetActorLocation()).Y < 0
-                        local floor = driving and 0.045 or 0.08
-                        target = math.max(floor, math.min(0.25, 1.5 * s[math.ceil(#s * 0.95)] + (driving and 0.01 or 0.02)))
-                    else
-                        delay = target
-                    end
-                    last = { t = t, tm = tm, source=motion and motion.source, x = p.X, y = p.Y, z = p.Z, vx = v.X, vy = v.Y, vz = v.Z, pitch = r.Pitch, yaw = r.Yaw, roll = r.Roll }
-                    table.insert(buf, last)
-                    if #buf > 64 then table.remove(buf, 1) end
-                end
-                delay = delay + (target - delay) * 0.05
-                to, rot = sample_at(buf, t - delay, "tm")
-            end
-            if nativeApplied or to then
-                if not nativeApplied then
-                    if physical then
-                        to = kml():VInterpTo(car:K2_GetActorLocation(), to, dt, 10)
-                        rot = kml():RInterpTo(car:K2_GetActorRotation(), rot, dt, 10)
-                    end
-                    local cosmeticPose = (not physical and os.getenv("PT_MUTATE") ~= "nocosmeticcarry") and cosmetics.carryBefore(car) or {}
-                    -- host following the guest: no teleport, so its hinged doors and the trunk's bodies swing with the car instead
-                    -- of being torn off by a jump (a door broke off the host's car, owner 2026-11-12)
-                    car:K2_SetActorLocationAndRotation(to, rot, false, {}, not M.ga.host)
-                    cosmetics.carryAfter(car, cosmeticPose)
-                    appliedYaw = rot.Yaw
-                end
-                local turn = wrap(appliedYaw - lookYaw)
-                lookYaw = appliedYaw
-                local pc = localPC()
-                if LOOK and math.abs(turn) > 0.0001 and pc
-                    and valid(pc.Pawn) and same(pc.Pawn:GetAttachParentActor(), car) then
-                    -- ControlRotation is world-space; carry the passenger's current look through the car's turn.
-                    local view = pc:GetControlRotation()
-                    pc:SetControlRotation({ Pitch = view.Pitch, Yaw = view.Yaw + turn, Roll = view.Roll })
-                end
-            end
-            -- past the last sample by more than sample_at's 0.25 s of extrapolation: the pose no longer changes
-            if last and t - delay > last.tm + 0.3 then settled = true end
-        end)
-        if not ok then log("PT|error car follow %s", tostring(err)) end
-        pcall(wheels.step, car)
-        local okc,errc=pcall(cosmetics.render);if not okc then log("PT|error cosmetic render %s",tostring(errc))end
-    end
-    tickStep = step
-    hookTick(car)
-    followLoop = LoopInGameThreadWithDelay(1, function()
-        if not valid(car) then followUnmute();followUnmute=nil;CancelDelayedAction(followLoop); followLoop, followed, tickStep = nil, nil, nil; return end
-        if os.clock() - tickAt > 0.2 then step() end
+    pcall(function()
+        if valid(car.Chassis) and not car.Chassis:IsSimulatingPhysics(NONE) then car.Chassis:SetSimulatePhysics(true) end
+        if valid(car.VehicleController) then
+            car.VehicleController:SetComponentTickEnabled(true)
+            car.VehicleController:Wake()
+        end
     end)
 end
 
--- guestauth: the follower stops where the car is now; physics and the controller go back on with velocity v. keepMute: the guest
--- that now simulates keeps the host's replicated pose muted (it would pull the car back to where it was a ping ago)
-function M.unfollow(car, v, keepMute)
-    if followLoop then CancelDelayedAction(followLoop) end
-    if followUnmute and not keepMute then followUnmute() end
-    followLoop, followUnmute, followed, tickStep = nil, nil, nil, nil
-    pcall(function() car.Chassis:SetSimulatePhysics(true); car.VehicleController:SetComponentTickEnabled(true); car.VehicleController:Wake() end)
-    -- the key/bobble/hanging bodies the follower posed kinematically are constrained to the chassis: a kinematic key pinned the
-    -- simulating chassis in place (throttle built 1500 uu/s of velocity, the car moved 5 uu; live 2026-11-12)
-    cosmetics.restorePhysics(car)
-    -- a thrown car's sample (4800 uu/s in the garage, carsync) is not passed on
-    if v and v.X ^ 2 + v.Y ^ 2 + v.Z ^ 2 < 4500 ^ 2 then pcall(function() car.Chassis:SetPhysicsLinearVelocity(v, false, NONE) end) end
+function M.unfollow(car)
+    if not valid(car) then return end
+    pcall(function()
+        if valid(car.Chassis) and not car.Chassis:IsSimulatingPhysics(NONE) then car.Chassis:SetSimulatePhysics(true) end
+        if valid(car.VehicleController) then
+            car.VehicleController:SetComponentTickEnabled(true)
+            car.VehicleController:Wake()
+        end
+    end)
 end
-M.follow = function(car) if followed ~= car:GetFullName() then follow(car) end end
+M.follow = function(car) if valid(car) and followed ~= car:GetFullName() then follow(car) end end
 
 -- the guest's own copy of the car and its part actors
 local function dedupe(car)
@@ -1453,9 +1334,11 @@ local function applyState(data)
             -- expired, apply the authoritative gear without starting a second shift.
             pcall(function() car:ManualActivate_Gearbox(gear, true) end)
         end
-        pcall(function()
-            if car.VehicleController:GetParkingBrakeActive() ~= hb then car.VehicleController:SetParkingBrakeActive(hb) end
-        end)
+        if not M.ga.mine then
+            pcall(function()
+                if car.VehicleController:GetParkingBrakeActive() ~= hb then car.VehicleController:SetParkingBrakeActive(hb) end
+            end)
+        end
         if topLight ~= nil then
             M.hostTopLight = topLight and 1 or 0
             if now() > (M.topLightHold or 0) and M.getTopLight(cm) ~= topLight then
@@ -1468,87 +1351,38 @@ local function applyState(data)
     M.carBaselineDone = true
     if now() < doorHold then doorHeld = data; return end
     doorHeld = nil
-    -- Snapshot open door poses BEFORE cm:SetDoorState(d, false) runs, because SetDoorState snaps closed doors immediately!
-    local snapBeforeShut = {}
-    if car then
-        for slot, part in pairs(doorParts(car)) do
-            pcall(function()
-                local m = part.MainMesh
-                if not valid(m) then return end
-                local key = part:GetAddress()
-                local sim = m:IsSimulatingPhysics(FName("None"))
-                if not doorRest[key] and not swing[slot] and not sim then
-                    local l, r = m.RelativeLocation, m.RelativeRotation
-                    doorRest[key] = { parent = m.AttachParent, loc = vec(l.X, l.Y, l.Z), rot = { Pitch = r.Pitch, Yaw = r.Yaw, Roll = r.Roll } }
-                end
-                local rest = doorRest[key]
-                if not rest and valid(part.DefaultSceneRoot) then
-                    -- Exact vanilla closed rest pose from BP_CarPart_Door_Base:8067 (SnapToTarget on DefaultSceneRoot)
-                    rest = { parent = part.DefaultSceneRoot, loc = vec(0, 0, 0), rot = { Pitch = 0, Yaw = 0, Roll = 0 } }
-                    doorRest[key] = rest
-                end
-                if not swing[slot] and rest and not M.dw.ret[key] then
-                    local l, r = m.RelativeLocation, m.RelativeRotation
-                    local dyaw = math.abs(((r.Yaw - rest.rot.Yaw + 180) % 360) - 180)
-                    local dpitch = math.abs(((r.Pitch - rest.rot.Pitch + 180) % 360) - 180)
-                    local droll = math.abs(((r.Roll - rest.rot.Roll + 180) % 360) - 180)
-                    if doorSwung[key] or sim or dyaw > 3 or dpitch > 3 or droll > 3 then
-                        if sim then m:SetSimulatePhysics(false) end
-                        if valid(rest.parent) then m:K2_AttachToComponent(rest.parent, FName("None"), 1, 1, 1, false) end
-                        local rl, rr = m.RelativeLocation, m.RelativeRotation
-                        snapBeforeShut[key] = {
-                            part = part, slot = slot, m = m, rest = rest,
-                            fl = vec(rl.X, rl.Y, rl.Z),
-                            fr = { Pitch = rr.Pitch, Yaw = rr.Yaw, Roll = rr.Roll },
-                        }
-                    end
-                end
-            end)
-        end
-    end
+    -- CarSync v3: open doors simulate natively on their PhysX hinges; closed doors stay welded (bWeld=true).
+    local SLOT_BY_IDX = { [0] = "SLOT_FrontLeftDoor", [1] = "SLOT_FrontRightDoor", [2] = "SLOT_RearLeftDoor", [3] = "SLOT_RearRightDoor", [4] = "SLOT_Hood", [5] = "SLOT_Trunk" }
+    local dmap = car and doorParts(car) or {}
     for d = 0, 5 do
         local o = {}
         cm:GetDoorState(d, o)
         local want = (doors >> d) & 1 == 1
-        if o.Open ~= want then pcall(function() cm:SetDoorState(d, want) end) end
-    end
-    if not car then return end
-    local ct = car:GetTransform()
-    for slot, part in pairs(doorParts(car)) do
-        pcall(function()
-            local m = part.MainMesh
-            local key = part:GetAddress()
-            local want = swing[slot]
-            if want then
-                if M.dw.markOpen then M.dw.markOpen(slot) end
-                if M.dw.ret[key] then M.dw.ret[key] = nil end
-                if net.hostSupports("door-motion") then return end
-                if m:IsSimulatingPhysics(FName("None")) then m:SetSimulatePhysics(false) end
-                m:K2_SetWorldLocationAndRotation(kml():TransformLocation(ct, want[1]), kml():TransformRotation(ct, want[2]), false, {}, true)
-                doorSwung[key] = true
-            elseif snapBeforeShut[key] then
-                local s = snapBeforeShut[key]
-                local rest = s.rest
-                if M.dw.clearTarget then M.dw.clearTarget(slot) end
-                if m:IsSimulatingPhysics(FName("None")) then m:SetSimulatePhysics(false) end
-                if os.getenv("PT_MUTATE") == "nodoorvisual" then
-                    if valid(rest.parent) then m:K2_AttachToComponent(rest.parent, FName("None"), 0, 0, 0, false) end
-                    m:K2_SetRelativeLocationAndRotation(rest.loc, rest.rot, false, {}, true)
-                else
-                    -- Smoothly swing shut from the captured open pose instead of teleporting closed
-                    if valid(rest.parent) then m:K2_AttachToComponent(rest.parent, FName("None"), 1, 1, 1, false) end
-                    m:K2_SetRelativeLocationAndRotation(s.fl, s.fr, false, {}, true)
-                    M.dw.ret[key] = { m = m, rest = rest, fl = s.fl, fr = s.fr, t0 = os.clock() }
+        local slot = SLOT_BY_IDX[d]
+        local part = slot and dmap[slot] or nil
+        if o.Open ~= want then
+            pcall(function()
+                if not want and valid(part) and valid(part.MainMesh) then
+                    local m = part.MainMesh
+                    local root = valid(part.DefaultSceneRoot) and part.DefaultSceneRoot or part.RootComponent
+                    if m:IsSimulatingPhysics(NONE) then m:SetSimulatePhysics(false) end
+                    if valid(part.PhysicsConstraint) then pcall(function() part.PhysicsConstraint:BreakConstraint() end) end
+                    if valid(root) then pcall(function() m:K2_AttachToComponent(root, NONE, 2, 2, 2, true) end) end
                     M.dw.sound(part, slot, false)
+                elseif want and valid(part) then
+                    M.dw.sound(part, slot, true)
                 end
-                doorSwung[key] = nil
-            else
-                -- Host confirms this door is shut: always clear any lingering binary/text door target so car_doors.lua never re-opens it
-                if M.dw.clearTarget then M.dw.clearTarget(slot) end
-                doorSwung[key] = nil
-            end
-        end)
+                cm:SetDoorState(d, want)
+                if want and valid(part) and valid(part.MainMesh) then
+                    local k, m = part.PhysicsConstraint, part.MainMesh
+                    if valid(k) then k:SetLinearBreakable(false, 0); k:SetAngularBreakable(false, 0) end
+                    m:SetCollisionResponseToChannel(2, 0)
+                    if not m:IsSimulatingPhysics(NONE) then pcall(function() part:InitializePhysicsConstraint() end) end
+                end
+            end)
+        end
     end
+    return
     net.baselineComplete("car")
 end
 
@@ -1786,8 +1620,10 @@ local function hookAll()
             if not same(self:get(), carManager()) then return end
             local ok, want = pcall(function() return arg:get() == true end)
             if not ok then return end
-            if M.hostTopLight ~= nil and (want and 1 or 0) == M.hostTopLight then return end
-            M.topLightHold = now() + 1.2
+            -- Always forward local toggles (applyingState guards against host-sync echo); do not drop rapid double-clicks
+            -- against a stale M.hostTopLight!
+            M.hostTopLight = want and 1 or 0
+            M.topLightHold = now() + 1.5
             net.toHost("g.car.ctl", "toplight=" .. (want and 1 or 0))
         end)
         if not M.hookedBP.TopLightUpdate then allHooked = false end
@@ -1925,9 +1761,8 @@ LoopInGameThreadWithDelay(16, function()
         if not valid(base) or me.CharacterMovement.MovementMode ~= 1 then return false end
         local owner = base:GetOwner()
         if not valid(owner) or not (same(owner, car) or same(owner:GetAttachParentActor(), car)) then return false end
-        local sample = M.ga.motion and M.ga.motion()
         local bodySpeed = me:GetVelocity()
-        local carSpeed = sample and sample.v or car.ReplicatedMovement.LinearVelocity
+        local carSpeed = car:GetVelocity()
         return math.abs(bodySpeed.Z) < 70 and carSpeed.X^2 + carSpeed.Y^2 + carSpeed.Z^2 < 50^2
     end)
     if not ok or not supported then clearSupportGuard(); return end
@@ -1971,14 +1806,17 @@ local function guestTick()
         end)
         log("PT|car rebound BP_Controller_PlayerCar to host car")
     end
-    if not M.ga.mine then
-        if followed ~= car:GetFullName() then
-            follow(car)
-        elseif car.Chassis:IsSimulatingPhysics(NONE) then
-            -- Ignition and vehicle Blueprint events can wake a follower.
-            car.Chassis:SetSimulatePhysics(false)
-            car.VehicleController:SetComponentTickEnabled(false)
-        end
+    if followed ~= car:GetFullName() then
+        follow(car)
+    elseif valid(car.Chassis) and not car.Chassis:IsSimulatingPhysics(NONE) then
+        -- CarSync v3 keeps Chassis + VehicleController simulating real PhysX at all times!
+        pcall(function()
+            car.Chassis:SetSimulatePhysics(true)
+            if valid(car.VehicleController) then
+                car.VehicleController:SetComponentTickEnabled(true)
+                car.VehicleController:Wake()
+            end
+        end)
     end
     local pc = localPC()
     local me = pc and pc.Pawn
@@ -2133,7 +1971,7 @@ require("car_doors")({
 
 M.exit = sendExit
 M.unstick = function() unstickWanted = true end -- guestui.lua: second key and console command
--- for guestact.lua (the guest's car work and ARC)
-M.theCar, M.carManager, M.equipped, M.itemOf, M.slotName = theCar, carManager, equipped, itemOf, slotName
+-- for guestact.lua / guestauth.lua (the guest's car work, doors, and ARC)
+M.theCar, M.carManager, M.equipped, M.itemOf, M.slotName, M.doorsOf = theCar, carManager, equipped, itemOf, slotName, doorsOf
 M.manifestation, M.propComps, M.readPart = manifestation, propComps, readPart
 return M

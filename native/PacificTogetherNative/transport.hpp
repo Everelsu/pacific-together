@@ -27,12 +27,16 @@ inline std::string lua_str_arg(const RC::LuaMadeSimple::Lua& l)
 // X5: UE's UDP traffic to fake 10.77.x.y peers goes over a link (loopback UDP or Steam) instead of the wire.
 auto transport_register(const RC::LuaMadeSimple::Lua& lua) -> void;
 auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payload, size_t size) -> bool;
+auto transport_send_raw_unreliable_except(uint64_t skip_key, uint8_t frame_type, const uint8_t* payload, size_t size) -> bool;
 auto transport_pump_now() -> void;
 auto transport_direct_reset() -> void;
+auto transport_shutdown() -> void;
 auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter_ms) -> void;
-// Binary car motion frame (type 4) + native Hermite interpolation buffer (car_motion.cpp)
-auto car_motion_register(const RC::LuaMadeSimple::Lua& lua) -> void;
-auto car_motion_on_packet(uint64_t from_key, const uint8_t* payload, uint32_t size, double jitter_s) -> void;
+// Unified CarSync v3 dual-physics engine frame (type 10, 84 bytes packed) (car_sync.cpp)
+// car_sync_on_packet returns true if the host should relay the packet to all other peers (3-4P).
+auto pt_register_car_sync(const RC::LuaMadeSimple::Lua& lua) -> void;
+auto pt_car_sync_shutdown() -> void;
+auto car_sync_on_packet(uint64_t from_key, const uint8_t* payload, uint32_t size, double jitter_s) -> bool;
 // Binary wheel (type 5), cosmetic batch (type 6), and entity motion (type 7) buffers (motion_bin.cpp)
 auto motion_bin_register(const RC::LuaMadeSimple::Lua& lua) -> void;
 auto motion_bin_on_packet(uint8_t frame_type, uint64_t from_key, const uint8_t* payload, uint32_t size) -> void;
@@ -43,3 +47,4 @@ auto steam_send(uint64_t id, int channel, const void* data, uint32_t size, int f
 auto steam_receive(int channel, void (*on_msg)(uint64_t from, const uint8_t* data, uint32_t size)) -> void;
 // X6: lobby, rich presence and ISteamNetworkingMessages through the game's own steam_api64.dll
 auto steam_register(const RC::LuaMadeSimple::Lua& lua) -> void;
+auto steam_shutdown() -> void;

@@ -31,7 +31,8 @@ local function isCrash(a,which)
     return live(c)and a:IsA(c)
 end
 local function publish(a, impulse)
-    if common.netMode()~="listen" or os.getenv("PT_MUTATE")=="nofoliage" or not inWorld(a) then return end
+    local mode = common.netMode()
+    if (mode~="listen" and mode~="client") or os.getenv("PT_MUTATE")=="nofoliage" or not inWorld(a) then return end
     local cls=StaticFindObject('/Game/Gameplay/Destruction/Base/BP_Crash_Complex_Foliage_Base.BP_Crash_Complex_Foliage_Base_C')
     -- Signs, barrels, fences, floating rocks: same swap-in mechanism as foliage, so same mesh+position identity.
     local kind=live(cls)and a:IsA(cls)and"F"or isCrash(a,"Complex")and"C"or isCrash(a,"Simple")and"S"
@@ -41,6 +42,14 @@ local function publish(a, impulse)
     local row=string.format("%s|%s|%.1f|%.1f|%.1f",net.worldToken(),state.mesh,p.X,p.Y,p.Z)
     if records[row] then return end
     records[row]=true
+    if mode=="client" then
+        -- Guest drove into a bush/destructible while simulating locally: forward to host so both sides break it.
+        local v={X=0,Y=0,Z=0}
+        if impulse then v={X=impulse.X/1000,Y=impulse.Y/1000,Z=impulse.Z/1000} end
+        local crow=string.format("%s|%s|%.3f|%.3f|%.3f",row,kind,v.X,v.Y,v.Z)
+        net.toHost("g.foliage.gbreak",crow)
+        return
+    end
     common.log('PT|foliage break %s %.1f %.1f %.1f',kind,p.X,p.Y,p.Z)
     if kind=="F"then -- 0.9.2 guests get the plain row; newer ones the crash row with the car's velocity (impulse for the fall)
         local cm=FindFirstOf("BP_CarManager_C");local v={X=0,Y=0,Z=0}
@@ -101,8 +110,24 @@ net.on("g.foliage.crash",function(_,data)
     for i=1,6 do if not n[i] or n[i]~=n[i] or math.abs(n[i])>1e8 then return end end
     seen[data]=true;pending[#pending+1]={mesh=mesh,p={X=n[1],Y=n[2],Z=n[3]},kind=kind,v={X=n[4],Y=n[5],Z=n[6]}}
 end)
+net.on("g.foliage.gbreak",function(pc,data)
+    if common.netMode()~="listen" or #data>4096 or seen[data] or #pending>=256 then return end
+    local epoch,mesh,x,y,z,kind,vx,vy,vz=data:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)|([SCF])|([^|]+)|([^|]+)|([^|]+)$")
+    local n={tonumber(x),tonumber(y),tonumber(z),tonumber(vx),tonumber(vy),tonumber(vz)}
+    if epoch~=net.worldToken() or not mesh or not mesh:find("^/Game/") then return end
+    for i=1,6 do if not n[i] or n[i]~=n[i] or math.abs(n[i])>1e8 then return end end
+    local row=string.format("%s|%s|%.1f|%.1f|%.1f",epoch,mesh,n[1],n[2],n[3])
+    records[row]=true;crashRows[row]=data
+    seen[data]=true;pending[#pending+1]={mesh=mesh,p={X=n[1],Y=n[2],Z=n[3]},kind=kind,v={X=n[4],Y=n[5],Z=n[6]}}
+    for _,g in ipairs(net.guests())do
+        if g:GetAddress()~=pc:GetAddress() and net.peerSupports(g,"foliage") then
+            net.toGuest(g,"g.foliage.crash",data)
+        end
+    end
+end)
 LoopInGameThreadWithDelay(250,function()
-    if common.netMode()~="listen" or os.getenv("PT_MUTATE")=="nofoliage" then return end
+    local mode = common.netMode()
+    if (mode~="listen" and mode~="client") or os.getenv("PT_MUTATE")=="nofoliage" then return end
     if not hooked and os.getenv('PT_MUTATE')~='nofoliageedge' then
         -- A swapped actor can disappear between polls; its saved instance transform survives the break.
         hooked=pcall(RegisterHook,"/Game/Gameplay/Destruction/Base/BP_Crash_Base.BP_Crash_Base_C:PostBreakLogic",function(self)
@@ -119,7 +144,6 @@ LoopInGameThreadWithDelay(250,function()
             end
         end)
     end
-    local guests=net.guests()
     if not hookedFoliage and os.getenv("PT_MUTATE")~="nofoliageedge" then
         hookedFoliage=pcall(RegisterHook,
             "/Game/Gameplay/Destruction/Base/BP_Crash_Complex_Foliage_Base.BP_Crash_Complex_Foliage_Base_C:ComplexBreak",
@@ -129,6 +153,8 @@ LoopInGameThreadWithDelay(250,function()
                 publish(actor, impulse:get())
             end)
     end
+    if mode~="listen" then return end
+    local guests=net.guests()
     -- host perf (foliage.lua:94, 2026-11-15): IsBroken first (a plain read), each broken actor published once, inWorld only then
     for _,a in ipairs(FindAllOf("BP_Crash_Complex_Foliage_Base_C") or {}) do
         if live(a) and a.IsBroken and not polled[a:GetAddress()] and inWorld(a) and live(a.BaseMesh) and live(a.BaseMesh.StaticMesh) then
@@ -152,7 +178,7 @@ end)
 -- once a second and shared by every job (retries included) instead of FindAllOf + GetFullName per job.
 local scan={t=-10}
 local function scanned()
-    if os.clock()-scan.t<1 and os.getenv("PT_MUTATE")~="nofoliagecache" then return scan end
+    if os.clock()-scan.t<3 and os.getenv("PT_MUTATE")~="nofoliagecache" then return scan end
     local function list(actors)
         local r={}
         for _,a in ipairs(actors or {})do
@@ -171,26 +197,34 @@ local function scanned()
 end
 RegisterLoadMapPreHook(function() scan={t=-10} end)
 LoopInGameThreadWithDelay(16,function()
-    if common.netMode()~="client" then return end
+    local mode = common.netMode()
+    if mode~="client" and mode~="listen" then return end
     if not work then
         local p=table.remove(pending,1);if not p then return end
         local sc=scanned()
+        local bestActor, bestD2 = nil, 120 * 120
         for _,x in ipairs(p.kind and p.kind~="F" and sc.crash or sc.foliage)do
             local a,s=x.a,x.s
-            if live(a) and live(a.BaseMesh) then
-                if s.mesh==p.mesh and close(s.p,p.p) then
-                    if not a.IsBroken then
-                        if p.kind=="S"then
-                            a:SimpleBreak({X=0,Y=0,Z=0})
-                            if p.v.X~=0 or p.v.Y~=0 or p.v.Z~=0 then pcall(function()a.BaseMesh:SetAllPhysicsLinearVelocity(p.v,false)end)end
-                        else -- the host's car hit it: same push (velocity x ~car mass, as the game's own hit does)
-                            local v=p.v or{X=0,Y=0,Z=0};a:ComplexBreak({X=v.X*1000,Y=v.Y*1000,Z=v.Z*1000},a.BaseMesh)
-                        end
-                    end
-                    common.log('PT|foliage applied actor %.1f %.1f %.1f',p.p.X,p.p.Y,p.p.Z)
-                    return
+            if live(a) and live(a.BaseMesh) and s.mesh==p.mesh then
+                local dx,dy,dz=s.p.X-p.p.X,s.p.Y-p.p.Y,s.p.Z-p.p.Z
+                local d2=dx*dx+dy*dy+dz*dz
+                if d2<bestD2 and (not a.IsBroken or d2<25) then
+                    bestActor,bestD2=a,d2
+                    if d2<25 then break end
                 end
             end
+        end
+        if bestActor then
+            if not bestActor.IsBroken then
+                if p.kind=="S"then
+                    bestActor:SimpleBreak({X=0,Y=0,Z=0})
+                    if p.v.X~=0 or p.v.Y~=0 or p.v.Z~=0 then pcall(function()bestActor.BaseMesh:SetAllPhysicsLinearVelocity(p.v,false)end)end
+                else -- the host's car hit it: same push (velocity x ~car mass, as the game's own hit does)
+                    local v=p.v or{X=0,Y=0,Z=0};bestActor:ComplexBreak({X=v.X*1000,Y=v.Y*1000,Z=v.Z*1000},bestActor.BaseMesh)
+                end
+            end
+            common.log('PT|foliage applied actor %.1f %.1f %.1f (d=%.1f)',p.p.X,p.p.Y,p.p.Z,math.sqrt(bestD2))
+            return
         end
         local components={}
         for _,c in ipairs(sc.ism[p.mesh] or {})do
@@ -203,30 +237,43 @@ LoopInGameThreadWithDelay(16,function()
                 end
             end
         end
-        work={job=p,components=components,component=1,index=1}
+        work={job=p,components=components,component=1,index=1,bestD2=60*60}
     end
     local w=work;local start=os.clock();local calls=0
+    local function applyInstance(c,idx,xf)
+        if not w.job.swapped and swapInstance(c,idx,xf)then
+            common.log('PT|foliage swapped instance %.1f %.1f %.1f',w.job.p.X,w.job.p.Y,w.job.p.Z)
+            w.job.swapped=true;w.job.tries=0;local j=w.job;scan.t=-10
+            table.insert(pending,1,j);work=nil;return true
+        end
+        if c:RemoveInstance(idx) then
+            common.log('PT|foliage applied instance %.1f %.1f %.1f',w.job.p.X,w.job.p.Y,w.job.p.Z)
+            work=nil;return true
+        end
+        return false
+    end
     while w.component<=#w.components and calls<64 and os.clock()-start<0.002 do
         local entry=w.components[w.component];local c=common.resolve(entry.lease)
         if live(c) and w.index<=#entry.indices then
             local idx=entry.indices[w.index]
             local xf={};local ok=c:GetInstanceTransform(idx,xf,true);calls=calls+1
-            if ok and close(xf.Translation,w.job.p) then
-                -- Do what the host's game did: swap the instance into its crash actor (it falls), break that next pass.
-                if not w.job.swapped and swapInstance(c,idx,xf)then
-                    common.log('PT|foliage swapped instance %.1f %.1f %.1f',w.job.p.X,w.job.p.Y,w.job.p.Z)
-                    w.job.swapped=true;w.job.tries=0;local j=w.job;scan.t=-10 -- the new crash actor is not in the cache yet
-                    table.insert(pending,1,j);work=nil;return -- next tick: a far-away swapped actor deswaps itself within a second
-                end
-                if c:RemoveInstance(idx) then
-                    common.log('PT|foliage applied instance %.1f %.1f %.1f',w.job.p.X,w.job.p.Y,w.job.p.Z)
-                    work=nil;return
+            if ok then
+                local dx,dy,dz=xf.Translation.X-w.job.p.X,xf.Translation.Y-w.job.p.Y,xf.Translation.Z-w.job.p.Z
+                local d2=dx*dx+dy*dy+dz*dz
+                if d2<25 then
+                    if applyInstance(c,idx,xf) then return end
+                elseif d2<w.bestD2 then
+                    w.bestD2,w.bestLease,w.bestIdx,w.bestXf=d2,entry.lease,idx,xf
                 end
             end
             w.index=w.index+1
         else w.component=w.component+1;w.index=1 end
     end
     if w.component>#w.components then
+        if w.bestLease then
+            local bc=common.resolve(w.bestLease)
+            if live(bc) and applyInstance(bc,w.bestIdx,w.bestXf) then return end
+        end
         -- shortcut: retry streamed-out foliage for five minutes; increase only with a streaming regression.
         w.job.tries=(w.job.tries or 0)+1
         if w.job.tries<(w.job.swapped and 10 or 300) then

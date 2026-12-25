@@ -99,6 +99,7 @@ static struct
     void (*InitRelayNetworkAccess)(void*);
     const char* (*GetPersonaName)(void*);
     void (*RegisterCallback)(void*, int);
+    void (*UnregisterCallback)(void*);
     // Optional ISteamApps (S4/T10/W10 DLC ownership reporting)
     void* (*SteamApps)();
     int (*GetDLCCount)(void*);
@@ -183,6 +184,7 @@ static auto resolve_all() -> bool
     ok &= resolve(dll, s.InitRelayNetworkAccess, "SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess");
     ok &= resolve(dll, s.GetPersonaName, "SteamAPI_ISteamFriends_GetPersonaName");
     ok &= resolve(dll, s.RegisterCallback, "SteamAPI_RegisterCallback");
+    s.UnregisterCallback = reinterpret_cast<decltype(s.UnregisterCallback)>(GetProcAddress(dll, "SteamAPI_UnregisterCallback"));
     if (!ok) return false;
     // Optional: DLC queries do not block Steam join if an older/custom wrapper omits ISteamApps
     s.SteamApps = reinterpret_cast<decltype(s.SteamApps)>(GetProcAddress(dll, "SteamAPI_SteamApps_v008"));
@@ -258,6 +260,19 @@ static auto id_arg(const Lua& l) -> uint64_t { return strtoull(lua_str_arg(l).c_
 static auto push_id(const Lua& l, uint64_t id) -> void { l.set_string(std::to_string(id)); }
 // every PTNative_Steam* function except Enable returns nil while Steam is off
 #define STEAM_ON() if (!g_on) { l.set_nil(); return 1; }
+
+auto steam_shutdown() -> void
+{
+    g_on = false;
+    if (g_cb_registered && s.UnregisterCallback)
+    {
+        for (auto* c : {&g_cb_lobby_join, &g_cb_rich_join, &g_cb_enter})
+        {
+            s.UnregisterCallback(c);
+        }
+        g_cb_registered = false;
+    }
+}
 
 auto steam_register(const Lua& lua) -> void
 {

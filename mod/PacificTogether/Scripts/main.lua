@@ -3,7 +3,7 @@ local common = require("common")
 local log = common.log
 
 -- One file per feature, so parallel work does not collide; each module sets itself up when required.
-local FEATURES = { "blocklist", "foliage", "overlay", "steam", "session", "safety", "nametag", "health", "world", "anomalies", "anomalies2", "car", "guestauth", "carteleport", "quirks", "loot", "backpack", "guestact", "story", "progression", "garage", "junkheap", "desync", "guestparts", "carfeel", "radio", "guestswap", "anomalies3", "anomhit", "anomtail", "anommove", "smhost", "anomrest", "anomvis", "mapmark", "ping", "upgrades", "stations", "hands", "survivor", "gestures", "visual", "guestui", "radiation", "wheelflat", "pause", "transition", "cutscene", "ambient", "rescue", "coopmenu", "heal", "perf" }
+local FEATURES = { "blocklist", "foliage", "overlay", "steam", "session", "safety", "nametag", "health", "world", "anomalies", "anomalies2", "car", "car_sync", "carteleport", "quirks", "loot", "backpack", "guestact", "story", "progression", "garage", "junkheap", "desync", "guestparts", "carfeel", "radio", "guestswap", "anomalies3", "anomhit", "anomtail", "anommove", "smhost", "anomrest", "anomvis", "mapmark", "ping", "upgrades", "stations", "hands", "survivor", "gestures", "visual", "guestui", "radiation", "wheelflat", "pause", "transition", "cutscene", "ambient", "rescue", "coopmenu", "heal", "perf" }
 
 -- Status lines are for the test runner only; players never set PT_STATUS, so the mod stays silent in single player.
 local STATUS_MS = tonumber(os.getenv("PT_STATUS") or "")
@@ -75,8 +75,26 @@ local function caller() -- the module line, past pcall
     return "?"
 end
 -- loops only: wrapping RegisterHook callbacks was followed by a never-seen hook error and a guest crash (2026-10-22)
+-- Coalesce high-frequency 16 ms (~60 Hz) and 33 ms (~30 Hz) loops into two shared engine-thread dispatchers so all
+-- modules share one UE4SS Lua lock acquisition per tick while preserving per-site PT|perf accounting and pcall isolation.
 local rawLoop = LoopInGameThreadWithDelay
-LoopInGameThreadWithDelay = function(ms, fn) return rawLoop(ms, timed(fn, caller())) end
+local coalesced = {}
+LoopInGameThreadWithDelay = function(ms, fn)
+    local wrapped = timed(fn, caller())
+    if ms == 16 or ms == 33 then
+        local bucket = coalesced[ms]
+        if not bucket then
+            bucket = {}
+            coalesced[ms] = bucket
+            rawLoop(ms, function()
+                for i = 1, #bucket do bucket[i]() end
+            end)
+        end
+        bucket[#bucket + 1] = wrapped
+        return
+    end
+    return rawLoop(ms, wrapped)
+end
 
 for _, name in ipairs(FEATURES) do
     local ok, err = pcall(require, name)

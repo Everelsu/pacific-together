@@ -1,6 +1,6 @@
 # Builds a clean Nexus Mods / Vortex-ready zip:
 #   dist\PacificTogether-<version>-<commit>-nexus-vortex.zip
-# Contains ONLY the UE4SS mod folders (PenDriverPro/Binaries/Win64/ue4ss/Mods/...) and docs.
+# Contains the UE4SS mod, the cooked menu and vehicle packages, and docs.
 # Zero .exe, zero .cmd/.ps1 scripts, zero bundled UE4SS proxy DLLs (dwmapi.dll), zero nested zips.
 # Users install UE4SS separately (listed under Requirements on Nexus) and drop this zip into Vortex or the game folder.
 param(
@@ -25,6 +25,8 @@ $stage = Join-Path $Repo "dist\$name"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 
 $modsRoot = New-Item -ItemType Directory -Force "$stage\PenDriverPro\Binaries\Win64\ue4ss\Mods"
+$paks = New-Item -ItemType Directory -Force "$stage\PenDriverPro\Content\Paks\~mods"
+Copy-Item "$Repo\local\pak_patch\PT_Coop_P.pak", "$Repo\local\menu-pak\PT_Multiplayer_P.pak" $paks
 $dst = New-Item -ItemType Directory -Force "$modsRoot\PacificTogether"
 Copy-Item "$mod\enabled.txt", "$mod\Scripts" $dst -Recurse
 Copy-Item "$Repo\LICENSE" $dst

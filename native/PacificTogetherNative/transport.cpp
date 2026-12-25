@@ -17,6 +17,7 @@
 #include <mutex>
 #include <map>
 #include <string>
+#include <string_view>
 #include <random>
 #include <thread>
 #include <unordered_map>
@@ -88,8 +89,8 @@ static uint64_t g_last_probe{};
 //   [7 binary entity motion batch][EntityMotionBatch payload]
 //   [8 binary car doors batch][DoorBatchWire payload]
 static constexpr uint8_t PROBE_PING = 1, PROBE_PONG = 2, FRAME_MOTION_TEXT = 3,
-    FRAME_MOTION_CAR_BIN = 4, FRAME_MOTION_WHEELS_BIN = 5, FRAME_MOTION_COSMETIC_BIN = 6,
-    FRAME_MOTION_ENTITY_BIN = 7, FRAME_MOTION_DOOR_BIN = 8;
+    FRAME_MOTION_WHEELS_BIN = 5, FRAME_MOTION_COSMETIC_BIN = 6,
+    FRAME_MOTION_ENTITY_BIN = 7, FRAME_MOTION_DOOR_BIN = 8, FRAME_CAR_SYNC_V3 = 10;
 static constexpr uint64_t PROBE_MS = 1000;
 
 static std::atomic<bool> g_pump_run{false};
@@ -103,7 +104,9 @@ struct PumpThreadGuard
     {
         g_pump_run = false;
         g_tx_cv.notify_all();
-        if (g_pump_thread.joinable()) g_pump_thread.join();
+        // Never join() in DLL_PROCESS_DETACH under the Windows loader lock (deadlocks/crashes on exit).
+        // transport_shutdown() already joins cleanly from ~PacificTogetherNative().
+        if (g_pump_thread.joinable()) g_pump_thread.detach();
     }
 };
 static PumpThreadGuard g_pump_guard;
@@ -244,6 +247,8 @@ static auto touch_direct_peer(SOCKET sock, uint64_t key, uint64_t now, bool from
     }
 }
 
+static auto send_raw_unreliable_except_locked(uint64_t skip_key, uint8_t frame_type, const uint8_t* payload, size_t size) -> bool;
+
 static auto handle_direct_rx(SOCKET sock, uint64_t key, uint8_t frame_type, const uint8_t* payload, uint32_t size) -> void
 {
     uint64_t now = GetTickCount64();
@@ -263,9 +268,10 @@ static auto handle_direct_rx(SOCKET sock, uint64_t key, uint8_t frame_type, cons
         record_pong_rtt(t);
         return;
     }
-    if (frame_type == FRAME_MOTION_CAR_BIN)
+    if (frame_type == FRAME_CAR_SYNC_V3)
     {
-        car_motion_on_packet(key, payload, size, static_cast<double>(g_stats.rtt_jitter) * 0.001);
+        if (car_sync_on_packet(key, payload, size, static_cast<double>(g_stats.rtt_jitter) * 0.001))
+            send_raw_unreliable_except_locked(key, FRAME_CAR_SYNC_V3, payload, size);
         return;
     }
     if (frame_type >= FRAME_MOTION_WHEELS_BIN && frame_type <= FRAME_MOTION_DOOR_BIN)
@@ -308,7 +314,7 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
 {
     if (size < 4) return;
     const bool zero_ports = data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0;
-    const bool motion = zero_ports && size >= 5 && data[4] >= FRAME_MOTION_TEXT && data[4] <= FRAME_MOTION_DOOR_BIN;
+    const bool motion = zero_ports && size >= 5 && data[4] >= FRAME_MOTION_TEXT && data[4] <= FRAME_CAR_SYNC_V3;
     if (motion && !g_key_to_fake.contains(key)) return;
     if (!g_key_to_fake.contains(key))
     {
@@ -316,9 +322,10 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
         g_key_to_fake[key] = fake, g_fake_to_key[fake] = key;
         pt_log("PT|native tunnel new peer key=%llu fake=%s", key, ip_str(fake).c_str());
     }
-    if (zero_ports && size >= 5 && data[4] == FRAME_MOTION_CAR_BIN)
+    if (zero_ports && size >= 5 && data[4] == FRAME_CAR_SYNC_V3)
     {
-        car_motion_on_packet(key, data + 5, size - 5, static_cast<double>(g_stats.rtt_jitter) * 0.001);
+        if (car_sync_on_packet(key, data + 5, size - 5, static_cast<double>(g_stats.rtt_jitter) * 0.001))
+            send_raw_unreliable_except_locked(key, FRAME_CAR_SYNC_V3, data + 5, size - 5);
         return;
     }
     if (zero_ports && size >= 5 && data[4] >= FRAME_MOTION_WHEELS_BIN && data[4] <= FRAME_MOTION_DOOR_BIN)
@@ -702,16 +709,15 @@ static auto stats() -> std::string
     return b;
 }
 
-auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payload, size_t size) -> bool
+static auto send_raw_unreliable_except_locked(uint64_t skip_key, uint8_t frame_type, const uint8_t* payload, size_t size) -> bool
 {
-    std::lock_guard lock(g_mx);
     if (!payload || size == 0 || size > 1100) return false;
     bool any = false;
     if (g_direct_enabled.load(std::memory_order_relaxed))
     {
         for (auto it = g_direct_peers.begin(); it != g_direct_peers.end();)
         {
-            if (it->second.verified && it->second.sock != INVALID_SOCKET)
+            if (it->first != skip_key && it->second.verified && it->second.sock != INVALID_SOCKET)
             {
                 if (send_direct_raw(it->second.sock, it->first, frame_type, payload, size))
                 {
@@ -733,11 +739,23 @@ auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payloa
         memcpy(frame + 1, payload, size);
         for (auto& [peer_key, fake] : g_key_to_fake)
         {
+            if (peer_key == skip_key) continue;
             queue_send(peer_key, 0, 0, frame, size + 1);
             any = true;
         }
     }
     return any;
+}
+
+auto transport_send_raw_unreliable_except(uint64_t skip_key, uint8_t frame_type, const uint8_t* payload, size_t size) -> bool
+{
+    std::lock_guard lock(g_mx);
+    return send_raw_unreliable_except_locked(skip_key, frame_type, payload, size);
+}
+
+auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payload, size_t size) -> bool
+{
+    return transport_send_raw_unreliable_except(0, frame_type, payload, size);
 }
 
 auto transport_pump_now() -> void
@@ -762,8 +780,141 @@ auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter
     jitter_ms = g_stats.rtt_jitter;
 }
 
+// LAN discovery uses a separate socket. Direct IP and Steam still carry gameplay.
+namespace {
+constexpr uint16_t LAN_DISCOVERY_PORT = 37779;
+constexpr std::string_view LAN_QUERY = "PTLAN/1?";
+constexpr std::string_view LAN_REPLY = "PTLAN/1!";
+SOCKET lan_host = INVALID_SOCKET;
+SOCKET lan_scan = INVALID_SOCKET;
+
+void close_lan(SOCKET& s)
+{
+    if (s != INVALID_SOCKET) closesocket(s);
+    s = INVALID_SOCKET;
+}
+
+SOCKET open_lan(bool host)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return s;
+    u_long nonblocking = 1;
+    BOOL broadcast = TRUE;
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_port = htons(host ? LAN_DISCOVERY_PORT : 0);
+    if (ioctlsocket(s, FIONBIO, &nonblocking) != 0 ||
+        (!host && setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast), sizeof(broadcast)) != 0) ||
+        bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0)
+        close_lan(s);
+    return s;
+}
+}
+
+auto transport_shutdown() -> void
+{
+    {
+        std::lock_guard life(g_pump_life_mx);
+        g_pump_run.store(false, std::memory_order_relaxed);
+        g_tx_cv.notify_all();
+        if (g_pump_thread.joinable()) g_pump_thread.join();
+    }
+    std::lock_guard lock(g_mx);
+    g_direct_enabled.store(false, std::memory_order_relaxed);
+    g_direct_active_probe = false;
+    g_direct_peers.clear();
+    g_link.store(Link::None, std::memory_order_relaxed);
+    close_lan(lan_host);
+    close_lan(lan_scan);
+}
+
 auto transport_register(const Lua& lua) -> void
 {
+    lua.register_function("PTNative_LanAdvertise", [](const Lua& l) -> int {
+        const auto info = lua_str_arg(l);
+        if (info.empty()) { close_lan(lan_host); l.set_bool(true); return 1; }
+        if (info.size() > 144) { l.set_bool(false); return 1; }
+        if (lan_host == INVALID_SOCKET) lan_host = open_lan(true);
+        if (lan_host == INVALID_SOCKET) { l.set_bool(false); return 1; }
+        const auto reply = std::string(LAN_REPLY) + info;
+        for (int i = 0; i < 12; ++i)
+        {
+            sockaddr_in source{};
+            int length = sizeof(source);
+            char packet[64];
+            int bytes = recvfrom(lan_host, packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&source), &length);
+            if (bytes < 0) break;
+            if (std::string_view(packet, bytes) != LAN_QUERY) continue;
+            sendto(lan_host, reply.data(), static_cast<int>(reply.size()), 0, reinterpret_cast<sockaddr*>(&source), length);
+        }
+        l.set_bool(true);
+        return 1;
+    });
+    lua.register_function("PTNative_LanSearch", [](const Lua& l) -> int {
+        const bool include_loopback = l.get_stack_size() < 2 || l.get_bool(2);
+        if (l.get_stack_size() >= 1 && !l.get_bool())
+        {
+            close_lan(lan_scan);
+            l.set_bool(true);
+            return 1;
+        }
+        if (lan_scan == INVALID_SOCKET) lan_scan = open_lan(false);
+        if (lan_scan == INVALID_SOCKET) { l.set_bool(false); return 1; }
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(LAN_DISCOVERY_PORT);
+        to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        const auto send_query = [&] {
+            return sendto(lan_scan, LAN_QUERY.data(), static_cast<int>(LAN_QUERY.size()), 0,
+                          reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+        };
+        bool sent = send_query() >= 0;
+        // Limited broadcast often goes out only on the preferred interface (for example a VPN).
+        INTERFACE_INFO interfaces[64]{};
+        DWORD bytes = 0;
+        if (WSAIoctl(lan_scan, SIO_GET_INTERFACE_LIST, nullptr, 0,
+                     interfaces, sizeof(interfaces), &bytes, nullptr, nullptr) == 0)
+        {
+            for (size_t i = 0; i < bytes / sizeof(INTERFACE_INFO); ++i)
+            {
+                const auto& iface = interfaces[i];
+                if (!(iface.iiFlags & IFF_UP) || !(iface.iiFlags & IFF_BROADCAST) ||
+                    (iface.iiFlags & IFF_LOOPBACK)) continue;
+                const auto address = iface.iiAddress.AddressIn.sin_addr.s_addr;
+                const auto mask = iface.iiNetmask.AddressIn.sin_addr.s_addr;
+                if (!mask || mask == INADDR_BROADCAST) continue;
+                to.sin_addr.s_addr = address | ~mask;
+                sent = (send_query() >= 0) || sent;
+            }
+        }
+        if (include_loopback)
+        {
+            to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sent = (send_query() >= 0) || sent;
+        }
+        l.set_bool(sent);
+        return 1;
+    });
+    lua.register_function("PTNative_LanPoll", [](const Lua& l) -> int {
+        if (lan_scan == INVALID_SOCKET) return 0;
+        for (int i = 0; i < 12; ++i)
+        {
+            sockaddr_in source{};
+            int length = sizeof(source);
+            char packet[160];
+            int bytes = recvfrom(lan_scan, packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&source), &length);
+            if (bytes <= 0) break;
+            const std::string_view row(packet, bytes);
+            if (ntohs(source.sin_port) != LAN_DISCOVERY_PORT || !row.starts_with(LAN_REPLY)) continue;
+            char address[INET_ADDRSTRLEN]{};
+            if (!InetNtopA(AF_INET, &source.sin_addr, address, sizeof(address))) continue;
+            l.set_string(std::string(address));
+            l.set_string(std::string(row.substr(LAN_REPLY.size())));
+            return 2;
+        }
+        return 0;
+    });
+
     // Optional datagrams on the existing tunnel link (1..N peers); no extra socket, port or PT1/PT1A change.
     lua.register_function("PTNative_TunnelMotionSend", [](const Lua& l) -> int {
         auto kind = lua_str_arg(l), data = lua_str_arg(l);

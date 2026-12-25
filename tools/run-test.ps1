@@ -110,6 +110,7 @@ $Defaults.exitdeposit = @(2, 1200)
 $AutoJoin += "exitdeposit"
 $Defaults.nativeseats = @(2, 360)
 $AutoJoin += "nativeseats"
+$Defaults.menunative = @(1, 180)
 $Defaults.passengertravel = @(2, 420)
 $AutoJoin += "passengertravel"
 $Defaults.basevisual = @(2, 240)

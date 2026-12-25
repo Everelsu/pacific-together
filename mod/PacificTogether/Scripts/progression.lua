@@ -393,7 +393,7 @@ net.on("g.prog.questicons", function(_, data)
     for key, shown in rows:gmatch("([%w_]+)=([01])") do nextIcons[key] = shown == "1" end
     hostIcons = nextIcons
 end)
-LoopInGameThreadWithDelay(500, function()
+LoopInGameThreadWithDelay(1000, function()
     local mode = common.netMode()
     if mode ~= "listen" and mode ~= "client" then return end
     local world = UEHelpers.GetWorld()

@@ -375,10 +375,25 @@ local function cleanGuest()
     -- the test mutation: the old behaviour, own story pickups destroyed at once
     if os.getenv("PT_MUTATE") == "noportals" then each(PROP, function(o) if o.Role ~= 1 then o:K2_DestroyActor() end end) end
     if os.clock() - lastState > 5 or os.clock() - (M.since or os.clock()) < 5 then return end
+    local repPortals = {}
+    each("BP_LevelTransition_ExitPortal_C", function(o)
+        if o.Role == 1 then repPortals[#repPortals + 1] = o:K2_GetActorLocation() end
+    end)
     local classes = { PROP }
     for _, class in ipairs(REPLICATED) do classes[#classes + 1] = class end
     for _, class in ipairs(classes) do
         each(class, function(o)
+            if class == "BP_LevelTransition_ExitPortal_C" and o.Role ~= 1 then
+                local loc = o:K2_GetActorLocation()
+                for i = 1, #repPortals do
+                    local r = repPortals[i]
+                    if (loc.X - r.X) ^ 2 + (loc.Y - r.Y) ^ 2 + (loc.Z - r.Z) ^ 2 < 500 * 500 then
+                        o:K2_DestroyActor()
+                        log("PT|world removed duplicate local ExitPortal %s", short(o))
+                        return
+                    end
+                end
+            end
             if (class == PROP or class == "BP_LevelTransition_ExitPortal_C") and keep[short(o)] then return end
             if o.Role == 1 then
                 -- the host's copy decides where it is: the guest's own motion code stays off (position updates: g.world.pos)

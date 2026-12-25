@@ -59,6 +59,8 @@ $ld = & $ninja -C $MainBuild -t commands "$tgt\$tgt.dll" | Select-Object -Last 1
 # tool paths come quoted when they hold spaces ("C:\Program Files (x86)\...")
 if ($cc -notmatch '^"?(?<cl>[^" ]*(?: [^" ]+)*?cl\.exe)"? (?<args>.*?) /showIncludes /Fo\S+ /Fd\S+ /FS -c \S+$') { Die 'unexpected compile template' }
 $cl = $Matches.cl; $ccArgs = $Matches.args
+# Keep debug info in each object so the fast build does not depend on a shared PDB server.
+$ccArgs = $ccArgs -replace "(?i)(?<=\s)/Z[iI](?=\s|$)", ""
 $mainSrc = "$mainRoot\native\PacificTogetherNative"
 if (-not $ccArgs.Contains("-I$mainSrc\.")) { Die 'main include path not found in template' }
 $ccArgs = $ccArgs.Replace("-I$mainSrc\.", "-I$src\.")
@@ -86,7 +88,7 @@ $cmd = "@echo off`r`nset `"PATH=$(Split-Path $vsw);%PATH%`"`r`ncall `"$vs/VC/Aux
 if ($stale) {
     $bs = [string][char]92; $q = [string][char]34
     $files = ($stale | ForEach-Object { $q + $_.FullName + $q }) -join " "
-    Set-Content (Join-Path $fast "cc.rsp") -Encoding ASCII -Value "/nologo /TP $ccArgs /MP /Fo$q$objDir$bs$bs$q /Fd$q$fast$bs$bs$q /FS -c $files"
+    Set-Content (Join-Path $fast "cc.rsp") -Encoding ASCII -Value "/nologo /TP $ccArgs /MP /Z7 /Fo$q$objDir$bs$bs$q -c $files"
     $cmd += "`"$cl`" @`"$fast\cc.rsp`" || exit /b 1`r`n"
 }
 $objs = ($cpps | ForEach-Object { '"' + "$objDir\$($_.BaseName).obj" + '"' }) -join ' '

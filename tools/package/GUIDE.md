@@ -1,23 +1,25 @@
 # Playtester guide
 
-Developer/friend preview **0.9.2**, development protocol **7**. Both players need the same download and the supported Pacific Drive build,
+Developer/friend preview **0.9.7**, development protocol **11**. Both players need the same download and the supported Pacific Drive build,
 v1.15.0 (build 21896301). The host owns the world and saves. Mixed DLC ownership is not yet verified.
 
 ## Install and connect
 
-Close the game, extract `PacificTogether-<version>.zip` to a folder, open `PacificTogether.exe` inside it and
-check the game folder. **Install & play** starts the selected copy directly. Enable **Launch through Steam** to use the Steam library instead.
+Close the game, extract `PacificTogether-<version>.zip`, and open `PacificTogether.exe`. Select the game folder and
+click **Install**. Start Pacific Drive through Steam when the installer finishes.
 
-**Steam:** both players select **Host** to install without a saved IP, enable **Launch through Steam**, then **Install & play**. The actual host loads
-a save; the guest starts the game and uses Steam's **Join game** or accepts an invite. This path was verified between
-two accounts on October 23. A cold-start invite is a separate path and still needs validation.
+In the game, choose **Multiplayer** below **Play**. Enter a nickname, set the lobby size and visibility, then choose
+**Create lobby** and pick a save. The player limit includes the host.
 
-**Direct IP:** the host selects **Host**, the guest selects **Join** and enters the host's address. After installation,
-leave **Launch through Steam** off to start the selected copy directly. The host loads a save and the guest waits at the main menu. Use a reachable LAN/VPN address or forward UDP 7777 on the
-host's router. Allow the game through Windows Firewall on the network used for the session. A saved join address takes
-precedence over Steam joining; reinstall in Host mode to clear it.
+**Steam.** Start both copies through Steam and keep Steam enabled in the host's lobby settings. The guest uses
+Steam's **Join game** or accepts an invite.
 
-Without the launcher (the Nexus Mods download has none; in the extracted folder): `install.cmd` for host/Steam, `install.cmd -Join <host IP>` for direct IP, then start `PenDriverPro\Binaries\Win64\PenDriverPro-Win64-Shipping.exe` (or through Steam).
+**LAN or direct IP.** The guest opens **Multiplayer** and selects a session under **Local games** or enters the
+host's IPv4 address. LAN discovery uses UDP 37779, and the default game port is UDP 7777. Allow the game through
+Windows Firewall on the network used for the session.
+
+To install without the launcher, run `install.cmd` from the extracted download, then start
+`PenDriverPro\Binaries\Win64\PenDriverPro-Win64-Shipping.exe` or launch through Steam.
 A game or mod version mismatch refuses the join; a different build number is only logged, and such a pair is untested. See `README.txt` for features and known issues.
 
 ## Custom music

@@ -26,8 +26,8 @@ if os.getenv("PT_MUTATE") ~= "noguestauth" then offered = offered .. ",guest-aut
 if PTNative_MusicFinish then offered = offered .. ",music-files" end
 if os.getenv("PT_MUTATE") ~= "nocarteleport" then offered = offered .. ",car-teleport-fx" end
 if os.getenv("PT_MUTATE") ~= "noprog" and os.getenv("PT_MUTATE") ~= "noroutestate" then offered = offered .. ",route-map-state" end
-if PTNative_CarMotionSend and os.getenv("PT_MUTATE") ~= "nobincarmotion" then offered = offered .. ",car-motion-bin" end
-if PTNative_WheelMotionSend and os.getenv("PT_MUTATE") ~= "nobinmotion" then offered = offered .. ",wheel-motion-bin,cosmetic-motion-bin,entity-motion-bin,door-motion-bin" end
+if PTNative_CarSyncBind then offered = offered .. ",car-sync-v3" end
+if PTNative_WheelMotionSend and os.getenv("PT_MUTATE") ~= "nobinmotion" then offered = offered .. ",entity-motion-bin" end
 if PTNative_TunnelDirect and os.getenv("PT_MUTATE") ~= "nodirectudp" and os.getenv("PT_MUTATE") ~= "nodgramlane" then offered = offered .. ",direct-udp" end
 if os.getenv("PT_MUTATE") ~= "noquirks" then offered = offered .. ",quirks" end
 local hostFeatures, hostEpoch, hostTicket, serial, baselineComplete = {}, nil, nil, 0, false
@@ -73,11 +73,7 @@ RegisterLoadMapPreHook(function()
     worldEpoch = string.format("%x-%x", os.time(), math.random(1, 0x7fffffff))
     motionSeen = {}
     if PTNative_TunnelMotionReset then PTNative_TunnelMotionReset() end
-    if PTNative_CarMotionReset then PTNative_CarMotionReset(worldEpoch) end
-    if PTNative_WheelMotionReset then PTNative_WheelMotionReset(worldEpoch) end
-    if PTNative_CosmeticMotionReset then PTNative_CosmeticMotionReset(worldEpoch) end
     if PTNative_EntityMotionReset then PTNative_EntityMotionReset(worldEpoch) end
-    if PTNative_DoorMotionReset then PTNative_DoorMotionReset(worldEpoch) end
     -- Client always turns off direct-udp across map transitions/rejoins so no sideband probes fire before the new handshake.
     if PTNative_TunnelDirect and common.netMode() ~= "listen" then PTNative_TunnelDirect(false) end
 end)
@@ -304,11 +300,7 @@ M.on("g.net.cap", function(pc, data)
     if common.netMode() == "client" then
         if hostEpoch ~= epoch then
             motionSeen = {}
-            if PTNative_CarMotionReset then PTNative_CarMotionReset(epoch) end
-            if PTNative_WheelMotionReset then PTNative_WheelMotionReset(epoch) end
-            if PTNative_CosmeticMotionReset then PTNative_CosmeticMotionReset(epoch) end
             if PTNative_EntityMotionReset then PTNative_EntityMotionReset(epoch) end
-            if PTNative_DoorMotionReset then PTNative_DoorMotionReset(epoch) end
         end
         if hostEpoch ~= epoch or hostTicket ~= ticket then serial, baselineComplete, held = 0, false, {} end
         hostEpoch, hostTicket, hostFeatures = epoch, ticket, features(list)

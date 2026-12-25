@@ -217,6 +217,8 @@ def patch_player_car(src_uasset: Path, dst_uasset: Path) -> None:
     names = list(names) + ["SetActorEnableCollision"]
     uasset, fn_set_scale_name_idx = append_fname(uasset, "SetRelativeScale3D")
     names = list(names) + ["SetRelativeScale3D"]
+    uasset, fn_is_sim_name_idx = append_fname(uasset, "IsSimulatingPhysics")
+    names = list(names) + ["IsSimulatingPhysics"]
     uasset = add_preload_cbs(
         uasset,
         [(0, -510), (0, -410), (0, -370), (0, -371), (0, -430), (0, -471), (0, -418), (249, 1)],
@@ -559,6 +561,38 @@ def patch_player_car(src_uasset: Path, dst_uasset: Path) -> None:
     prop_interact_empty = bytes.fromhex("0d02000000000000340200000000000000000000000000000100")
     inject_slot_props(685, prop_interact_empty)
 
+    # 6. Guard Export[239] On Looping Phyiscs Wake Timer: if self.Chassis.IsSimulatingPhysics(None) is false
+    #    (i.e. kinematic follower car on client or host), return immediately without calling VehicleController.Wake()!
+    assert exps[238][3] == "On Looping Phyiscs Wake Timer"
+    sz239, so239 = struct.unpack_from("<qq", uasset, eoff + 238 * 104 + 28)
+    blob239 = bytearray(uexp[so239 - tot_hdr : so239 - tot_hdr + sz239])
+    q239, bc239, st239 = find_ufunc_code_header(blob239)
+    code239 = bytearray(blob239[q239 + 8 : q239 + 8 + st239])
+    assert mem_size_of(bytes(code239), names, imps, exps) == bc239
+
+    wake_bool_fp = bytes.fromhex("01000000a903000000000000ef000000")  # CallFunc_Less_FloatFloat_ReturnValue (local bool)
+    wake_bool_var = b"\x00" + wake_bool_fp
+    self_chassis = bytes.fromhex("01010000009304000000000000eafeffff")
+    # Context expr mem size: EX_VirtualFunction(1+12) + EX_NameConst(1+12) + EX_EndFunctionParms(1) = 27
+    check_chassis_sim = (
+        b"\x14" + wake_bool_var
+        + b"\x19" + self_chassis + struct.pack("<I", 27) + wake_bool_fp
+        + b"\x1b" + struct.pack("<ii", fn_is_sim_name_idx, 0)
+        + b"\x21" + struct.pack("<ii", 2232, 0)  # FName('None')
+        + b"\x16"
+    )
+    wake_guard_mem = mem_size_of(check_chassis_sim + jump_if_not(0, wake_bool_var), names, imps, exps)
+    # Shift the 3 internal jump targets in On Looping Phyiscs Wake Timer (125, 381, 381) by +wake_guard_mem
+    for old_t, disk_pos in ((125, 131), (381, 153), (381, 360)):
+        assert struct.unpack_from("<I", code239, disk_pos)[0] == old_t, f"Wake timer jump@{disk_pos} != {old_t}"
+        struct.pack_into("<I", code239, disk_pos, old_t + wake_guard_mem)
+    new_code239 = check_chassis_sim + jump_if_not(381 + wake_guard_mem, wake_bool_var) + bytes(code239)
+    new_bc239 = mem_size_of(new_code239, names, imps, exps)
+    new_st239 = len(new_code239)
+    assert new_bc239 == bc239 + wake_guard_mem
+    new_blob239 = bytes(blob239[:q239]) + struct.pack("<ii", new_bc239, new_st239) + new_code239 + bytes(blob239[q239 + 8 + st239 :])
+    splice_export_uexp(uasset, uexp, 238, new_blob239)
+
     dst_uasset.parent.mkdir(parents=True, exist_ok=True)
     dst_uasset.write_bytes(bytes(uasset))
     dst_uasset.with_suffix(".uexp").write_bytes(bytes(uexp))
@@ -575,11 +609,20 @@ def patch_main_character(src_uasset: Path, dst_uasset: Path) -> None:
     uexp = bytearray(src_uasset.with_suffix(".uexp").read_bytes())
 
     assert exps[0][3] == "ExecuteUbergraph_PDP_MainCharacter"
+    assert exps[43][3] == "ReceiveTick"
     assert exps[183][3] == "CharMoveComp"
+    assert imps[149][3] == "GetAttachParentActor"
+    assert imps[244][3] == "IsValid"
     # Append FName('bEnablePhysicsInteraction') and set it to false on CharMoveComp (Export[184])
     # so walking players never physically shove/launch the car chassis.
+    # Also register Import[-150] (GetAttachParentActor) as a preload dependency of ExecuteUbergraph_PDP_MainCharacter.
     uasset, phys_int_name_idx = append_fname(uasset, "bEnablePhysicsInteraction")
     names = list(names) + ["bEnablePhysicsInteraction"]
+    uasset, fn_set_tick_name_idx = append_fname(uasset, "SetComponentTickEnabled")
+    names = list(names) + ["SetComponentTickEnabled"]
+    uasset, fn_set_act_coll_name_idx = append_fname(uasset, "SetActorEnableCollision")
+    names = list(names) + ["SetActorEnableCollision"]
+    uasset = add_preload_cbs(uasset, [(0, -150)])
     pos = door_patch.parse_summary_offsets(uasset)
     tot_hdr = struct.unpack_from("<i", uasset, pos["tot_hdr"])[0]
     eoff = struct.unpack_from("<i", uasset, pos["eoff"])[0]
@@ -699,6 +742,70 @@ def patch_main_character(src_uasset: Path, dst_uasset: Path) -> None:
         + b"\x4d"
         + orig_site_c
         + jump(20072)
+    )
+
+    # Build CAVE_REMOTE_TICK (Export[44] ReceiveTick, orig EntryPoint 27820):
+    # For remote (non-locally-controlled) players on EVERY frame natively:
+    #   - If attached to an actor (seated in car): CapsuleComponent.SetCollisionEnabled(0 / NoCollision)
+    #     and CharacterMovement.SetMovementMode(0, 0 / MOVE_None) so they never block/launch the simulating
+    #     chassis or fall through the floor.
+    #   - If detached (on foot / exiting car): CapsuleComponent.SetCollisionEnabled(1 / QueryOnly)
+    #     so line traces, overlaps, and revive prompts work 100% while PhysX rigid-body collision with the
+    #     simulating car is impossible (no exit-launch ever).
+    # Local player (IsLocallyControlled == true) jumps straight to 27820 untouched.
+    is_local_call = bytes.fromhex("1400010000008701000000000000010000001b6b0300000000000016")
+    is_local_var = bytes.fromhex("0001000000870100000000000001000000")
+    is_valid_attach = (
+        b"\x14" + is_valid_var
+        + b"\x68" + struct.pack("<i", -245)  # IsValid
+        + b"\x1c" + struct.pack("<i", -150) + b"\x16"  # GetAttachParentActor()
+        + b"\x16"
+    )
+    set_cap_nocoll = bytes.fromhex("190101000000e501000000000000baffffff1000000000000000000000001b3f05000000000000240016")
+    set_cap_query = bytes.fromhex("190101000000e501000000000000baffffff1000000000000000000000001b3f05000000000000240116")
+    set_mov_none = bytes.fromhex("190101000000fa01000000000000baffffff1200000000000000000000001b49050000000000002400240016")
+    self_charmove = bytes.fromhex("0101000000fa01000000000000baffffff")
+    # Context expr mem size: EX_VirtualFunction(1+12) + EX_True/False(1) + EX_EndFunctionParms(1) = 15 (0x0F)
+    set_mov_tick_off = (
+        b"\x19" + self_charmove + struct.pack("<I", 15) + b"\x00" * 8
+        + b"\x1b" + struct.pack("<ii", fn_set_tick_name_idx, 0) + b"\x28\x16"
+    )
+    set_mov_tick_on = (
+        b"\x19" + self_charmove + struct.pack("<I", 15) + b"\x00" * 8
+        + b"\x1b" + struct.pack("<ii", fn_set_tick_name_idx, 0) + b"\x27\x16"
+    )
+    set_act_coll_off = b"\x1b" + struct.pack("<ii", fn_set_act_coll_name_idx, 0) + b"\x28\x16"
+    set_act_coll_on = b"\x1b" + struct.pack("<ii", fn_set_act_coll_name_idx, 0) + b"\x27\x16"
+
+    cave_remote_tick_mem = cave_shut2_mem + mem_size_of(cave_shut2, names, imps, exps)
+    jif_local_mem = mem_size_of(jump_if_not(0, is_local_var), names, imps, exps)
+    remote_branch_mem = (
+        cave_remote_tick_mem
+        + mem_size_of(is_local_call, names, imps, exps)
+        + jif_local_mem
+        + mem_size_of(jump(27820), names, imps, exps)
+    )
+    remote_detached_mem = (
+        remote_branch_mem
+        + mem_size_of(is_valid_attach, names, imps, exps)
+        + jif_valid_mem
+        + mem_size_of(set_cap_nocoll + set_mov_none + set_mov_tick_off + set_act_coll_off + jump(27820), names, imps, exps)
+    )
+    cave_remote_tick = (
+        is_local_call
+        + jump_if_not(remote_branch_mem, is_local_var)
+        + jump(27820)
+        + is_valid_attach
+        + jump_if_not(remote_detached_mem, is_valid_var)
+        + set_cap_nocoll
+        + set_mov_none
+        + set_mov_tick_off
+        + set_act_coll_off
+        + jump(27820)
+        + set_mov_tick_on
+        + set_act_coll_on
+        + set_cap_query
+        + jump(27820)
         + b"\x53"  # final EX_EndOfScript
     )
 
@@ -707,18 +814,30 @@ def patch_main_character(src_uasset: Path, dst_uasset: Path) -> None:
     code1[18968:18998] = jump(cave_shut_mem) + b"\x0b" * 25
     code1[26258:26288] = jump(cave_shut2_mem) + b"\x0b" * 25
 
-    new_code1 = bytes(code1[:-1]) + cave_open + cave_shut + cave_shut2
+    new_code1 = bytes(code1[:-1]) + cave_open + cave_shut + cave_shut2 + cave_remote_tick
     new_bc1 = mem_size_of(new_code1, names, imps, exps)
     new_st1 = len(new_code1)
     new_blob1 = bytes(blob1[:q1]) + struct.pack("<ii", new_bc1, new_st1) + new_code1 + bytes(blob1[q1 + 8 + st1 :])
     splice_export_uexp(uasset, uexp, 0, new_blob1)
+
+    # Redirect ReceiveTick (Export[44]) EntryPoint 27820 -> cave_remote_tick_mem in-place
+    sz_rt, so_rt = struct.unpack_from("<qq", uasset, eoff + 43 * 104 + 28)
+    uoff_rt = so_rt - tot_hdr
+    blob_rt = bytearray(uexp[uoff_rt : uoff_rt + sz_rt])
+    old_rt_call = b"\x46" + struct.pack("<i", 1) + b"\x1d" + struct.pack("<I", 27820) + b"\x16"
+    new_rt_call = b"\x46" + struct.pack("<i", 1) + b"\x1d" + struct.pack("<I", cave_remote_tick_mem) + b"\x16"
+    idx_rt = blob_rt.find(old_rt_call)
+    assert idx_rt >= 0, "Could not find EntryPoint 27820 in ReceiveTick"
+    blob_rt[idx_rt : idx_rt + len(old_rt_call)] = new_rt_call
+    uexp[uoff_rt : uoff_rt + sz_rt] = blob_rt
 
     dst_uasset.parent.mkdir(parents=True, exist_ok=True)
     dst_uasset.write_bytes(bytes(uasset))
     dst_uasset.with_suffix(".uexp").write_bytes(bytes(uexp))
     print(
         f"Patched {dst_uasset.name}: open_cave@{cave_open_mem} (fb={fallback_open_mem}), "
-        f"shut_cave@{cave_shut_mem} (fb={fallback_shut_mem}), +{len(new_code1)-len(code1)}B disk / +{new_bc1-bc1}B mem"
+        f"shut_cave@{cave_shut_mem} (fb={fallback_shut_mem}), remote_tick@{cave_remote_tick_mem}, "
+        f"+{len(new_code1)-len(code1)}B disk / +{new_bc1-bc1}B mem"
     )
 
 

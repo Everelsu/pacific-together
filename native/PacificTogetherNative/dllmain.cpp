@@ -76,15 +76,19 @@ static auto is_listening(UObject* world) -> bool
     return driver && !*driver->GetValuePtrByPropertyNameInChain<UObject*>(STR("ServerConnection"));
 }
 
+static int g_rejoin_failed_retries{};
+
 static auto keep_listen_load_map(UEngine* engine, FWorldContext* context, FURL* url, UObject* pending, FString* error) -> bool
 {
+    bool menu = wcsstr(*url->Map, STR("MainMenu")) != nullptr;
+    if (!menu) g_rejoin_failed_retries = 0;
     if ((g_keep_listen || g_auto_listen) && !pending)
     {
         bool has = false;
         for (auto& op : url->Op) has = has || _wcsicmp(*op, STR("listen")) == 0;
         // the main menu stays standalone (QuitToMenu)
-        bool menu = wcsstr(*url->Map, STR("MainMenu")) != nullptr;
         bool listening = is_listening(context->GetThisCurrentWorld().Get());
+        if (listening) transport_direct_reset();
         bool add = !has && !menu && (listening || g_auto_listen);
         if (add) url->Op.Add(FString(STR("listen")));
         Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native keeplisten map={} listening={} had={} added={}\n"),
@@ -93,19 +97,35 @@ static auto keep_listen_load_map(UEngine* engine, FWorldContext* context, FURL* 
     return g_load_map(engine, context, url, pending, error);
 }
 
-// Guest: the host's map change closes our connection and the engine browses to "?closed" = the main menu. While a
-// session is wanted, browse straight back to the host instead: we wait on the old map until the host has loaded (no menu).
-// A failed reconnect browses without "closed" and still ends in the menu, where session.lua's join() takes over.
+// Guest: the host's map change closes our connection and the engine browses to "?closed" (or "?failed" on timeout/hitch)
+// = the main menu. While a session is wanted, browse straight back to the host instead: we wait on the old map until the
+// host has loaded (no menu). After 2 consecutive "?failed" retries we still fall back to the menu where session.lua retries.
 using BrowseFn = int (*)(UEngine*, FWorldContext*, FURL*, FString*);
 static BrowseFn g_browse{};
 static std::wstring g_rejoin_host; // "ip" or "ip:port"; empty = off (PTNative_SetRejoin)
 
+static auto in_gameplay_world(FWorldContext* context) -> bool
+{
+    if (!context) return false;
+    auto* w = context->GetThisCurrentWorld().Get();
+    if (!w) return false;
+    auto name = w->GetName();
+    return name.find(STR("MainMenu")) == std::wstring::npos;
+}
+
 static auto rejoin_browse(UEngine* engine, FWorldContext* context, FURL* url, FString* error) -> int
 {
-    bool closed = false;
-    for (auto& op : url->Op) closed = closed || _wcsicmp(*op, STR("closed")) == 0;
-    if (closed && url->Host.Len() == 0 && !g_rejoin_host.empty())
+    bool closed = false, failed = false;
+    for (auto& op : url->Op)
     {
+        closed = closed || _wcsicmp(*op, STR("closed")) == 0;
+        failed = failed || _wcsicmp(*op, STR("failed")) == 0;
+    }
+    bool retry_failed = failed && !closed && in_gameplay_world(context) && g_rejoin_failed_retries < 2;
+    if ((closed || retry_failed) && url->Host.Len() == 0 && !g_rejoin_host.empty())
+    {
+        if (closed) g_rejoin_failed_retries = 0;
+        else ++g_rejoin_failed_retries;
         // Stop any previous direct-UDP active probes immediately so no PTM0 datagram fires during the new UE handshake.
         transport_direct_reset();
         auto host = g_rejoin_host;
@@ -118,7 +138,8 @@ static auto rejoin_browse(UEngine* engine, FWorldContext* context, FURL* url, FS
         url->Host = FString(host.c_str());
         url->Port = port;
         url->Op.Empty();
-        Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native rejoin browse {}:{} instead of the menu\n"), host, port);
+        Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native rejoin browse {}:{} ({}, retry={}) instead of the menu\n"),
+                                        host, port, closed ? STR("closed") : STR("failed"), g_rejoin_failed_retries);
     }
     return g_browse(engine, context, url, error);
 }
@@ -175,6 +196,9 @@ class PacificTogetherNative : public CppUserModBase
 
     ~PacificTogetherNative() override
     {
+        pt_car_sync_shutdown();
+        transport_shutdown();
+        steam_shutdown();
         pt_objindex_shutdown();
     }
 
@@ -183,6 +207,7 @@ class PacificTogetherNative : public CppUserModBase
         pt_blackbox_install();
         // the first LoadMap (boot -> menu) hands us the live engine; patch its vtable then
         Hook::RegisterLoadMapPreCallback([](auto&, UEngine* engine, FWorldContext&, FURL, UPendingNetGame*, FString&) {
+            pt_car_sync_shutdown();
             pt_blackbox_set_game_thread();
             if (!g_load_map) patch_load_map(engine);
         }, {true, true, STR("PacificTogether"), STR("PatchLoadMap")});
@@ -216,7 +241,7 @@ class PacificTogetherNative : public CppUserModBase
             pt_register_music(*l);
             pt_register_blocklist(*l);
             pt_register_objindex(*l);
-            car_motion_register(*l);
+            pt_register_car_sync(*l);
             motion_bin_register(*l);
             pt_register_wwise(*l);
             pt_guard::register_lua(*l);

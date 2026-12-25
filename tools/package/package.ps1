@@ -5,6 +5,7 @@
 param(
     [string]$UE4SSZip = "$PSScriptRoot\..\..\local\cache\ue4ss\zDEV-UE4SS_v3.0.1-1181-g83330635.zip",
     [string]$UE4SSDir = "",
+    [ValidatePattern('^[a-zA-Z0-9-]+$')][string]$BuildLabel,
     [switch]$AllowDirty
 )
 $ErrorActionPreference = "Stop"
@@ -14,6 +15,8 @@ if (-not $UE4SSDir) {
 }
 $coopPak = Join-Path $Repo "local\pak_patch\PT_Coop_P.pak"
 if (-not (Test-Path -LiteralPath $coopPak -PathType Leaf)) { throw "Native seats require PT_Coop_P.pak. Build tools/pak-patch/build_coop_pak.py --build-only first." }
+$menuPak = Join-Path $Repo "local\menu-pak\PT_Multiplayer_P.pak"
+if (-not (Test-Path -LiteralPath $menuPak -PathType Leaf)) { throw "Build the multiplayer pak with tools/menu-pak/build.ps1 first." }
 $mod = Join-Path $Repo "mod\PacificTogether"
 $native = Join-Path $Repo "mod\PacificTogetherNative"
 if (-not (Test-Path "$native\dlls\main.dll")) { throw "build the native layer first (tools\build-native.cmd)" }
@@ -21,8 +24,16 @@ if (-not $AllowDirty -and (git -C $Repo status --porcelain -- mod)) { throw "mod
 
 $version = [regex]::Match((Get-Content "$mod\Scripts\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
 $name = "PacificTogether-$version-dev-$(git -C $Repo rev-parse --short HEAD)"
+if ($BuildLabel) { $name = "$name-$BuildLabel" }
 $stage = Join-Path $Repo "dist\$name"
-Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $stage) {
+    $dist = (Resolve-Path -LiteralPath (Join-Path $Repo 'dist')).Path
+    $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
+    if ((Split-Path $resolvedStage) -ne $dist -or (Get-Item -LiteralPath $stage).LinkType) {
+        throw "Unexpected package staging directory: $resolvedStage"
+    }
+    Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+}
 $game = New-Item -ItemType Directory -Force "$stage\game"
 
 if ($UE4SSDir) {
@@ -44,13 +55,13 @@ Copy-Item "$Repo\LICENSE" $dst
 $ndst = New-Item -ItemType Directory -Force "$game\ue4ss\Mods\PacificTogetherNative"
 Copy-Item "$native\enabled.txt" $ndst
 # T08: players get main.dll without the test-only natives, built from this checkout
-& powershell -File "$Repo\tools\build-mod-fast.ps1" -Public -Root $Repo -Out "$ndst\dlls\main.dll"
+& "$Repo\tools\build-mod-fast.ps1" -Public -Root $Repo -Out "$ndst\dlls\main.dll"
 if ($LASTEXITCODE) { throw "public native build failed ($LASTEXITCODE)" }
 if ([IO.File]::ReadAllText("$ndst\dlls\main.dll", [Text.Encoding]::ASCII) -match 'PTNative_Test|PTNative_ReloadLua') { throw "public main.dll still has test natives" }
 Set-Content "$dst\version.txt" $name -Encoding ascii  # install.ps1 skips the copy and backup when this matches
 Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\install.cmd", "$PSScriptRoot\README.txt", "$PSScriptRoot\GUIDE.md", "$Repo\CHANGELOG.md", "$Repo\LICENSE" $stage
 $paksDst = New-Item -ItemType Directory -Force "$stage\paks"
-Copy-Item $coopPak $paksDst -Force
+Copy-Item $coopPak, $menuPak $paksDst -Force
 
 & "$PSScriptRoot\build-app.ps1" -Out "$stage\PacificTogether.exe"
 # tar (bsdtar, in Windows 10+) writes '/' separators; PowerShell 5.1's zip writes backslashes, which some unzip tools mangle
