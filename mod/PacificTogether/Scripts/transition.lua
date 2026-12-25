@@ -57,12 +57,21 @@ local function allReady()
     return true
 end
 local function dismissStuckJunctionBanner()
-    -- Holding LoadingScreen on the host can leave Run_JunctionConditions (junction title overlay) stuck on screen.
+    -- Holding LoadingScreen on the host can leave Run_JunctionConditions or UMG_Missions_Main.WelcomeBanner stuck on screen.
     for _, cls in ipairs({ "Run_JunctionConditions_C" }) do
         for _, w in ipairs(FindAllOf(cls) or {}) do
             if valid(w) and w:IsInViewport() then
                 pcall(function() w:SetVisibility(1); w:RemoveFromParent() end)
                 log("PT|trans cleared stuck junction banner %s", cls)
+            end
+        end
+    end
+    for _, w in ipairs(FindAllOf("UMG_Missions_Main_C") or {}) do
+        if valid(w) and valid(w.WelcomeBanner) then
+            local ok, op = pcall(function() return w.WelcomeBanner:GetRenderOpacity() end)
+            if ok and type(op) == "number" and op > 0.01 then
+                pcall(function() w.WelcomeBanner:SetRenderOpacity(0.0) end)
+                log("PT|trans cleared stuck WelcomeBanner (opacity=%.2f)", op)
             end
         end
     end
@@ -81,8 +90,8 @@ local function release(why,force)
     log("PT|trans host release after %.1f s: %s", os.clock() - holdSince, why)
     holdSince, expectGuest = nil, false
     net.toGuests("g.trans", "go")
-    -- If the junction title toast got stuck due to the held loading screen, dismiss it after its normal display window.
-    common.defer(8000, function() pcall(dismissStuckJunctionBanner) end)
+    -- If the welcome banner or junction conditions toast got stuck, dismiss them after their normal display window.
+    common.defer(11000, function() pcall(dismissStuckJunctionBanner) end)
 end
 local hooked = {}
 local function hook(path, fn)
@@ -188,19 +197,26 @@ local function hookAll()
     hook("/Game/Systems/Managers/BP_InventoryManager.BP_InventoryManager_C:RequestPlayerMenuClose", function()
         if routeAt and os.clock() - routeAt > 0.5 then routeAt = nil; tell("routeend") end
     end)
-    -- runs after the Blueprint body: FadeGoal is 0 now, the fade has not ticked yet
+    -- UE4SS RegisterHook fires PRE-execution: defer 0 ms so our hold runs AFTER K2_OnLevelReady sets FadeGoal=0,
+    -- preventing a premature first LoadScreenFinishedFadingOut (which triggered DisplayWelcomeBanner twice and left it stuck!).
     hook("/Game/UI/System/LoadingScreen.LoadingScreen_C:K2_OnLevelReady", function(self)
         if OFF or not expectGuest or common.netMode() ~= "listen" then return end
-        local ls = self:get()
-        ls.FadeGoal = 1.0
-        ls.FadeDirection = true
-        ls.StatusBox:SetRenderOpacity(1.0)
-        ls.CurrentStatusSwitcher:SetActiveWidgetIndex(0)
-        ls.CurrentStateText:SetText(FText("WAITING FOR " .. others():upper() .. "..."))
-        pcall(function() ls.StatusBorder.Slot:SetAutoSize(true) end) -- a fixed 500 uu box: a long name ran off the right edge
         holdSince = os.clock()
         overlay.post("Waiting for " .. others() .. " to load\226\128\166")
         log("PT|trans host hold")
+        local function applyHold()
+            if not holdSince then return end
+            local ls = screen()
+            if not ls then return end
+            ls.FadeGoal = 1.0
+            ls.FadeDirection = true
+            pcall(function() ls.StatusBox:SetRenderOpacity(1.0) end)
+            pcall(function() ls.CurrentStatusSwitcher:SetActiveWidgetIndex(0) end)
+            pcall(function() ls.CurrentStateText:SetText(FText("WAITING FOR " .. others():upper() .. "...")) end)
+            pcall(function() ls.StatusBorder.Slot:SetAutoSize(true) end)
+        end
+        applyHold()
+        common.defer(0, applyHold)
     end)
 end
 
@@ -283,6 +299,8 @@ local function setPhase(p, why)
                 StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameOnly(pc)
             end
         end)
+        local carMod = package.loaded.car
+        if carMod and carMod.onTransitionGo then pcall(carMod.onTransitionGo) end
         if routePending then M.route("route") end
     end
 end
@@ -345,7 +363,15 @@ LoopInGameThreadWithDelay(100, function()
             end
         end
         hookAll()
-        if holdSince then release("guests here") end -- lets go once allReady() holds (or starts their clocks)
+        if holdSince then
+            local ls = screen()
+            if ls then
+                ls.FadeGoal = 1.0
+                ls.FadeDirection = true
+                pcall(function() ls.StatusBox:SetRenderOpacity(1.0) end)
+            end
+            release("guests here")
+        end -- lets go once allReady() holds (or starts their clocks)
         if holdSince and os.clock() - holdSince > HOLD_MAX then
             overlay.post(others() .. " did not load in time", "warn")
             release("timeout", true)

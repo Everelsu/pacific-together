@@ -1,26 +1,51 @@
--- P8 (D17): where the other player is. Two runtime components on the other player's replicated character, each side its
--- own, nothing replicates and nothing exists outside a session (docs/spikes/PT2-map.md):
---   * a MinimapPlugin MapIconComponent: the ARC screen in the car draws it (the only spatial map the game has)
---   * the game's own HUD objective marker (SC_GenericObjective -> UMG_GenericObjective, edge-clamped on screen), shown
---     only past HANDOVER uu with "<name> <metres> m"; closer than that the name tag (nametag.lua) does the job
+-- P8 (D17): Player map markers + distinct colored 2D & 3D world waypoints.
+--   * Distinct per-player color palette: Host = Sky Blue, Guest 1 = Emerald Green, Guest 2 = Amber, Guest 3 = Magenta.
+--   * When a remote player is seated inside BP_PlayerCarNew, their duplicate on-foot ARC map arrow & 3D HUD marker
+--     are hidden so the map shows ONE clean car arrow instead of two stacked arrows. The moment anyone exits on foot,
+--     their colored player arrow appears immediately.
+--   * Partner waypoints render BOTH on the 2D ARC map (MapIconComponent) AND in the 3D world (SC_GenericObjective ->
+--     UMG_GenericObjective), tinted in that player's distinct color with "<nickname> <distance> m".
+--   * The local player's own BP_WaypointActor is also tinted in their own color (Host Blue / Guest Green) on both
+--     the 2D map and 3D HUD so Host and Guest waypoints are unmistakably distinct everywhere!
 local UEHelpers = require("UEHelpers")
 local common = require("common")
 local safety = require("safety")
 local nametag = require("nametag")
+local net = require("net")
 local log = common.log
 
-local M = { HANDOVER = 3000 } -- uu, 30 m: where the name tag is already half faded (nametag NEAR 1500, FAR 5000)
+local M = { HANDOVER = 3000 } -- uu, 30 m: where the name tag fades into the 3D HUD objective marker
 if os.getenv("PT_MUTATE") == "nomapmark" then return M end
 
 local ICON = "/Script/MinimapPlugin.MapIconComponent"
 local HUD = "/Game/UI/NavigationSystems/SC_GenericObjective.SC_GenericObjective_C"
+local WP = "/Game/UI/CarEquipment/Internal/Gobbler/BP_WaypointActor.BP_WaypointActor_C"
 local XF = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
-local TYPE_BLUE = 3 -- EObjectiveMarkerDisplayType: the blue quest marker, with text
+local TYPE_WAYPOINT = 0 -- EObjectiveMarkerDisplayType::Standard (solid-dot diamond, identical to BP_WaypointActor!)
 
-local BLUE, GREEN = { R = 0.1, G = 0.4, B = 1.0, A = 1.0 }, { R = 0.1, G = 1.0, B = 0.2, A = 1.0 }
-local function colourOf(host) return host and BLUE or GREEN end
+local COL_HOST = { R = 0.15, G = 0.55, B = 1.0, A = 1.0 }
+local GUEST_COLS = {
+    { R = 0.15, G = 0.95, B = 0.30, A = 1.0 }, -- Guest 1: Emerald Green
+    { R = 1.00, G = 0.65, B = 0.10, A = 1.0 }, -- Guest 2: Warm Amber
+    { R = 0.95, G = 0.25, B = 0.95, A = 1.0 }, -- Guest 3: Magenta
+}
+local guestSlots, guestSlotCount = {}, 0
+local function guestSlotOf(id)
+    if not id then return 1 end
+    local k = tostring(id)
+    if not guestSlots[k] then
+        guestSlotCount = guestSlotCount + 1
+        guestSlots[k] = ((guestSlotCount - 1) % #GUEST_COLS) + 1
+    end
+    return guestSlots[k]
+end
+local function colorFor(isHost, peerId)
+    if isHost then return COL_HOST end
+    return GUEST_COLS[guestSlotOf(peerId)]
+end
+
 local proxyOf = {} -- full names of our own icon components the host-icon copy must leave alone
-local marks = {} -- character full name -> { icon, hud, shown, text }
+local marks = {} -- character full name -> { icon, hud, shown, text, iconVis }
 
 local function valid(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
 
@@ -30,65 +55,130 @@ local function class(path)
     return c
 end
 
-local function carIcon()
-    local wn = UEHelpers.GetWorld():GetFullName()
+local function worldCar()
+    local w = UEHelpers.GetWorld()
+    if not valid(w) then return nil end
+    local wn = w:GetFullName()
     for _, c in ipairs(FindAllOf("BP_PlayerCarNew_C") or {}) do
-        if valid(c) and c:GetWorld():GetFullName() == wn and valid(c.MapIcon) then return c.MapIcon end
+        if valid(c) and valid(c:GetWorld()) and c:GetWorld():GetFullName() == wn then return c end
     end
 end
 
+local function carIcon()
+    local c = worldCar()
+    return (valid(c) and valid(c.MapIcon)) and c.MapIcon or nil
+end
+
+local function isInCar(ch)
+    if not valid(ch) then return false end
+    local ok, p = pcall(function() return ch:GetAttachParentActor() end)
+    return ok and valid(p) and p:GetClass():GetFName():ToString() == "BP_PlayerCarNew_C"
+end
+
+-- Tint a UMG_GenericObjective widget's diamond icon, off-screen arrow, and text cleanly.
+local function tintObjectiveWidget(sc, col)
+    if not (valid(sc) and col) then return end
+    pcall(function()
+        local w = sc.MainIconWidget
+        if valid(w) then
+            if valid(w.MainImage) then w.MainImage:SetColorAndOpacity(col) end
+            if valid(w.TaskText) then
+                w.TaskText:SetColorAndOpacity({ SpecifiedColor = col, ColorUseRule = 0 })
+            end
+        end
+        local aw = sc.ArrowWidget
+        if valid(aw) then
+            aw:SetColorAndOpacity(col)
+        end
+    end)
+end
+
 -- nil until the car (and so the style to copy) exists
-local function addIcon(char)
+local function addIcon(char, col)
     local s = carIcon()
     if not s then return nil end
     local icon = char:AddComponentByClass(class(ICON), false, XF, false)
     icon.IconTexture, icon.IconMaterial_UMG, icon.IconMaterial_Canvas = s.IconTexture, s.IconMaterial_UMG, s.IconMaterial_Canvas
     icon:SetIconSize(s.IconSize, s.IconSizeUnit)
     icon:SetIconZOrder(s.IconZOrder + 1)
-    icon:SetIconDrawColor(colourOf(safety.guest())) -- the other one: host blue, guest green
-    icon:SetIconVisible(true)
+    icon:SetIconDrawColor(col)
+    icon:SetIconRotates(true)
+    icon:SetIconVisible(not isInCar(char))
     return icon
 end
 
-local function addHud(char)
+local function addHud(char, col)
     local c = char:AddComponentByClass(class(HUD), false, XF, false)
     c.UpdatePositionOnTick = true
-    c:ActivateObjective() -- creates the widget (UMG_GenericObjective) and puts it on the screen
+    c:ActivateObjective() -- creates UMG_GenericObjective and adds it to viewport
     if valid(c.MainIconWidget) then
-        c:SetMarkerVisuals(TYPE_BLUE, FText(""))
+        c:SetMarkerVisuals(TYPE_WAYPOINT, FText(""))
+        tintObjectiveWidget(c, col)
         c.MainIconWidget:SetVisibility(2) -- hidden until past HANDOVER
     end
     return c
 end
+
+local pins, pinTex = {}, nil -- senderId -> { icon, hud, pos, name, col, active, text }
 
 local function update()
     local list = safety.active() and nametag.others() or {}
     local pc = UEHelpers.GetPlayerController()
     local cam = valid(pc) and valid(pc.PlayerCameraManager) and pc.PlayerCameraManager:GetCameraLocation()
     local seen = {}
+    -- On a guest in 3-4P, the host is the peer with the lowest PlayerId among remote players.
+    local hostPid = nil
+    if safety.guest() then
+        for _, ch in ipairs(list) do
+            local ps = valid(ch) and ch.PlayerState
+            local id = valid(ps) and ps.PlayerId
+            if id and (hostPid == nil or id < hostPid) then hostPid = id end
+        end
+    end
     for _, ch in ipairs(list) do
         if valid(ch) then
             local key = ch:GetFullName()
+            local ps = ch.PlayerState
+            local pid = valid(ps) and ps.PlayerId or key
+            local otherIsHost = safety.guest() and (#list == 1 or pid == hostPid)
+            local col = colorFor(otherIsHost, pid)
             local m = marks[key] or {}
             marks[key], seen[key] = m, true
-            if not valid(m.icon) then m.icon = addIcon(ch) end
-            if not valid(m.hud) then m.hud = addHud(ch) end
+            if not valid(m.icon) then m.icon = addIcon(ch, col) end
+            if not valid(m.hud) then m.hud = addHud(ch, col) end
+
+            local seated = isInCar(ch)
+            -- Hide redundant on-foot arrow on ARC map when the partner is inside the car (no stacked double arrows!).
+            if valid(m.icon) then
+                local wantVis = not seated
+                if m.iconVis ~= wantVis then
+                    m.iconVis = wantVis
+                    m.icon:SetIconVisible(wantVis)
+                end
+                if wantVis then
+                    pcall(function()
+                        if not m.icon.bIconRotates then m.icon:SetIconRotates(true) end
+                        m.icon:K2_SetWorldRotation({ Pitch = 0, Yaw = ch:K2_GetActorRotation().Yaw, Roll = 0 }, false, {}, true)
+                    end)
+                end
+            end
+
             local w = valid(m.hud) and m.hud.MainIconWidget
             if cam and w and valid(w) then
                 local l = ch:K2_GetActorLocation()
                 local d = math.sqrt((cam.X - l.X) ^ 2 + (cam.Y - l.Y) ^ 2 + (cam.Z - l.Z) ^ 2)
-                local show = d > M.HANDOVER
+                local show = (not seated) and (d > M.HANDOVER)
                 if show then
-                    local ps = ch.PlayerState
                     local text = (valid(ps) and ps:GetPlayerName():ToString() or "") .. " " .. math.floor(d / 100 + 0.5) .. " m"
                     if text ~= m.text then m.text = text; w.TaskText:SetText(FText(text)) end
                     w.ObjectiveText:SetVisibility(0)
+                    tintObjectiveWidget(m.hud, col)
                 end
                 if show ~= m.shown then m.shown = show; w:SetVisibility(show and 0 or 2) end
             end
         end
     end
-    -- the other player left (or the session ended): the markers go with them
+    -- Partner left or session ended: remove player markers
     for key, m in pairs(marks) do
         if not seen[key] then
             if valid(m.hud) then m.hud:DeactivateObjective(false); m.hud:K2_DestroyComponent(m.hud) end
@@ -96,100 +186,167 @@ local function update()
             marks[key] = nil
         end
     end
+
+    -- Refresh live distance & color tint on active 3D partner waypoints
+    if cam then
+        for _, p in pairs(pins) do
+            if p.active and valid(p.hud) and valid(p.hud.MainIconWidget) and p.pos then
+                local dx, dy, dz = cam.X - p.pos.X, cam.Y - p.pos.Y, cam.Z - p.pos.Z
+                local distM = math.floor(math.sqrt(dx * dx + dy * dy + dz * dz) / 100 + 0.5)
+                local label = (p.name ~= "" and (p.name .. " ") or "") .. tostring(distM) .. " m"
+                if label ~= p.text then
+                    p.text = label
+                    pcall(function() p.hud.MainIconWidget.TaskText:SetText(FText(label)) end)
+                end
+                pcall(function()
+                    p.hud.MainIconWidget.ObjectiveText:SetVisibility(0)
+                    p.hud.MainIconWidget:SetVisibility(0)
+                end)
+                tintObjectiveWidget(p.hud, p.col)
+            end
+        end
+    end
 end
 
--- The ARC map's terrain and roads are a capture the map bounds take at level start; on the guest it came out blank (only
--- icons, hand playtest 2026-10-23), a RecaptureMinimap once the world is there drew it like the host's (seen live).
--- s after the guest first sees this map's bounds: one capture, once the world has streamed in (each capture held a rendered
--- guest's frame 0.8-1.9 s; two of them, at 10 and 40 s, rendered profile 2026-10-24)
+-- ARC map terrain recapture on guest once level streams in
 local RECAPTURE = { 30 }
 local captureSeen, captureDone = nil, 0
 
--- The ARC waypoint (owner requests 2026-10-30, 2026-11-12): each side's ARC screen places its own BP_WaypointActor (map pin +
--- in-world marker, gone by itself within 10 m of the local camera). Each player keeps their OWN pin and sees the partner's as a
--- second pin: the partner's is a MapIconComponent on the map bounds actor (not a second BP_WaypointActor: the ARC screen's
--- FindExistingWaypoint takes the first actor of the class and would move the partner's). Colours: host blue, guest green, on the
--- pins and on the partner-position icons. Both sides send their waypoint ("x y z" or "none") when it changes.
--- Mutation nowaypoint: off. Mutation onemark: the old single shared marker (the partner's spawns/moves our own actor).
-local net = require("net")
-local WP = "/Game/UI/CarEquipment/Internal/Gobbler/BP_WaypointActor.BP_WaypointActor_C"
+-- ARC Waypoints (2D map pin + 3D world HUD diamond, color-coded per player!)
 local wp = { sent = nil, got = nil, pending = {} }
-local pins, pinTex = {}, nil -- PlayerState.PlayerId -> that player's waypoint pin (3-4 players)
+
+local function localPlayerName()
+    local pc = UEHelpers.GetPlayerController()
+    local ps = valid(pc) and pc.PlayerState
+    if valid(ps) then
+        local ok, nm = pcall(function() return ps:GetPlayerName():ToString() end)
+        if ok and nm and nm ~= "" then return nm:gsub("[|\r\n]", "") end
+    end
+    return safety.guest() and "Guest" or "Host"
+end
+
 local function waypoint()
+    local w = UEHelpers.GetWorld()
+    if not valid(w) then return nil end
+    local wn = w:GetFullName()
     for _, a in ipairs(FindAllOf("BP_WaypointActor_C") or {}) do
-        if valid(a) and a:GetWorld():IsValid() and a:GetWorld():GetFullName() == UEHelpers.GetWorld():GetFullName() then return a end
+        if valid(a) and valid(a:GetWorld()) and a:GetWorld():GetFullName() == wn then return a end
     end
 end
+
 local function wpState(a)
     if not a then return "none" end
     local l = a:K2_GetActorLocation()
-    return string.format("%.0f %.0f %.0f", l.X, l.Y, l.Z)
+    local role = safety.guest() and "G" or "H"
+    return string.format("%s|%s|%.0f %.0f %.0f", role, localPlayerName(), l.X, l.Y, l.Z)
 end
+
 local function pinTexture()
     if valid(pinTex) then return pinTex end
     for _, t in ipairs(FindAllOf("Texture2D") or {}) do
         if valid(t) and t:GetFName():ToString() == "Map-Pin" then pinTex = t; return t end
     end
 end
--- the partner's pin: a map icon like the game's own pin, in the partner's colour; nil when the map bounds actor is not there
-local function showPartnerPin(id, x, y, z)
+
+local function hidePartnerPin(id)
+    local p = pins[id]
+    if not p then return end
+    p.active = false
+    if valid(p.icon) then pcall(function() p.icon:SetIconVisible(false) end) end
+    if valid(p.hud) then
+        pcall(function()
+            if valid(p.hud.MainIconWidget) then p.hud.MainIconWidget:SetVisibility(2) end
+            p.hud:DeactivateObjective(false)
+        end)
+    end
+end
+
+-- Show partner's waypoint BOTH on the 2D ARC map AND as a tinted 3D world HUD diamond with name + distance!
+local function showPartnerPin(id, isHost, pname, x, y, z)
     local s, tex, h = carIcon(), pinTexture(), FindFirstOf("BP_GobblerMapBounds_C")
     if not (s and tex and valid(h)) then return false end
-    local partnerPin = pins[id]
-    if not valid(partnerPin) then
-        partnerPin = h:AddComponentByClass(class(ICON), true, XF, false)
-        proxyOf[partnerPin:GetFullName()] = true
-        pins[id] = partnerPin
+    local col = colorFor(isHost, id)
+    local p = pins[id] or {}
+    pins[id] = p
+
+    if not valid(p.icon) then
+        p.icon = h:AddComponentByClass(class(ICON), true, XF, false)
+        proxyOf[p.icon:GetFullName()] = true
     end
-    partnerPin:SetIconTexture(tex)
-    partnerPin:ResetIconMaterialForUMG(); partnerPin:ResetIconMaterialForCanvas()
-    partnerPin:K2_SetWorldLocationAndRotation({ X = x, Y = y, Z = z }, { Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true)
-    partnerPin:SetIconSize(s.IconSize, s.IconSizeUnit)
-    partnerPin:SetIconZOrder(s.IconZOrder + 2)
-    partnerPin:SetIconDrawColor(colourOf(safety.guest())) -- the partner of a guest is the host (shortcut: another guest's pin is blue too)
-    partnerPin:SetIconVisible(true)
+    p.icon:SetIconTexture(tex)
+    p.icon:ResetIconMaterialForUMG()
+    p.icon:ResetIconMaterialForCanvas()
+    p.icon:K2_SetWorldLocationAndRotation({ X = x, Y = y, Z = z }, { Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true)
+    p.icon:SetIconSize(s.IconSize, s.IconSizeUnit)
+    p.icon:SetIconZOrder(s.IconZOrder + 2)
+    p.icon:SetIconDrawColor(col)
+    p.icon:SetIconVisible(true)
+
+    -- 3D world HUD marker (same SC_GenericObjective used by BP_WaypointActor, tinted to player's distinct color)
+    if not valid(p.hud) then
+        p.hud = h:AddComponentByClass(class(HUD), true, XF, false)
+        p.hud.UpdatePositionOnTick = true
+    end
+    pcall(function()
+        p.hud:K2_SetWorldLocationAndRotation({ X = x, Y = y, Z = z + 150 }, { Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true)
+        p.hud:ActivateObjective()
+        p.hud:SetMarkerVisuals(TYPE_WAYPOINT, FText(pname ~= "" and pname or (isHost and "Host" or "Guest")))
+        if valid(p.hud.MainIconWidget) then
+            p.hud.MainIconWidget:SetVisibility(0)
+            p.hud.MainIconWidget.ObjectiveText:SetVisibility(0)
+        end
+        tintObjectiveWidget(p.hud, col)
+    end)
+
+    p.pos = { X = x, Y = y, Z = z }
+    p.name = pname or ""
+    p.col = col
+    p.active = true
+    p.text = nil
     return true
 end
+
 local function applyPartner(id, s)
     if s == "none" then
-        if valid(pins[id]) then pins[id]:SetIconVisible(false) end
+        hidePartnerPin(id)
         return true
     end
-    local x, y, z = s:match("^(%S+) (%S+) (%S+)$")
-    if not z then return true end
-    return showPartnerPin(id, tonumber(x), tonumber(y), tonumber(z))
+    -- New format: "H|Name|x y z" or "G|Name|x y z"; backward compatible with legacy "x y z"
+    local role, pname, xs, ys, zs = s:match("^([HG])|([^|]*)|(%S+) (%S+) (%S+)$")
+    local isHost = (role == "H")
+    if not zs then
+        xs, ys, zs = s:match("^(%S+) (%S+) (%S+)$")
+        isHost = safety.guest()
+        pname = isHost and "Host" or "Guest"
+    end
+    if not zs then return true end
+    return showPartnerPin(id, isHost, pname, tonumber(xs), tonumber(ys), tonumber(zs))
 end
+
 net.share("g.map.wp", function(_, s, from)
     if not safety.active() then return end
-    if os.getenv("PT_MUTATE") == "onemark" then wp.got, wp.sent = s, s end -- the old single marker: the partner's state is ours
-    if os.getenv("PT_MUTATE") == "onemark" then
-        local a = waypoint()
-        if s == "none" then if a then a:K2_DestroyActor() end return end
-        local x, y, z = s:match("^(%S+) (%S+) (%S+)$")
-        local xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }, Scale3D = { X = 1, Y = 1, Z = 1 } }
-        if a then a:K2_SetActorTransform(xf, false, {}, true)
-        else
-            local gs = UEHelpers.GetGameplayStatics()
-            gs:FinishSpawningActor(gs:BeginDeferredActorSpawnFromClass(UEHelpers.GetWorldContextObject(), class(WP), xf, 1, nil), xf)
-        end
-        return
-    end
     wp.pending[from] = s
     if applyPartner(from, s) then wp.pending[from] = nil end
-    log("PT|mapmark partner waypoint %s", s)
+    log("PT|mapmark partner waypoint %s from=%s", s, tostring(from))
 end)
+
 local function waypointTick()
     if not safety.active() then wp.sent, wp.got, wp.pending = nil, nil, {}; return end
     for id, p in pairs(wp.pending) do if applyPartner(id, p) then wp.pending[id] = nil end end
     local own = waypoint()
-    if own and valid(own.MapIcon) and os.getenv("PT_MUTATE") ~= "onemark" then own.MapIcon:SetIconDrawColor(colourOf(not safety.guest())) end
+    if own then
+        local myCol = colorFor(not safety.guest(), "local")
+        if valid(own.MapIcon) then pcall(function() own.MapIcon:SetIconDrawColor(myCol) end) end
+        if valid(own.SC_GenericObjective) then tintObjectiveWidget(own.SC_GenericObjective, myCol) end
+    end
     local s = wpState(own)
-    if s ~= wp.sent then -- a player who joins later gets it from the host (net.share keeps the last one)
+    if s ~= wp.sent then
         wp.sent = s
         if s ~= wp.got then net.send("g.map.wp", s); log("PT|mapmark waypoint sent %s", s) end
         wp.got = nil
     end
 end
+
 if os.getenv("PT_MUTATE") ~= "nowaypoint" then
     LoopInGameThreadWithDelay(500, function()
         local ok, err = pcall(waypointTick)
@@ -197,19 +354,13 @@ if os.getenv("PT_MUTATE") ~= "nowaypoint" then
     end)
 end
 
--- The guest's ARC map is the host's (live 2026-11-04). Its own game kept every junction open (Icon_Entrance/Exit/Closed on one
--- spot, the host shows one), its clumps spawned other buildings than the host's (runtime icon components, other names on each
--- side), and the gateway's icons stay off on a portal copy the host's game did not activate. So the host sends each visible icon
--- (texture, materials, place, size, color) and the guest hides all of its own and draws the host's on components of its own.
--- Players, the car and the waypoint (car texture, pin) stay each side's own. No GetOwner: an icon whose actor was gone crashed
--- the host in it (access violation, live 2026-11-04).
--- shortcut: no tooltips, layer offsets or per-layer rotation on the copies; send them if hover text or odd icons turn out to matter.
+-- Sync host's ARC map world icons (junctions, buildings, gateways) to guest
 local SKIP = { ["Car_-_Key"] = true, ["Map-Pin"] = true }
 local hostIcons, applied, sentIcons, sentAt, proxies, holder = nil, nil, nil, nil, {}, nil
-local hid, missing = {}, {} -- guest: its own icons it turned off (full name -> component); asset paths that did not load
+local hid, missing = {}, {}
 local DEFAULT_MAT = { ["/MinimapPlugin/Materials/Icons/M_UMG_MapIcon.M_UMG_MapIcon"] = true, ["/MinimapPlugin/Materials/Icons/M_Canvas_MapIcon.M_Canvas_MapIcon"] = true }
 local function path(o) return valid(o) and (o:GetFullName():gsub("^%S+ ", "")) or "" end
-local function mat(o) local p = path(o); return DEFAULT_MAT[p] and "" or p end -- the default (nearly every icon) is not sent
+local function mat(o) local p = path(o); return DEFAULT_MAT[p] and "" or p end
 local function eachIcon(fn)
     for _, c in ipairs(FindAllOf("MapIconComponent") or {}) do
         if valid(c) and not proxyOf[c:GetFullName()] then
@@ -221,7 +372,6 @@ end
 local function hostList()
     local L = {}
     eachIcon(function(c)
-        -- an orphan in /Engine/Transient (its actor gone) sits at 0,0 and the host's map does not draw it: the guest drew it mid-map
         if c:IsIconVisible() and not c:GetFullName():find("/Engine/Transient", 1, true) then
             local l = c:K2_GetComponentLocation()
             local function add(tex, col, size, z)
@@ -230,7 +380,6 @@ local function hostList()
                         z, col.R, col.G, col.B, col.A, tostring(c.bIconRotates), c:K2_GetComponentRotation().Yaw, c.IconFogInteraction) }, "|")
             end
             add(c.IconTexture, c.IconDrawColor, c.IconSize, c.IconZOrder)
-            -- each layer draws over the base (a junction: grey square, black glyph at 0.67; a house: black, white glyph)
             for i = 0, c:GetIconLayerCount() - 1 do
                 local t = c:GetIconTextureForLayer(i)
                 if c:IsIconVisibleForLayer(i) and valid(t) then
@@ -246,14 +395,14 @@ local function asset(p)
     if p == "" or missing[p] then return nil end
     local o = StaticFindObject(p)
     if not o:IsValid() then pcall(LoadAsset, p); o = StaticFindObject(p) end
-    if not o:IsValid() then missing[p] = true; return nil end -- a runtime material (/Engine/Transient): no retry per apply
+    if not o:IsValid() then missing[p] = true; return nil end
     return o
 end
 local function proxy(i)
     if valid(proxies[i]) then return proxies[i] end
-    if not valid(holder) then holder = FindFirstOf("BP_GobblerMapBounds_C") end -- lives as long as the map; none, no map to draw on
+    if not valid(holder) then holder = FindFirstOf("BP_GobblerMapBounds_C") end
     if not valid(holder) then return nil end
-    local c = holder:AddComponentByClass(class(ICON), true, XF, false) -- manual attachment: its transform is the world's
+    local c = holder:AddComponentByClass(class(ICON), true, XF, false)
     proxies[i], proxyOf[c:GetFullName()] = c, true
     return c
 end
@@ -283,7 +432,6 @@ local function applyIcons()
     log("PT|mapmark guest map draws %d host icons", i)
     return true
 end
--- the session ended with the guest still in the map: its own icons back, the host's copies off
 local function restoreIcons()
     for _, c in pairs(hid) do if valid(c) then c:SetIconVisible(true) end end
     for _, c in ipairs(proxies) do if valid(c) then c:SetIconVisible(false) end end
@@ -297,7 +445,6 @@ local function iconTick()
     end
     if not safety.guest() then
         local msg = hostList()
-        -- again every 10 s: one sent before the guest was ready is gone (seen: none arrived after a join)
         if msg ~= sentIcons or os.clock() - (sentAt or 0) >= 10 then sentIcons, sentAt = msg, os.clock(); net.toGuests("g.map.icons", msg) end
         return
     end
@@ -313,8 +460,13 @@ if os.getenv("PT_MUTATE") ~= "noicons" then
     end)
 end
 
--- a map change frees every object we hold: forget them before it happens
-RegisterLoadMapPreHook(function() marks, captureSeen, captureDone = {}, nil, 0; wp.sent, wp.got, wp.pending, pins = nil, nil, {}, {}; hostIcons, applied, sentIcons, proxies, holder, hid = nil, nil, nil, {}, nil, {}; proxyOf = {} end)
+RegisterLoadMapPreHook(function()
+    marks, captureSeen, captureDone = {}, nil, 0
+    wp.sent, wp.got, wp.pending, pins = nil, nil, {}, {}
+    guestSlots, guestSlotCount = {}, 0
+    hostIcons, applied, sentIcons, proxies, holder, hid = nil, nil, nil, {}, nil, {}
+    proxyOf = {}
+end)
 
 LoopInGameThreadWithDelay(250, function()
     local ok, err = pcall(update)

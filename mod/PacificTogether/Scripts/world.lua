@@ -41,11 +41,14 @@ local REPLICATED = { "BP_Base_Hazard_C", "BP_ZoneStorm_Base_C", "BP_LevelTransit
 local BOONS = {
     BP_Boon_Healer_C = { power = "HealingPowerRemaining", stop = "EndHeal", depleted = "OnRunOutOfJuice" },
     BP_Boon_Charging_C = { power = "ChargePowerRemaining", stop = "EndCharge", depleted = "PowerDrainedCompletely" },
-    -- the frame shelter that repairs the car (BP_Boon_Shelter_Base: a box overlap, no OutOfJuice flag); the Battery shelters are not covered
+    -- frame shelters that repair/charge the car (BP_Boon_Shelter_Base: a box overlap, no OutOfJuice flag)
     BP_Boon_Frame_Shelter_Health_C = { power = "HealingPowerRemaining", stop = "EndShelterAbility", sphere = "ActivateShelterOverlap", nojuice = true },
+    BP_Boon_Frame_Shelter_Battery_C = { power = "ChargePowerRemaining", stop = "EndShelterAbility", sphere = "ActivateShelterOverlap", nojuice = true },
+    BP_Boon_Frame_Shelter_T2_C = { power = "HealingPowerRemaining", stop = "EndShelterAbility", sphere = "ActivateShelterOverlap", nojuice = true },
 }
 if M.mutate == "noboons" then BOONS = {} end
 for class in pairs(BOONS) do REPLICATED[#REPLICATED + 1] = class end
+REPLICATED[#REPLICATED + 1] = "BP_Boon_LootCreature_C"
 
 -- weather override struct (build 21896301): field names carry the Blueprint GUIDs
 local OV = { "Priority_2_E0B18C1F4F7065861D754CBC1717C0F4", "RainAmount_6_1DF01C624F8A4DABBCF2D9B45FEE5251", "FogAmount_7_DF39641648DD1C067F04379E79B4AC5F",

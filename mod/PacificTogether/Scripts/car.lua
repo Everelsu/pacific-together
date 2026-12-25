@@ -268,13 +268,15 @@ local function sample(car, cm)
     local hb = false
     pcall(function() hb = car.VehicleController:GetParkingBrakeActive() end)
     local tl = M.getTopLight(cm)
-    local lines = { string.format("H\t%d\t%d\t%d\t%d\t%d\t%d", ign, cm.MyCarGearBox, cm.CarLightsOn and 1 or 0, hb and 1 or 0, doors, tl and 1 or 0) }
+    local wip = cm.WiperBladesOnOff and 1 or 0
+    local lines = { string.format("H\t%d\t%d\t%d\t%d\t%d\t%d\t%d", ign, cm.MyCarGearBox, cm.CarLightsOn and 1 or 0, hb and 1 or 0, doors, tl and 1 or 0, wip) }
     lines[#lines + 1] = "C\t" .. car:GetFName():ToString()
-    -- the part lines (about 30 slots, ~100 UE calls) are rebuilt at 0.5 Hz when idle, or at once after UpdatedCarEquip / health change;
+    -- the part lines (about 30 slots, ~100 UE calls) are rebuilt at 0.5 Hz when idle, or at once after UpdatedCarEquip / health / status effect change;
     -- the H and R lines stay at the tick's rate (fuel/battery drift slowly)
     if partsAt < 0 or os.clock() - partsAt > 2 or partsCar ~= car:GetAddress() then
         local n = 0
         local pl = {}
+        local sm = first("BP_StatusEffectManager_C")
         cont.Slots:ForEach(function(_, e)
             local slot = e:get()
             local it = itemOf(slot)
@@ -283,8 +285,26 @@ local function sample(car, cm)
                 local h, f, b
                 local m = manifestation(cm, name)
                 if m then h, f, b = readPart(propComps(m)) end
+                local seStr = ""
+                if valid(sm) then
+                    local okSe, list = pcall(function() return sm:GetStatusEffects(it) end)
+                    if okSe and list and #list > 0 then
+                        local clsList = {}
+                        for i = 1, #list do
+                            local ef = list[i]:get()
+                            if valid(ef) then
+                                local cp = ef:GetClass():GetFullName():gsub("^%S+ ", "")
+                                if not cp:find("/Quirks/", 1, true) then clsList[#clsList + 1] = cp end
+                            end
+                        end
+                        if #clsList > 0 then
+                            table.sort(clsList)
+                            seStr = table.concat(clsList, ",")
+                        end
+                    end
+                end
                 n = n + 1
-                pl[#pl + 1] = string.format("P\t%s\t%s\t%s\t%s\t%s", name, archPath(it), num(h), num(f), num(b))
+                pl[#pl + 1] = string.format("P\t%s\t%s\t%s\t%s\t%s\t%s", name, archPath(it), num(h), num(f), num(b), seStr)
             end
         end)
         -- B: the slot boxes the host's game switched on. A rack attachment the host installed in the garage stayed without one
@@ -363,6 +383,25 @@ local function hostHooks()
         all = probe(HOODBP .. fn, function() swingFor() end) and all
     end
     all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:UpdatedCarEquip", function() partsAt = -1 end) and all
+    for _, fn in ipairs({ "AddItemStatusEffect", "RemoveStatusEffect" }) do
+        pcall(probe, "/Script/PenDriverPro.StatusEffectManager:" .. fn, function()
+            partsAt = -1; healthDirty = true
+        end)
+    end
+    for _, fn in ipairs({ "SetCarLightsOn", "SetWipersOnOffVariable", "SetCarTopLightVariable" }) do
+        all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:" .. fn, function()
+            if #net.guests() > 0 then
+                healthDirty = true; lastH = nil
+                common.defer(0, function() lastH = nil; pcall(hostTick) end)
+            end
+        end) and all
+    end
+    all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:StartHornHonk", function()
+        if #net.guests() > 0 then net.toGuests("g.car.horn", "1") end
+    end) and all
+    all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:EndHornHonk", function()
+        if #net.guests() > 0 then net.toGuests("g.car.horn", "0") end
+    end) and all
     for _,fn in ipairs({'SetHealth','ModifyHealth'})do
         all=probe(COMP..'BP_HealthComponent.BP_HealthComponent_C:'..fn,function(self)
             if common.netMode()~='listen' then return end
@@ -371,17 +410,14 @@ local function hostHooks()
         end) and all
     end
     local CARBP = "/Game/Characters/PlayerCar/BP_PlayerCarNew.BP_PlayerCarNew_C:"
-    all = probe(CARBP .. "ManualActivate_Gearbox", function(self, st, noAnim)
+    all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:SetCarGearBoxState", function(self, arg)
         if M.animApplying or #net.guests() == 0 then return end
-        local car = theCar(true)
-        if not (car and same(self:get(), car)) then return end
-        local okN, fna = pcall(function() return noAnim:get() end)
-        if okN and fna then return end
-        local okS, val = pcall(function() return st:get() end)
-        if okS and (val == 0 or val == 1) then
-            -- Vanilla ManualActivate_Gearbox(cur, false) transitions FROM cur TO (1 - cur)
-            local target = 1 - val
+        local cm = carManager()
+        if not (valid(cm) and same(self:get(), cm)) then return end
+        local target = arg and arg:get() or cm.MyCarGearBox
+        if target ~= cm.MyCarGearBox and (target == 0 or target == 1) then
             M.hostGearTarget, M.hostGearAnimUntil = target, now() + 1.4
+            lastH = nil
             net.toGuests("g.car.anim", "gear=" .. tostring(target))
         end
     end) and all
@@ -585,6 +621,7 @@ RegisterLoadMapPreHook(function()
         M.prevGuestSeat = riding and riding.seat or nil
     end
     M.zoneHostSeatApplied, M.pendingReenter, M.carCtrlLease, M.carCtrlScanAt = false, nil, nil, 0
+    M.enterTimelineUntil = 0
     M.hostLights, M.hostWipers, M.wiperPendingUntil, M.hostTopLight = nil, nil, nil, nil
     M.gearAnimUntil, M.ignAnimUntil, M.carBaselineDone, M.topLightHold = 0, 0, false, 0
     M.hostGearTarget, M.hostGearAnimUntil, M.animApplying = nil, 0, false
@@ -959,13 +996,19 @@ net.on("g.car.ctl", function(pc, what)
     if not (char and car and cm) then return end
     local isSeated = seated[char:GetFullName()] and same(char:GetAttachParentActor(), car)
     -- Dome light can be clicked from inside or while standing right next to an open door
-    local tlVal = what:match("^toplight=([01])$")
+    local tlVal, tlSeq = what:match("^toplight=([01])@?(%d*)$")
     if tlVal then
         if not isSeated and dist(char:K2_GetActorLocation(), car:K2_GetActorLocation()) > 550 then return end
+        local seq = tonumber(tlSeq) or 0
+        M.hostCtlSeq = M.hostCtlSeq or {}
+        local sk = tostring(pc:GetAddress()) .. ":toplight"
+        if seq > 0 and seq <= (M.hostCtlSeq[sk] or 0) then return end
+        if seq > 0 then M.hostCtlSeq[sk] = seq end
         local want = tlVal == "1"
         if M.getTopLight(cm) ~= want then
             M.setTopLight(car, cm, want)
             log("PT|car dashboard toplight=%s", tlVal)
+            lastH = nil
             pcall(hostTick)
         end
         return
@@ -981,7 +1024,7 @@ net.on("g.car.ctl", function(pc, what)
         log("PT|car dashboard key=%s", keyPhase)
         return
     end
-    local gearAnim = what:match("^gear_anim=([01])$")
+    local gearAnim = what:match("^gear_anim=([01])$") or what:match("^gear_done=([01])$")
     if gearAnim then
         local n = tonumber(gearAnim)
         if cm.MyCarGearBox ~= n and not (M.hostGearTarget == n and now() < (M.hostGearAnimUntil or 0)) then
@@ -991,15 +1034,21 @@ net.on("g.car.ctl", function(pc, what)
             for _, g in ipairs(net.guests()) do
                 if g:GetAddress() ~= pc:GetAddress() then pcall(net.toGuest, g, "g.car.anim", "gear=" .. gearAnim) end
             end
-            log("PT|car dashboard gear_anim=%d", n)
+            log("PT|car dashboard gear_done=%d", n)
         end
         return
     end
-    -- Send final state, not another toggle. Repeated Blueprint notifications must be idempotent.
-    local action, value = what:match("^(%a+)=([012])$")
+    -- Send final state, not another toggle. Sequence-guarded & target-tracked so rapid spamming converges cleanly!
+    local action, value, seqStr = what:match("^(%a+)=([012])@?(%d*)$")
     if action then
+        local seq = tonumber(seqStr) or 0
+        M.hostCtlSeq = M.hostCtlSeq or {}
+        M.hostCtlTarget = M.hostCtlTarget or {}
+        local sk = tostring(pc:GetAddress()) .. ":" .. action
+        if seq > 0 and seq <= (M.hostCtlSeq[sk] or 0) then return end
+        if seq > 0 then M.hostCtlSeq[sk] = seq end
         local n = tonumber(value)
-        log("PT|car dashboard %s", what)
+        log("PT|car dashboard %s=%d", action, n)
         if action == "ign" and n ~= 1 and cm.CarIgnitionState ~= n then
             M.playKeyAnim(car, cm, n == 2 and "on" or "off")
         elseif action == "gear" and n < 2 and cm.MyCarGearBox ~= n then
@@ -1008,10 +1057,22 @@ net.on("g.car.ctl", function(pc, what)
                 M.playGearAnim(car, n)
                 pcall(function() car.VehicleController:SetParkingBrakeActive(n == 1) end)
             end
-        elseif action == "lights" and n < 2 and cm.CarLightsOn ~= (n == 1) then
-            car:ToggleHeadlights()
-        elseif action == "wipers" and n < 2 and cm.WiperBladesOnOff ~= (n == 1) then
-            car:ToggleWiperBlades()
+        elseif action == "lights" and n < 2 then
+            local cur = cm.CarLightsOn == true
+            local ht = M.hostCtlTarget.lights
+            if cur ~= (n == 1) and not (ht and ht.val == n and now() - ht.at < 0.6) then
+                M.hostCtlTarget.lights = { val = n, at = now() }
+                car:ToggleHeadlights()
+                lastH = nil
+            end
+        elseif action == "wipers" and n < 2 then
+            local cur = cm.WiperBladesOnOff == true
+            local ht = M.hostCtlTarget.wipers
+            if cur ~= (n == 1) and not (ht and ht.val == n and now() - ht.at < 0.6) then
+                M.hostCtlTarget.wipers = { val = n, at = now() }
+                car:ToggleWiperBlades()
+                lastH = nil
+            end
         end
         return
     end
@@ -1246,12 +1307,14 @@ local function applyState(data)
             local f = {}
             for x in (pbLines[i] .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
             if f[1] == "P" then
-                parts[f[2]] = { arch = f[3], h = tonumber(f[4]), f = tonumber(f[5]), b = tonumber(f[6]) }
+                parts[f[2]] = { arch = f[3], h = tonumber(f[4]), f = tonumber(f[5]), b = tonumber(f[6]), se = f[7] or "" }
             elseif f[1] == "B" then
                 boxes = {}
                 for slot, c in (f[2] or ""):gmatch("([^,=]+)=(%d+)") do boxes[slot] = tonumber(c) end
             end
         end
+        M.seClassCache = M.seClassCache or {}
+        local sm = first("BP_StatusEffectManager_C")
         local changed, anyHeld = 0, false
         cont.Slots:ForEach(function(_, e)
             local slot = e:get()
@@ -1269,6 +1332,7 @@ local function applyState(data)
                 if not arch then log("PT|error car archetype not found %s", want.arch); return end
                 if it then slot:RemoveAllItems({}) end
                 slot:SetItem(arch:CreateInstance(UEHelpers.GetWorldContextObject(), 0), {})
+                it = itemOf(slot)
                 changed = changed + 1
                 log("PT|car part installed %s %s", name, want.arch)
                 -- the part swap alone leaves the old trunk grid; the game's upgrade call rebuilds it
@@ -1293,6 +1357,50 @@ local function applyState(data)
                     if want.b and b and math.abs(b - want.b) > 0.05 then c.b["Set Battery"](c.b, want.b); changed = changed + 1 end
                 elseif want.h then retryHealth(name, want.arch, want.h) end
             else healthTargets[name] = nil end
+            -- Sync ALL car part status effects (cracked windshield SE_Cracked, busted/smoking engine,
+            -- broken/shorted lights, flat/blown/loose tires, disabled attachments, leaky fuel/battery, etc.).
+            if valid(sm) and valid(it) and want.se ~= nil then
+                pcall(function()
+                    local wantSet = {}
+                    for cp in want.se:gmatch("[^,]+") do
+                        if cp ~= "" and not cp:find("/Quirks/", 1, true) then wantSet[cp] = true end
+                    end
+                    local haveSet = {}
+                    local curList = sm:GetStatusEffects(it)
+                    if curList then
+                        for i = 1, #curList do
+                            local ef = curList[i]:get()
+                            if valid(ef) then
+                                local cp = ef:GetClass():GetFullName():gsub("^%S+ ", "")
+                                if not cp:find("/Quirks/", 1, true) then
+                                    if wantSet[cp] and not haveSet[cp] then
+                                        haveSet[cp] = true
+                                    else
+                                        pcall(function() sm:RemoveStatusEffect(ef) end)
+                                        changed = changed + 1
+                                        log("PT|car status removed %s %s", name, cp:match("[^/.]+$") or cp)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    for cp in pairs(wantSet) do
+                        if not haveSet[cp] then
+                            local cls = M.seClassCache[cp]
+                            if not valid(cls) then
+                                cls = StaticFindObject(cp)
+                                if not valid(cls) then pcall(LoadAsset, cp); cls = StaticFindObject(cp) end
+                                if valid(cls) then M.seClassCache[cp] = cls end
+                            end
+                            if valid(cls) then
+                                pcall(function() sm:AddItemStatusEffect(it, cls) end)
+                                changed = changed + 1
+                                log("PT|car status added %s %s", name, cp:match("[^/.]+$") or cp)
+                            end
+                        end
+                    end
+                end)
+            end
         end)
         M.lastPartsMap = parts
         M.trunkFix(cm, parts)
@@ -1318,20 +1426,23 @@ local function applyState(data)
     elseif M.lastPartsMap then
         M.trunkFix(cm, M.lastPartsMap)
     end
-    -- car-level state
+    -- car-level state (respect per-control local hold windows & set echo-proof apply guards for timelines)
+    M.ctlHold = M.ctlHold or {}
+    M.ctlApplyUntil = M.ctlApplyUntil or {}
     local ign, gear, lights, hb, doors = tonumber(head[2]), tonumber(head[3]), head[4] == "1", head[5] == "1", tonumber(head[6])
     local topLight = head[7] ~= nil and (head[7] == "1") or nil
+    local wipers = head[8] ~= nil and (head[8] == "1") or nil
     if car then
-        if cm.CarIgnitionState ~= ign and now() > (M.ignAnimUntil or 0) then
+        if cm.CarIgnitionState ~= ign and now() > (M.ignAnimUntil or 0) and now() > (M.ctlHold.ign or 0) then
+            M.ctlApplyUntil.ign = now() + 0.8
             if M.carBaselineDone then
                 M.playKeyAnim(car, cm, ign == 2 and "on" or (ign == 1 and "rev" or "off"))
             else
                 pcall(function() car:ManualSetIgnition_NoAnim(ign) end)
             end
         end
-        if cm.MyCarGearBox ~= gear and now() > (M.gearAnimUntil or 0) then
-            -- A snapshot can arrive during an animated shift. Once the hold has
-            -- expired, apply the authoritative gear without starting a second shift.
+        if cm.MyCarGearBox ~= gear and now() > (M.gearAnimUntil or 0) and now() > (M.ctlHold.gear or 0) then
+            M.ctlApplyUntil.gear = now() + 0.8
             pcall(function() car:ManualActivate_Gearbox(gear, true) end)
         end
         if not M.ga.mine then
@@ -1341,13 +1452,38 @@ local function applyState(data)
         end
         if topLight ~= nil then
             M.hostTopLight = topLight and 1 or 0
-            if now() > (M.topLightHold or 0) and M.getTopLight(cm) ~= topLight then
+            if now() > (M.ctlHold.toplight or 0) and M.getTopLight(cm) ~= topLight then
+                M.ctlApplyUntil.toplight = now() + 0.8
+                local prevA = applyingState
+                applyingState = true
                 M.setTopLight(car, cm, topLight)
+                applyingState = prevA
+            end
+        end
+        if wipers ~= nil then
+            M.hostWipers = wipers and 1 or 0
+            if now() > (M.ctlHold.wipers or 0) and (cm.WiperBladesOnOff == true) ~= wipers then
+                M.ctlApplyUntil.wipers = now() + 0.9
+                M.applyWipers(car)
             end
         end
     end
     M.hostLights = lights and 1 or 0
-    if cm.CarLightsOn ~= lights then pcall(function() cm:SetCarLightsOn(lights) end) end
+    if now() > (M.ctlHold.lights or 0) and (cm.CarLightsOn == true) ~= lights then
+        M.ctlApplyUntil.lights = now() + 0.9
+        if car and M.carBaselineDone then
+            local prevA = applyingState
+            applyingState = true
+            pcall(function() car:ToggleHeadlights() end)
+            applyingState = prevA
+        end
+        if (cm.CarLightsOn == true) ~= lights then
+            local prevA = applyingState
+            applyingState = true
+            pcall(function() cm:SetCarLightsOn(lights) end)
+            applyingState = prevA
+        end
+    end
     M.carBaselineDone = true
     if now() < doorHold then doorHeld = data; return end
     doorHeld = nil
@@ -1470,6 +1606,7 @@ end
 function M.ensureCarCamera(pc, me, car, cm)
     if not (valid(pc) and valid(car)) then return end
     pcall(function()
+        if valid(cm) and not same(cm.NewCarActor, car) then cm.NewCarActor = car end
         local ctrls = FindAllOf("BP_Controller_PlayerCar_C") or {}
         if #ctrls == 0 and common.netMode() == "client" then
             -- In wilderness zones BP_Controller_PlayerCar_C is server-only or destroyed with the local car copy; spawn one locally.
@@ -1485,8 +1622,10 @@ function M.ensureCarCamera(pc, me, car, cm)
         end
         for _, c in ipairs(ctrls) do
             if valid(c) then
+                if not M.carCtrlLease or not common.resolve(M.carCtrlLease) then M.carCtrlLease = common.lease(c) end
                 c.PlayerCarReference = car
                 pcall(function() c:InitializeController() end)
+                c.PlayerCarReference = car
                 pcall(function() c:SetControllerInput(true) end)
                 pcall(function() c:EnableInput(pc) end)
             end
@@ -1509,7 +1648,23 @@ function M.ensureCarCamera(pc, me, car, cm)
         if valid(car.FirstPersonCamera) then pcall(function() car.FirstPersonCamera:SetActive(true, false) end) end
         pcall(function() pc:SetViewTargetWithBlend(car, 0.0, 1, 0.0, false) end)
         M.unlockCamera(pc, me)
+        log("PT|car ensureCarCamera (seat=%s ctrls=%d)", tostring(riding and riding.seat or "?"), #ctrls)
     end)
+end
+
+function M.onTransitionGo()
+    if common.netMode() ~= "client" then return end
+    local function reapply()
+        if common.netMode() ~= "client" or guestExitingNative then return end
+        local pc, car, cm = localPC(), theCar(false), carManager()
+        local me = pc and pc.Pawn
+        if valid(pc) and valid(me) and valid(car) and same(me:GetAttachParentActor(), car) then
+            M.ensureCarCamera(pc, me, car, cm)
+            if riding then riding.camReady = true end
+        end
+    end
+    reapply()
+    common.defer(350, reapply)
 end
 
 net.on("g.car.seatAck", function(_, data)
@@ -1536,6 +1691,27 @@ M.hookedBP = {}
 local function hookAll()
     if hooked then return end
     local allHooked = true
+    -- Hook CommandEnterCar on guest so we mute OnRep_ReplicatedMovement|OnRep_AttachmentReplication BEFORE
+    -- EnterCarTimeline begins (prevents server replication from snapping the pawn/camera while the car rolls slightly!)
+    -- and mark M.enterTimelineUntil so guestTick never aborts the smooth fly-in animation with ensureCarCamera/pendingReenter.
+    if not M.hookedBP.enterCar then
+        local oken = pcall(RegisterHook, "/Game/Characters/Player/PDP_MainCharacter.PDP_MainCharacter_C:CommandEnterCar", function(self, tp)
+            pcall(function()
+                if common.netMode() ~= "client" then return end
+                local pc = localPC()
+                local me = pc and pc.Pawn
+                if not (valid(me) and same(self:get(), me)) then return end
+                local isTp = tp and tp:get() == true
+                if not isTp then M.enterTimelineUntil = now() + 1.25 end
+                if PTNative_Mute then
+                    seatMutedAddr = me:GetAddress()
+                    pcall(PTNative_Mute, seatMutedAddr, "OnRep_ReplicatedMovement|OnRep_AttachmentReplication")
+                end
+            end)
+        end)
+        M.hookedBP.enterCar = oken
+        if not oken then allHooked = false end
+    end
     -- Hook Exit Car on guest so host detaches immediately BEFORE OnRep_AttachmentReplication can yank the guest back in,
     -- AND hold door sync (doorHold) so car_doors.lua never freezes the exit door shut while AttemptDoorExit() swings it open!
     if not M.hookedBP.exitCar then
@@ -1564,7 +1740,50 @@ local function hookAll()
         M.hookedBP.exitCar = oke
         if not oke then allHooked = false end
     end
-    -- Both dashboard interactions and bound keys end in the manager setters.
+    -- Spam-proof cabin switch coalescer: clicking a switch 300x/3s extends local hold immediately
+    -- and sends only the final authoritative state (with monotonic seq) at <= 12 Hz, zero echo loops!
+    M.ctlHold = M.ctlHold or {}
+    M.ctlApplyUntil = M.ctlApplyUntil or {}
+    M.ctlQueue = M.ctlQueue or {}
+    M.ctlLastSentAt = M.ctlLastSentAt or {}
+    M.ctlSeq = M.ctlSeq or 0
+    function M.queueCabinCtl(kind, val, holdSec)
+        local t = now()
+        M.ctlHold[kind] = t + (holdSec or 1.6)
+        M.ctlQueue[kind] = val
+        if t - (M.ctlLastSentAt[kind] or 0) >= 0.08 then
+            M.ctlLastSentAt[kind] = t
+            M.ctlQueue[kind] = nil
+            M.ctlSeq = M.ctlSeq + 1
+            if kind == "gear_done" then
+                net.toHost("g.car.ctl", "gear_done=" .. tostring(val))
+            else
+                net.toHost("g.car.ctl", string.format("%s=%s@%d", kind, tostring(val), M.ctlSeq))
+            end
+        end
+    end
+    if not M.ctlFlushLoop then
+        M.ctlFlushLoop = true
+        LoopInGameThreadWithDelay(80, function()
+            if common.netMode() ~= "client" then return end
+            local t = now()
+            for kind, val in pairs(M.ctlQueue) do
+                if t - (M.ctlLastSentAt[kind] or 0) >= 0.08 then
+                    M.ctlLastSentAt[kind] = t
+                    M.ctlQueue[kind] = nil
+                    M.ctlSeq = M.ctlSeq + 1
+                    if kind == "gear_done" then
+                        net.toHost("g.car.ctl", "gear_done=" .. tostring(val))
+                    else
+                        net.toHost("g.car.ctl", string.format("%s=%s@%d", kind, tostring(val), M.ctlSeq))
+                    end
+                end
+            end
+        end)
+    end
+    -- Both dashboard interactions and bound keys end in the manager setters (ONLY fire when completed!).
+    -- IMPORTANT: UE4SS RegisterHook fires PRE-execution on Blueprint setters, so read arg:get() (the NEW value),
+    -- NEVER self:get().Prop (which still holds the OLD value before the setter body runs!).
     for method, action in pairs({
         SetCarLightsOn = "lights", SetWipersOnOffVariable = "wipers",
         SetCarGearBoxState = "gear", SetCarIgnitionState = "ign",
@@ -1573,76 +1792,44 @@ local function hookAll()
         if not M.hookedBP[key] then
             M.hookedBP[key] = pcall(RegisterHook, "/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:" .. method, function(self, arg)
                 if applyingState or common.netMode() ~= "client" or not M.isRiding() then return end
+                if now() < (M.ctlApplyUntil[action] or 0) then return end
                 if not same(self:get(), carManager()) then return end
                 local value
                 if action == "lights" then
-                    value = self:get().CarLightsOn and 1 or 0
+                    value = (arg:get() == true) and 1 or 0
+                    M.hostLights = value
                 elseif action == "wipers" then
-                    value = self:get().WiperBladesOnOff and 1 or 0
-                    if value == M.hostWipers then return end
-                    M.wiperPendingUntil = now() + 1.2
+                    value = (arg:get() == true) and 1 or 0
+                    M.hostWipers = value
+                elseif action == "gear" then
+                    -- SetCarGearBoxState fires ONLY when the shifter hold timer actually finishes (never on cancelled tap!)
+                    value = arg:get()
+                    if value == self:get().MyCarGearBox then return end
+                    M.gearAnimUntil = now() + 1.5
+                    M.ctlHold.gear = now() + 1.8
+                    M.queueCabinCtl("gear_done", value, 1.8)
+                    return
                 else
                     value = arg:get()
-                end
-                if action == "ign" then
-                    -- Highlight_Key hooks handle animated key start/off/on; only forward ign=0/2 if no key anim is active
                     if value == 1 or now() < (M.ignAnimUntil or 0) then return end
                 end
-                if action == "gear" then
-                    if now() < (M.gearAnimUntil or 0) then return end
-                    M.gearAnimUntil = now() + 1.4
-                end
-                net.toHost("g.car.ctl", action .. "=" .. tostring(value))
+                M.queueCabinCtl(action, value, 1.6)
             end)
             if not M.hookedBP[key] then allHooked = false end
         end
     end
-    -- The lever timelines can update their manager fields after a network
-    -- snapshot has already arrived. Forward the button against the last
-    -- authoritative state as well. Both paths send the same absolute value.
-    for method, action in pairs({ToggleWiperBlades="wipers", ToggleHeadlights="lights"}) do
-        if not M.hookedBP[method] then
-            M.hookedBP[method] = pcall(RegisterHook, "/Game/Characters/PlayerCar/BP_PlayerCarNew.BP_PlayerCarNew_C:" .. method, function(self)
-                if applyingState or common.netMode() ~= "client" or not M.isRiding() then return end
-                if not same(self:get(), theCar(false)) then return end
-                local previous = action == "lights" and M.hostLights or M.hostWipers
-                if previous == nil then return end
-                if action == "wipers" then M.wiperPendingUntil = now() + 1.2 end
-                net.toHost("g.car.ctl", action .. "=" .. (1 - previous))
-            end)
-            if not M.hookedBP[method] then allHooked = false end
-        end
-    end
     if not M.hookedBP.TopLightUpdate then
-        -- Hook SetCarTopLightVariable directly: receives the exact new bool value (immune to Pre/Post toggle inversion!)
+        -- Hook SetCarTopLightVariable directly and read arg:get() (PRE-hook receives the exact NEW bool value!).
         M.hookedBP.TopLightUpdate = pcall(RegisterHook, "/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:SetCarTopLightVariable", function(self, arg)
             if applyingState or common.netMode() ~= "client" then return end
+            if now() < (M.ctlApplyUntil.toplight or 0) then return end
             if not same(self:get(), carManager()) then return end
             local ok, want = pcall(function() return arg:get() == true end)
             if not ok then return end
-            -- Always forward local toggles (applyingState guards against host-sync echo); do not drop rapid double-clicks
-            -- against a stale M.hostTopLight!
             M.hostTopLight = want and 1 or 0
-            M.topLightHold = now() + 1.5
-            net.toHost("g.car.ctl", "toplight=" .. (want and 1 or 0))
+            M.queueCabinCtl("toplight", want and 1 or 0, 2.0)
         end)
         if not M.hookedBP.TopLightUpdate then allHooked = false end
-    end
-    if not M.hookedBP.ManualActivate_Gearbox then
-        M.hookedBP.ManualActivate_Gearbox = pcall(RegisterHook, "/Game/Characters/PlayerCar/BP_PlayerCarNew.BP_PlayerCarNew_C:ManualActivate_Gearbox", function(self, st, noAnim)
-            if applyingState or common.netMode() ~= "client" or not M.isRiding() then return end
-            if not same(self:get(), theCar(false)) then return end
-            local okN, fna = pcall(function() return noAnim:get() end)
-            if okN and fna then return end
-            local okS, val = pcall(function() return st:get() end)
-            if okS and (val == 0 or val == 1) then
-                -- Vanilla ManualActivate_Gearbox(cur, false) transitions FROM cur TO (1 - cur)
-                local target = 1 - val
-                M.gearAnimUntil = now() + 1.4
-                net.toHost("g.car.ctl", "gear_anim=" .. tostring(target))
-            end
-        end)
-        if not M.hookedBP.ManualActivate_Gearbox then allHooked = false end
     end
     for method, phaseFn in pairs({
         BndEvt__Highlight_Key_K2Node_ComponentBoundEvent_9_OnHighlightInteract__DelegateSignature = function(car)
@@ -1711,6 +1898,14 @@ local function hookAll()
 end
 
 -- Guest driving (keyboard + analog gamepad), seated hotkeys, junction lift, and steering wheel mirror live in car_drive.lua.
+net.on("g.car.horn", function(_, data)
+    if common.netMode() ~= "client" then return end
+    local cm = carManager()
+    if not valid(cm) then return end
+    if data == "1" then pcall(function() cm:StartHornHonk(FName("Player")) end)
+    else pcall(function() cm:EndHornHonk(FName("Player")) end) end
+end)
+
 M.isRiding = function() return riding ~= nil and riding.confirmed and not guestExitingNative end
 function M.applyWipers(car)
     local previous = applyingState
@@ -1880,6 +2075,8 @@ local function guestTick()
         -- Mute OnRep_ReplicatedMovement + OnRep_AttachmentReplication while seated & exiting so server pawn replication
         -- cannot jitter the camera or teleport the guest back into the car during ExitCarTimeline.
         local attached = same(me:GetAttachParentActor(), car)
+        local enteringSmooth = false
+        pcall(function() enteringSmooth = valid(me.EnterCarTimeline) and me.EnterCarTimeline:IsPlaying() end)
         local curSeat = ""
         if attached and not guestExitingNative then
             -- The role stays fixed through bumps and pose corrections until the pawn exits.
@@ -1897,12 +2094,16 @@ local function guestTick()
                 end
                 net.toHost("g.car.nativeSeat", curSeat)
                 log("PT|car guest native seat -> %s", curSeat)
-                -- If the pawn arrived already attached via server replication (zone load) without running local CommandEnterCar,
-                -- cm.PlayerCarState is still 0 and ViewTarget is still the character ("floating in air, locked camera").
-                -- Trigger native teleport-entry CommandEnterCar(true, door, false) + ensureCarCamera automatically!
-                if valid(cm) and cm.PlayerCarState == 0 and not M.pendingReenter then
-                    M.pendingReenter = curSeat
-                    log("PT|car attached with PlayerCarState=0 -> triggering native CommandEnterCar(%s)", curSeat)
+                -- Only recover camera / PlayerCarState=0 when NOT playing a smooth EnterCarTimeline fly-in!
+                -- Calling ensureCarCamera or CommandEnterCar(true) during EnterCarTimeline abruptly snaps the camera into the car.
+                if not enteringSmooth and now() > (M.enterTimelineUntil or 0) then
+                    if valid(cm) and cm.PlayerCarState == 0 and not M.pendingReenter then
+                        M.pendingReenter = curSeat
+                        log("PT|car attached with PlayerCarState=0 -> triggering native CommandEnterCar(%s)", curSeat)
+                    elseif now() < (M.zoneGraceUntil or 0) or not valid(ctrl) or not same(ctrl.PlayerCarReference, car) then
+                        M.ensureCarCamera(pc, me, car, cm)
+                        riding.camReady = true
+                    end
                 end
             else
                 riding = nil
@@ -1911,6 +2112,14 @@ local function guestTick()
                     net.toHost("g.car.nativeSeat", "exit")
                 end
                 guestExitingNative = true
+            end
+        end
+        if riding and not guestExitingNative and attached and not enteringSmooth and now() > (M.enterTimelineUntil or 0) then
+            -- Self-heal missing/unbound car camera controller in wilderness zones (e.g. Host=D, Guest=P zone travel)
+            if (not valid(ctrl) or not same(ctrl.PlayerCarReference, car) or (valid(cm) and cm.PlayerCarState == 1 and not same(pc:GetViewTarget(), car)))
+                and (not riding.camHealAt or now() - riding.camHealAt > 1.0) then
+                riding.camHealAt = now()
+                M.ensureCarCamera(pc, me, car, cm)
             end
         end
         if riding and not riding.confirmed and now() - riding.at > 1 then

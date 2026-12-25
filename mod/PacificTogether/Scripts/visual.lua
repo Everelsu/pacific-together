@@ -162,11 +162,11 @@ end
 
 -- what the host lists: run-time spawned (not placed in the map file) dressing. Wreck parts, loot, hazards, items and car parts have their
 -- own modules, so they are not here. A static mesh that moves (debris, a wreck's loose part) is skipped.
-local ALLOW = { "BP_Destruct_", "BP_Door_", "BP_Prop_", "BP_Poster_", "BP_Decal_", "BP_TpoleTool_", "BP_RoadObstruct_", "BP_BuildingFrame_", "BP_Spawn_Anchor_",
+local ALLOW = { "BP_Destruct_", "BP_Door_", "BP_Prop_", "BP_Poster_", "BP_Decal_", "BP_TpoleTool_", "BP_RoadObstruct_", "BP_BuildingFrame_", "BP_Building_", "BP_Spawn_Anchor_",
+    -- Road obstructions & spawned nature/structures (fallen trees, saplings, electric fences, water/mud volumes, road endings)
+    "BP_Tree_Multi", "BP_IF_", "BP_ElectricFence_Dynamic", "BP_WheelVolume_Water", "BP_Layout_BioluminescencePatch", "BP_RoadEnding_",
     -- Ida's trailer: the guest had none (playtest 2026-10-31). shortcut: the copy rolls its own stock and the guest trades from its
     -- own backpack; share the stock if players ask for it
-    -- shortcut: the Zone's fuel barrels (BP_Spawn_GasBarrel) are missing on the guest too; mirrored copies blocked the guest's way
-    -- to a container in playpath (2026-11-01), so they wait for a proper fix
     "BP_ZoneTrader",
     -- grab clusters the host's spawn pass makes (Salamander nest eggs, coal, grav, biolum): the guest runs no spawn pass and had no
     -- eggs at the mid zone junction (friend session 2026-11-08). shortcut: harvests are not mirrored (each side can take a cluster
@@ -177,7 +177,7 @@ local ALLOW = { "BP_Destruct_", "BP_Door_", "BP_Prop_", "BP_Poster_", "BP_Decal_
     "BP_ExternalDoorLock_" }
 local function allowed(cn)
     for _, p in ipairs(ALLOW) do
-        if cn:sub(1, #p) == p then return not cn:find("Part_", 1, true) end
+        if cn:sub(1, #p) == p then return true end
     end
 end
 local function nums(s) local a, b, c = (s or ""):match("^([^,]+),([^,]+),([^,]+)$"); return tonumber(a), tonumber(b), tonumber(c) end
@@ -211,13 +211,24 @@ local function state(o)
     if ok and v == true then t[#t + 1] = "tk=1" end
     return table.concat(t, ";")
 end
+local NONE = FName("None")
+local SKIP_PARENTS = { "^BP_Template_", "^BP_PlayerCarNew", "^BP_WorldItem", "^BP_Base_Hazard", "^BP_Lootable_", "^BP_Container_", "^BP_CarPart_" }
+local function skipParent(cn)
+    for _, pat in ipairs(SKIP_PARENTS) do if cn:find(pat) then return true end end
+end
 local function smaLine(o, name)
     local sm = o.StaticMeshComponent
-    if not live(sm) or sm.Mobility == 2 then return end
+    if not live(sm) then return end
+    -- Skip ONLY actors actively simulating physics (loose debris). Dynamically spawned roadblocks & prefabs
+    -- (SM_ConstructionPipe, SM_ConcreteBarricade_01, cargo containers, boulders) have Mobility == 2 (Movable)
+    -- without simulating physics and MUST be mirrored!
+    local okSim, sim = pcall(function() return sm:IsSimulatingPhysics(NONE) end)
+    if okSim and sim then return end
+    if not sm:IsVisible() and sm:GetCollisionEnabled() == 0 then return end
     local mesh = sm.StaticMesh
     if not (mesh and mesh:IsValid()) then return end
     local par = o:GetAttachParentActor()
-    if par and par:IsValid() and par:GetClass():GetFName():ToString():find("^BP_Template_") then return end
+    if par and par:IsValid() and skipParent(par:GetClass():GetFName():ToString()) then return end
     local ov = {}
     local def = mesh.StaticMaterials
     for i = 0, sm:GetNumMaterials() - 1 do
@@ -316,7 +327,82 @@ end
 
 local sent, queue, lastMap, lastGuests = {}, {}, nil, 0
 local baselineQueued, baselineReceived = false, false
-local function reset() baselineQueued = false; sent, queue, cache, ids, nextId, newDefs, kinds, sweep = {}, {}, {}, {}, 0, {}, {}, nil end
+local placedInit, leafGoneSent, lastZoneSig = {}, {}, nil
+local function reset() baselineQueued = false; sent, queue, cache, ids, nextId, newDefs, kinds, sweep = {}, {}, {}, {}, 0, {}, {}, nil; lastZoneSig = nil end
+-- Snapshot level-placed (RF_WasLoaded) actors right after map load on the host BEFORE BP_SpawningManager
+-- runs Execute Spawn Leafs / CloseUnusedEntranceExits, so any level-placed prefab variants or obstacles
+-- that the host's spawn pass destroys can be destroyed identically on the guest (zero ghost buildings/barricades!).
+local function isLeafCandidate(cn)
+    return cn == "StaticMeshActor" or cn:find("^BP_ClumpedArea_") or cn:find("^BP_Destruct_") or cn:find("^BP_RoadEnding_")
+        or cn:find("^BP_Building") or cn:find("^BP_Prop_") or cn:find("^BP_Door_") or cn:find("^BP_RoadObstruct_")
+end
+RegisterLoadMapPostHook(function()
+    placedInit, leafGoneSent, lastZoneSig = {}, {}, nil
+    if common.netMode() ~= "listen" then return end
+    local m = mapName()
+    if m == "" or m == "RB_MainMenu" or m:find("Garage", 1, true) then return end
+    pcall(function()
+        local n = 0
+        for _, o in ipairs(FindAllOf("Actor") or {}) do
+            if live(o) and o:HasAnyFlags(RF_WasLoaded) then
+                local cn = o:GetClass():GetFName():ToString()
+                if isLeafCandidate(cn) then
+                    local nm = o:GetFName():ToString()
+                    placedInit[nm] = common.lease(o)
+                    n = n + 1
+                end
+            end
+        end
+        log("PT|visual host snapshotted %d level-placed actors for leaf diff", n)
+    end)
+end)
+local function syncZoneStructure(force)
+    local m = mapName()
+    if m == "" or m == "RB_MainMenu" or m:find("Garage", 1, true) then return end
+    local sm = common.first("BP_SpawningManager_C")
+    if not live(sm) then return end
+    local entName, exitName = "", ""
+    pcall(function()
+        if live(sm.PickedEntrance) then entName = sm.PickedEntrance:GetFName():ToString() end
+        if live(sm.PickedExit) then exitName = sm.PickedExit:GetFName():ToString() end
+    end)
+    local removed = {}
+    pcall(function()
+        if sm.LeafRemovedActors then
+            sm.LeafRemovedActors:ForEach(function(elem)
+                local a = elem:get()
+                if a and a:IsValid() then
+                    local ok, nm = pcall(function() return a:GetFName():ToString() end)
+                    if ok and nm and nm ~= "" then removed[nm] = true end
+                end
+            end)
+        end
+    end)
+    for nm, lease in pairs(placedInit) do
+        if not common.resolve(lease) then removed[nm] = true end
+    end
+    local rList = {}
+    for nm in pairs(removed) do rList[#rList + 1] = nm end
+    table.sort(rList)
+    local sig = entName .. "|" .. exitName .. "|" .. tostring(#rList)
+    if not force and sig == lastZoneSig then return end
+    lastZoneSig = sig
+    if entName ~= "" or exitName ~= "" then
+        net.toGuests("g.vis.zone", "E\n" .. entName .. "\t" .. exitName)
+    end
+    if #rList > 0 then
+        local buf, sz = {}, 0
+        for _, nm in ipairs(rList) do
+            if sz + #nm > 2500 then
+                net.toGuests("g.vis.zone", "R\n" .. table.concat(buf, "\n"))
+                buf, sz = {}, 0
+            end
+            buf[#buf + 1] = nm; sz = sz + #nm + 1
+        end
+        if #buf > 0 then net.toGuests("g.vis.zone", "R\n" .. table.concat(buf, "\n")) end
+        log("PT|visual host synced zone structure: ent=%s exit=%s removed=%d", entName, exitName, #rList)
+    end
+end
 local function propsHost()
     local guests = #net.guests()
     local map = mapName()
@@ -324,8 +410,8 @@ local function propsHost()
         reset()
         lastMap, lastGuests, M.hello = map, guests, nil
     end
-    if not M.ready or #queue > 40 then return end -- the guest is still working through the last scan
-    local cur = scanStep(baselineQueued and 0.004 or 0.008)
+    if #queue > 60 then return end -- the guest is still working through the last scan
+    local cur = scanStep(baselineQueued and 0.004 or 0.012)
     if not cur then return end -- the sweep goes on next tick
     local add, del = {}, {}
     for key, line in pairs(cur) do
@@ -334,11 +420,16 @@ local function propsHost()
     for key in pairs(sent) do
         if not cur[key] then del[#del + 1] = key; sent[key] = nil end
     end
-    -- what is near the players first (the guest builds slowly: every new mesh is a synchronous asset load)
+    -- what is near the car & players first (the guest builds nearest roadblocks/pipes/buildings immediately!)
     local at = {}
     for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
         local p = live(pc) and live(pc.Pawn) and pc.Pawn:K2_GetActorLocation()
         if p then at[#at + 1] = p end
+    end
+    local carMod = package.loaded.car
+    if carMod and carMod.theCar then
+        local c = carMod.theCar(true)
+        if live(c) then at[#at + 1] = c:K2_GetActorLocation() end
     end
     if #at > 0 and #add > 1 then
         local key = {}
@@ -354,7 +445,7 @@ local function propsHost()
     local function batch(kind, list)
         local buf, n = {}, 0
         for _, line in ipairs(list) do
-            if n + #line > 2500 then queue[#queue + 1] = kind .. "\n" .. table.concat(buf, "\n"); buf, n = {}, 0 end
+            if n + #line > 3200 then queue[#queue + 1] = kind .. "\n" .. table.concat(buf, "\n"); buf, n = {}, 0 end
             buf[#buf + 1] = line; n = n + #line + 1
         end
         if #buf > 0 then queue[#queue + 1] = kind .. "\n" .. table.concat(buf, "\n") end
@@ -366,7 +457,13 @@ local function propsHost()
     batch("D", del)
     if not baselineQueued then queue[#queue + 1], baselineQueued = "F\n", true end
 end
-net.on("g.vis.hello", function() M.hello, M.ready = true, true; log("PT|visual hello from the guest") end)
+net.on("g.vis.hello", function()
+    local alreadyPrescanned = (not M.ready) and (mapName() == lastMap) and (#queue > 0 or sweep ~= nil)
+    if not alreadyPrescanned then M.hello = true end
+    M.ready = true
+    log("PT|visual hello from the guest (prescanned=%s q=%d)", tostring(alreadyPrescanned), #queue)
+    pcall(syncZoneStructure, true)
+end)
 
 local mine, todo, specs, guestMap = {}, {}, {}, nil -- guest: host actor key -> our copy; lines to apply; the line each copy was made from
 local dict, gone = {}, {} -- guest: id -> path (the host's "M" lines); keys the host removed
@@ -490,6 +587,7 @@ local function applyMeshes(a, list)
     if set + #spare > 0 then log("PT|visual building %s meshes as the host's: %d set, %d hidden", a:GetFName():ToString(), set, #spare) end
 end
 
+local fromHostBreak = false
 local function applyState(a, st)
     local sm = st:match("sm=([^;]*)")
     if sm then pcall(applyMeshes, a, sm) end
@@ -500,14 +598,97 @@ local function applyState(a, st)
         return
     end
     if st:find("br=1", 1, true) then
+        fromHostBreak = true
         pcall(function() -- crates and fences are "complex", cones and signs "simple" destructibles; both take the break impulse
             local z = vec(0, 0, 0)
             if not a.IsBroken and not pcall(function() a:ComplexBreak(z, a.BaseMesh) end) then a:SimpleBreak(z) end
         end)
+        fromHostBreak = false
     end
     local s, o = tonumber(st:match("st=(%d+)")), tonumber(st:match("ot=(%-?%d+)"))
     if s or o then pcall(applyDoor, a, s, o, false) end -- 0 closed, 1 and 2 open (either way), 3 and up shut
 end
+
+-- Guest -> Host destructible break sync: when the guest (or car driven by the guest) smashes a fence, barricade,
+-- cone, barrel or road sign, mirror the break to the host so both players see the exact same cleared path!
+local brkHooked = {}
+local brkSent = {}
+RegisterLoadMapPreHook(function() brkSent = {} end)
+local function hookDestructBreaks()
+    for _, spec in ipairs({
+        { path = "/Game/Gameplay/Destruction/Base/BP_Crash_Simple_Base.BP_Crash_Simple_Base_C:SimpleBreak", kind = "S" },
+        { path = "/Game/Gameplay/Destruction/Base/BP_Crash_Complex_Base.BP_Crash_Complex_Base_C:ComplexBreak", kind = "C" },
+    }) do
+        if not brkHooked[spec.path] then
+            brkHooked[spec.path] = pcall(RegisterHook, spec.path, function(self)
+                if not (M.enabled and safety.guest()) or fromHostBreak then return end
+                local a = self:get()
+                if not live(a) then return end
+                local addr = a:GetAddress()
+                if brkSent[addr] then return end
+                local key
+                for name, copy in pairs(mine) do
+                    if live(copy) and copy:GetAddress() == addr then key = name; break end
+                end
+                if not key and a:HasAnyFlags(RF_WasLoaded) then key = "P:" .. a:GetFName():ToString() end
+                if key then
+                    brkSent[addr] = true
+                    net.toHost("g.vis.brk", key)
+                end
+            end)
+        end
+    end
+end
+net.on("g.vis.brk", function(_, key)
+    if not M.enabled or safety.guest() or not key or key == "" then return end
+    local placed = key:sub(1, 2) == "P:"
+    local want = placed and key:sub(3) or key
+    for _, cls in ipairs({ "BP_Crash_Simple_Base_C", "BP_Crash_Complex_Base_C" }) do
+        for _, a in ipairs(FindAllOf(cls) or {}) do
+            if live(a) and a:GetFName():ToString() == want then
+                if not a.IsBroken then
+                    pcall(function()
+                        local z = vec(0, 0, 0)
+                        if not pcall(function() a:ComplexBreak(z, a.BaseMesh) end) then a:SimpleBreak(z) end
+                    end)
+                end
+                return
+            end
+        end
+    end
+end)
+
+-- Guest: apply host's zone structure (destroy RF_WasLoaded leaf-removed ghost actors & close unused road exits)
+net.on("g.vis.zone", function(_, data)
+    if not (M.enabled and M.zone and safety.guest()) then return end
+    local kind, rest = data:match("^(%a)\n(.*)$")
+    if kind == "E" then
+        local ent, ext = rest:match("^([^\t]*)\t(.*)$")
+        local closed = 0
+        for _, g in ipairs(FindAllOf("BP_LevelTransition_Base_C") or {}) do
+            if live(g) then
+                local nm = g:GetFName():ToString()
+                if nm ~= ent and nm ~= ext then
+                    if pcall(function() g:SetClosed() end) then closed = closed + 1 end
+                end
+            end
+        end
+        if closed > 0 then log("PT|visual guest closed %d unused road exits (ent=%s exit=%s)", closed, ent, ext) end
+    elseif kind == "R" then
+        local want = {}
+        for nm in rest:gmatch("[^\n]+") do want[nm] = true end
+        local n = 0
+        for _, o in ipairs(FindAllOf("Actor") or {}) do
+            if live(o) and o:HasAnyFlags(RF_WasLoaded) then
+                local nm = o:GetFName():ToString()
+                if want[nm] then
+                    if pcall(function() o:K2_DestroyActor() end) then n = n + 1 end
+                end
+            end
+        end
+        if n > 0 then log("PT|visual guest removed %d host-culled level-placed actors", n) end
+    end
+end)
 
 -- the host's actor is gone: a destructible that broke there breaks here (debris, sound), then goes; everything else just goes
 local function dispose(a)
@@ -779,16 +960,17 @@ end
 
 local nextApply, applyBatch = 0, nil
 local function applyProps()
-    if os.clock() < nextApply then return end -- duty cycle: a mesh load blocks the game thread, the guest's other work (loot copies) must get its share
+    local loading = net.lifecycle() ~= "active"
+    if not loading and os.clock() < nextApply then return end -- behind loading screen build at full speed; in play duty-cycle gently
     local started = os.clock()
     local ok, err = pcall(applyBatch)
-    nextApply = os.clock() + (os.clock() - started)
+    if not loading then nextApply = os.clock() + (os.clock() - started) * 0.5 end
     if not ok then error(err) end
 end
 
 function applyBatch()
     local t0 = os.clock() -- a time budget per tick: loading a mesh package can take long, spawns are cheap
-    local budget = net.lifecycle() == "active" and 0.008 or 0.016
+    local budget = net.lifecycle() == "active" and 0.008 or 0.025
     for _ = 1, 200 do
         if os.clock() - t0 > budget then return end
         local line = table.remove(todo, 1)
@@ -866,8 +1048,11 @@ end
 local lastDoors
 local function hostTick()
     beat = beat + 1
+    -- Pre-scan zone props as soon as the map loads (even before guest sends g.vis.hello!) so transmission starts immediately
+    if M.zone and #net.guests() > 0 and (beat % 4 == 2 or sweep) then try("scan", propsHost) end
     if not M.ready then return end
     hookPaint()
+    if beat % 20 == 7 then try("zone", syncZoneStructure, false) end
     if beat % 40 == 5 then try("anchorhook", hookAnchors) end -- the host's own pulls go to the guest at once
     if beat % 8 == 1 then
         local s = table.concat(levelPackages(), "\n")
@@ -878,7 +1063,6 @@ local function hostTick()
         local p = paintLines()
         if p ~= "" and (p ~= lastPaint or beat % 120 == 0) then lastPaint = p; net.toGuests("g.vis.paint", p) end
     end
-    if M.zone and (beat % 4 == 2 or sweep) then try("scan", propsHost) end -- shortcut: a 10 s rescan broke "door follows the host within 3 s"
     if beat % 4 == 0 and mapName() == "RB_Garage" then -- zone doors are the game's prefab copies above (and a zone's list could pass the 32 KB message cap)
         local d = doorStates()
         if d ~= "" and (d ~= lastDoors or beat % 40 == 0) then lastDoors = d; net.toGuests("g.vis.pd", d) end
@@ -886,7 +1070,7 @@ local function hostTick()
     local guest = net.guests()[1]
     local initial = guest and net.lifecycle(guest) ~= "active"
     -- Load the initial world faster through the existing reliable window; keep the smaller gameplay budget afterwards.
-    for _ = 1, initial and 4 or (beat % 2 == 0 and 1 or 0) do
+    for _ = 1, initial and 6 or (beat % 2 == 0 and 2 or 0) do
         local q = table.remove(queue, 1)
         if not q then break end
         if q == "F\n" then
@@ -910,7 +1094,7 @@ local function guestTick()
     -- the host waits for this before it sends anything: a guest that is still loading acks late, and the reliable channel overflows
     local pc = UEHelpers.GetPlayerController()
     local pawn = (pc and pc:IsValid()) and pc.Pawn or nil
-    if helloFor ~= map and map ~= "" and map ~= "RB_MainMenu" and live(pawn) and os.clock() - mapSince > 5 then
+    if helloFor ~= map and map ~= "" and map ~= "RB_MainMenu" and live(pawn) and os.clock() - mapSince > 1.0 then
         helloFor = map
         log("PT|visual hello sent=%s map=%s", tostring(net.toHost("g.vis.hello", "")), map)
     end
@@ -923,6 +1107,7 @@ local function guestTick()
     if (baselineReceived and #todo == 0) or os.clock() - mapSince > 30 then net.baselineComplete("visual") end
     if beat % 40 == 3 then try("doorhooks", hookPlacedDoors) end -- map-placed doors (garage)
     if beat % 40 == 5 then try("anchorhook", hookAnchors) end -- ARC anchor structures (zones)
+    if beat % 40 == 7 then try("brkhook", hookDestructBreaks) end -- guest -> host destructible breaks
     for name, a in pairs(mine) do if not live(a) then mine[name], specs[name] = nil, nil end end
     if beat % 20 == 0 then
         local n = 0
@@ -930,6 +1115,12 @@ local function guestTick()
         if n ~= lastCopies or #todo > 0 then lastCopies = n; log("PT|visual guest copies=%d queued=%d received=%d failed=%d", n, #todo, M.rx or 0, M.failed or 0) end
     end
 end
+
+-- Fast 50 ms prop-build drain while behind the loading screen so the entire zone around the car spawns before fade-in!
+LoopInGameThreadWithDelay(50, function()
+    if not M.enabled or not M.zone or not safety.active() or not safety.guest() then return end
+    if #todo > 0 and net.lifecycle() ~= "active" then try("props", applyProps) end
+end)
 
 LoopInGameThreadWithDelay(250, function()
     if not M.enabled or not M.zone then
