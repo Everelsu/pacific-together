@@ -40,3 +40,8 @@ $pak = Join-Path $work 'PT_Multiplayer_P.pak'
 if ($LASTEXITCODE) { throw 'Menu pak creation failed' }
 & "$bin/UnrealPak.exe" $pak -Test
 if ($LASTEXITCODE) { throw 'Menu pak verification failed' }
+
+$dest = New-Item -ItemType Directory -Force "$PSScriptRoot/cooked/PacificTogether/Multiplayer"
+foreach ($name in $assets) {
+    Copy-Item "$cooked/$name.uasset", "$cooked/$name.uexp" -Destination $dest.FullName -Force
+}

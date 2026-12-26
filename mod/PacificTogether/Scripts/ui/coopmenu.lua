@@ -28,7 +28,7 @@ local TEX_LOGO    = "/Game/UI/Images/LoadMenu/PD_Logo_Loadscreen.PD_Logo_Loadscr
 local TEX_STAR    = "/Game/UI/Images/LoadMenu/Star.Star"
 local TEX_BAR     = "/Game/UI/Images/LoadMenu/Loadscreen_Thin_bar.Loadscreen_Thin_bar"
 
-local INK_RGBA   = { R = 0.008, G = 0.044, B = 0.068, A = 1.0 }
+local INK_RGBA   = { R = 0.001, G = 0.026, B = 0.043, A = 1.0 }
 local CLEAR_RGBA = { R = 0.0,   G = 0.0,   B = 0.0,   A = 0.0 }
 local INK_COLOR  = { SpecifiedColor = INK_RGBA, ColorUseRule = 0 }
 
@@ -46,7 +46,13 @@ local function inMainMenu() return mapName() == MENU_MAP end
 local ui = nil
 local isOpen = false
 local shuttingDown = false
-local statusMsg = ""
+local statusUntil = 0
+local lobbyName = ""
+local shortcuts = {
+    ["menu.connect"]="F1", ["menu.save_nick"]="F2", ["menu.players"]="F3",
+    ["menu.lan_toggle"]="F4", ["menu.steam_toggle"]="F5", ["menu.host_save"]="F6",
+    ["menu.close"]="Esc",
+}
 local nativeCbs = {}
 local bookletBtns = {}
 local saveBtns = {}
@@ -164,7 +170,12 @@ local function addNativeBookletButton(list, pc, container, key, cb, darkInk)
     local btn = createWidgetByPath(NATIVE_BOOKLET_BTN, pc)
     if not valid(btn) then return nil end
 
-    if key then setBookletText(btn, T(key), darkInk) end
+    local shortcut = shortcuts[key]
+    local function label(text)
+        if shortcut then text = "[" .. shortcut .. "]  " .. text end
+        setBookletText(btn, text, darkInk)
+    end
+    if key and not darkInk then label(T(key)) end
     nativeCbs[btn:GetAddress()] = { cb = cb, lastAt = 0 }
 
     pcall(function()
@@ -186,6 +197,11 @@ local function addNativeBookletButton(list, pc, container, key, cb, darkInk)
         end
     end)
 
+    -- These actions have dedicated keyboard shortcuts, not NavigateUI_Select.
+    if shortcut then
+        local bind = btn.UMG_BindName
+        if valid(bind) then bind:SetVisibility(1) end
+    end
     -- Re-apply ink tint once Construct finishes so light-paper toggles stay crisp dark navy.
     if darkInk then
         common.defer(50, function()
@@ -200,7 +216,8 @@ local function addNativeBookletButton(list, pc, container, key, cb, darkInk)
 
     local rec = {
         widget = btn, key = key, darkInk = darkInk,
-        setText = function(s) setBookletText(btn, s, darkInk) end,
+        setText = label,
+        hotkey = shortcut and shortcut ~= "Esc" and {KeyName=FName(shortcut)} or nil,
     }
     list[#list + 1] = rec
     return rec
@@ -291,9 +308,10 @@ local function attachMainEntry(menu, pc)
 end
 
 local function setStatus(msg)
-    statusMsg = msg or ""
+    statusUntil = msg and os.clock() + 4 or 0
     if ui and valid(ui.feedback) then
-        pcall(function() ui.feedback:SetText(FText(statusMsg)) end)
+        ui.lanStatus:SetVisibility(msg and 1 or 0)
+        ui.feedback:SetText(FText(msg or ""))
     end
 end
 
@@ -311,11 +329,14 @@ local function refreshLabels()
         pcall(function()
             if valid(ui.title) then ui.title:SetText(FText(T("menu.title"))) end
             if valid(ui.hostTitle) then ui.hostTitle:SetText(FText(T("menu.host_title"))) end
-            if valid(ui.hostNote) then ui.hostNote:SetText(FText(T("menu.host_note"))) end
+            for _, row in ipairs(ui.lanRows) do
+                if not row.address then row.frame.PTLanRowTxt:SetText(FText(T("menu.empty_slot"))) end
+            end
             if valid(ui.footerBrand) then ui.footerBrand:SetText(FText(T("menu.footer_slogan"))) end
             if valid(ui.lanHeader) then ui.lanHeader:SetText(FText(T("menu.lan_title"))) end
             if valid(ui.nickLbl) then ui.nickLbl:SetText(FText(T("menu.nick_label"))) end
             if valid(ui.ipLbl) then ui.ipLbl:SetText(FText(T("menu.ip_label"))) end
+            ui.widget.PTLobbyName:SetHintText(FText(T("menu.lobby_name")))
             if valid(ui.nickBox) then ui.nickBox:SetHintText(FText(T("menu.nick_hint"))) end
             if valid(ui.ipBox) then ui.ipBox:SetHintText(FText(T("menu.ip_hint"))) end
             for _, b in ipairs(bookletBtns) do
@@ -367,6 +388,7 @@ function M.setOpen(open)
     if isOpen and ui then
         searchStarted = os.clock()
         pcall(function()
+            ui.widget.PTLobbyName:SetText(FText(lobbyName))
             ui.nickBox:SetText(FText(session.getNickname() or ""))
             ui.ipBox:SetText(FText(session.getJoinAddress() or ""))
         end)
@@ -416,7 +438,7 @@ local function syncSaveCoopPanel(pc)
     local function state(on) return T(on and "menu.enabled" or "menu.disabled") end
     local function saveOpt(key, read, advance)
         local item
-        item = addNativeBookletButton(saveBtns, pc, panel.PTSaveOptsSlot, nil, function()
+        item = addNativeBookletButton(saveBtns, pc, panel.PTSaveOptsSlot, key, function()
             advance()
             syncLobbySettings()
             refreshLabels()
@@ -454,7 +476,7 @@ local function build(pc)
     local w = createWidget("WBP_Multiplayer", pc)
     if not valid(w) then
         if not missingPakLogged then
-            log("PT|coopmenu missing PT_Multiplayer_P.pak")
+            log("PT|coopmenu missing multiplayer widgets in PT_Coop_P.pak")
             missingPakLogged = true
         end
         return
@@ -471,18 +493,19 @@ local function build(pc)
     setImageTexture(w.PTNickBar, TEX_BAR, false)
     setImageTexture(w.PTHostBar, TEX_BAR, false)
     attachNativeBorder(w.PTLeftFrameHost, pc)
-    attachNativeBorder(w.PTRightFrameHost, pc)
+    setImageTexture(w.PTFluff, "/Game/UI/Images/LoadMenu/Load-Fluff.Load-Fluff", false)
+    setMenuFont(w.PTCaption, "ExtraBold")
 
     setMenuFont(w.PTTitle, "Bold")
     for _, label in ipairs({w.PTHostTitle, w.PTLanHeader, w.PTNickLbl, w.PTIpLbl, w.PTFooterBrand}) do
         setMenuFont(label, "ExtraBold")
     end
-    for _, label in ipairs({w.PTLanStatus, w.PTFeedback, w.PTHostNote}) do
+    for _, label in ipairs({w.PTLanStatus, w.PTFeedback}) do
         setMenuFont(label, "Regular")
     end
 
     local nickBox, ipBox = w.PTNickInput, w.PTIpInput
-    for _, box in ipairs({nickBox, ipBox}) do
+    for _, box in ipairs({nickBox, ipBox, w.PTLobbyName}) do
         if valid(box) then
             local style = box.WidgetStyle
             local font = menuFont(style.Font, "Bold")
@@ -507,6 +530,10 @@ local function build(pc)
         local menu = FindFirstOf("UMG_MainMenu_C")
         if not valid(menu) then return end
         session.setNickname(nickBox:GetText():ToString())
+        local name = w.PTLobbyName:GetText():ToString():gsub("[%c|]", " "):match("^%s*(.-)%s*$")
+        -- Keep the LAN datagram under the native 144-byte limit, including UTF-8.
+        if not utf8.len(name) or #name > 80 then setStatus(T("menu.name_long")); return end
+        lobbyName = name
         if not session.prepareLobby(settings.limit, settings.lan, settings.steam) then setStatus(T("menu.host_failed")); return end
         local saves = FindFirstOf("BP_SaveGameManager_C")
         local ok = valid(saves) and pcall(function() saves["Open Save Load Game Menu"](saves, true) end)
@@ -526,10 +553,10 @@ local function build(pc)
     local hostBtn = addNativeBookletButton(bookletBtns, pc, w.PTHostLaunchBar, "menu.host_save", openSavePicker, false)
     addNativeBookletButton(bookletBtns, pc, w.PTBottomBar, "menu.close", function() M.setOpen(false) end, false)
 
-    -- Light-paper toggles in right column: dark navy ink text so they are crisp and readable on paper!
+    -- Light-paper toggles in host section: dark navy ink text so they are crisp and readable on paper!
     local function option(key, read, advance)
         local item
-        item = addNativeBookletButton(bookletBtns, pc, w.PTHostOptsSlot, nil, function()
+        item = addNativeBookletButton(bookletBtns, pc, w.PTHostOptsSlot, key, function()
             advance()
             syncLobbySettings()
             refreshLabels()
@@ -549,13 +576,25 @@ local function build(pc)
     for i = 1, 12 do
         local btn = createWidgetByPath(NATIVE_BOOKLET_BTN, pc)
         if not valid(btn) then break end
-        local row = { frame = btn, widget = btn, address = nil }
+        local frame = createWidget("WBP_LobbyRow", pc)
+        if not valid(frame) then break end
+        local row = { frame = frame, widget = btn }
+        setImageTexture(frame.PTCircle, "/Game/UI/Images/Crafting/Load_Circle_Fill.Load_Circle_Fill", false)
+        setMenuFont(frame.PTDots, "Bold")
+        frame.PTDots:SetText(FText(string.rep(".", 140)))
+        setMenuFont(frame.PTNumber, "Bold")
+        setMenuFont(frame.PTLanRowTxt, "ExtraBold")
+        frame.PTNumber:SetText(FText(string.format("%02d", i)))
+        frame.PTLanRowTxt:SetText(FText(T("menu.empty_slot")))
+        btn:SetRenderOpacity(0)
+        frame.PTJoinSlot:AddChildToVerticalBox(btn):SetSize({ SizeRule = 1, Value = 1.0 })
         nativeCbs[btn:GetAddress()] = {
             cb = function() if row.address then joinAddress(row.address) end end,
             lastAt = 0,
         }
         btn:SetVisibility(1)
-        w.PTLanList:AddChild(btn)
+        frame:SetVisibility(i <= 10 and 3 or 1)
+        w.PTLanList:AddChild(frame)
         rows[i] = row
     end
 
@@ -566,7 +605,7 @@ local function build(pc)
         lanRows=rows, lanStatus=w.PTLanStatus, focus=hostBtn and hostBtn.widget or nil,
         host=openSavePicker, connect=connectCb,
         nickLbl=w.PTNickLbl, nickBox=nickBox, ipLbl=w.PTIpLbl, ipBox=ipBox,
-        hostTitle=w.PTHostTitle, hostNote=w.PTHostNote, footerBrand=w.PTFooterBrand, lanHeader=w.PTLanHeader, feedback=w.PTFeedback,
+        hostTitle=w.PTHostTitle, footerBrand=w.PTFooterBrand, lanHeader=w.PTLanHeader, feedback=w.PTFeedback,
     }
 end
 
@@ -647,8 +686,11 @@ local function searchLan()
     for i,row in ipairs(ui.lanRows) do
         local game=games[i]
         row.address=game and game.address
-        row.frame:SetVisibility(game and 0 or 1)
-        if game then setBookletText(row.widget, game.label, true) end
+        row.frame:SetVisibility(game and 0 or (i <= 10 and 3 or 1))
+        row.widget:SetVisibility(game and 0 or 1)
+        local label = game and game.label or T("menu.empty_slot")
+        row.frame.PTLanRowTxt:SetText(FText(label))
+        if game then setBookletText(row.widget, label, true) end
     end
 end
 
@@ -658,7 +700,7 @@ LoopInGameThreadWithDelay(250,function()
     local on=common.netMode()=="listen" and lobby.lan and not session.isClosed()
     if on then
         local status=session.status()
-        local name=session.getNickname()
+        local name=lobbyName ~= "" and lobbyName or session.getNickname()
         if not name or name=="" then name=T("menu.host_default") end
         name=name:gsub("[%c|]"," ")
         local listening=PTNative_LanAdvertise(string.format("%s|%d|%d|%s|%d|%d|%s",
@@ -728,6 +770,28 @@ LoopInGameThreadWithDelay(33, function()
         end
         wasEscDown = escDown
 
+        if isOpen then
+            for _, row in ipairs(ui.lanRows) do
+                local hot = row.address ~= nil and row.widget:IsHovered()
+                if hot ~= row.hot then
+                    row.hot = hot
+                    row.frame.PTHighlight:SetVisibility(hot and 3 or 2)
+                    row.frame.PTLanRowTxt:SetColorAndOpacity(hot and {
+                        SpecifiedColor = { R=.85, G=.85, B=.81, A=1 }, ColorUseRule=0
+                    } or INK_COLOR)
+                end
+            end
+        end
+        local activeButtons = isOpen and bookletBtns or (valid(savePanel) and saveBtns)
+        if activeButtons then
+            for _, b in ipairs(activeButtons) do
+                if b.hotkey and valid(b.widget) then
+                    local down = pc:IsInputKeyDown(b.hotkey) == true
+                    if down and not b.down then fireNativeObj(b.widget) end
+                    b.down = down
+                end
+            end
+        end
         -- Reliable LMB click detection strictly on hovered widgets (never steals clicks from Play!).
         local lmbDown = pc:IsInputKeyDown(LMB_KEY) == true
         if lmbDown and not wasLmbDown then
@@ -748,6 +812,7 @@ LoopInGameThreadWithDelay(33, function()
         end
         wasLmbDown = lmbDown
         if isOpen and nowT - refreshAt >= 1.0 then
+            if statusUntil > 0 and nowT >= statusUntil then setStatus(nil) end
             refreshAt = nowT
             searchLan()
         end

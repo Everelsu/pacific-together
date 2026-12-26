@@ -297,6 +297,7 @@ local function applyTime(s)
         local cur = tod["Target TOD Preset"]
         if not (cur and cur:IsValid() and cur:GetFullName():gsub("^%S+ ", "") == s.preset) then
             local c = StaticFindObject(s.preset)
+            if not (c and c:IsValid()) then pcall(LoadAsset, s.preset); c = StaticFindObject(s.preset) end
             if c and c:IsValid() then tod["Set New TOD Target"](tod, c) end
         end
     end
@@ -333,23 +334,34 @@ local function applyTime(s)
 end
 
 local gateMissing, gateShown -- the last gateway position logged as not found / shown, so each happens once
-RegisterLoadMapPostHook(function() gateMissing, gateShown = nil, nil end)
+local stormWallTarget = nil -- { st, main, weak, collapsed }
+RegisterLoadMapPostHook(function() gateMissing, gateShown, stormWallTarget = nil, nil, nil end)
 local function applyStorm(s)
     local wb = whiteboard()
     if wb and s.instab then wb:SetTagFloat(INSTAB, tonumber(s.instab)) end
     local sm = first("BP_StormManager_C")
     if sm and s.storm then
         local v = split(s.storm)
-        sm.CurrentStormState = tonumber(v[1])
+        local prevSt = sm.CurrentStormState
+        local newSt = tonumber(v[1])
+        sm.CurrentStormState = newSt
         sm.RedWallActive = v[2] == "true"
         sm.TimeBeforeInstabilityStarts = tonumber(v[3])
         sm.FinalInstabilityTollerance = tonumber(v[4])
         sm.StormAudioVisualIntensity = tonumber(v[5])
+        if prevSt ~= newSt then
+            pcall(function() sm.OnInstabilityStormStateChange:Broadcast(newSt) end)
+        end
     end
     local st = firstLive("BP_ZoneStorm_Base_C")
     if st and s.wall then
         local v = split(s.wall)
-        st.Vol_Rad_Main, st.Vol_Rad_Weak, st.Collapsed = tonumber(v[1]), tonumber(v[2]), v[3] == "true"
+        local tm, tw, col = tonumber(v[1]), tonumber(v[2]), v[3] == "true"
+        st.Collapsed = col
+        if not stormWallTarget or not live(stormWallTarget.st) or math.abs((st.Vol_Rad_Main or 0) - tm) > 25000 then
+            st.Vol_Rad_Main, st.Vol_Rad_Weak = tm, tw
+        end
+        stormWallTarget = { st = st, main = tm, weak = tw }
     end
     -- the gateway the host summoned: its portal is the picked exit here too
     if sm and s.gate and s.gate ~= "none" then
@@ -474,7 +486,7 @@ local function core(o)
     local ok, c = pcall(function() return o.CoreFloatingMesh end)
     return ok and c and c:IsValid() and c or nil
 end
-local function moved(a, b) return math.abs(a.X - b.X) + math.abs(a.Y - b.Y) + math.abs(a.Z - b.Z) > 20 end
+local function moved(a, b) return math.abs(a.X - b.X) + math.abs(a.Y - b.Y) + math.abs(a.Z - b.Z) > 8 end
 local sent, beat = {}, 0
 -- host: the hazard list is refetched every 5 s (and on a map load), the 4 Hz position pass only checks the kept objects
 local hazards, hazardsAt = {}, -99
@@ -502,10 +514,10 @@ local function eachHazard(fn, full)
         end
     end
 end
-LoopInGameThreadWithDelay(250, function()
+LoopInGameThreadWithDelay(80, function()
     if not M.enabled or not safety.active() or safety.guest() then return end
     beat = beat + 1
-    if beat % 8 == 0 then sent = {} end -- everything again every 2 s (a late guest, a copy that drifted)
+    if beat % 25 == 0 then sent = {} end -- everything again every 2 s (a late guest, a copy that drifted)
     try("pos", function()
         local L = {}
         eachHazard(function(o, n)
@@ -519,7 +531,7 @@ LoopInGameThreadWithDelay(250, function()
                     .. (c and string.format("\t%.1f\t%.1f\t%.1f", c.X, c.Y, c.Z) or "")
             end
             return l, c
-        end, beat % 8 == 0)
+        end, beat % 25 == 0)
         if #L > 0 then net.toGuests("g.world.pos", table.concat(L, "\n")) end
     end)
 end)
@@ -557,6 +569,13 @@ local function dist(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (
 local NEAR = 8000 -- uu: farther hazards jump to their updates unsmoothed (nobody sees it)
 LoopInGameThreadWithDelay(16, function()
     if not M.enabled or os.getenv("PT_MUTATE") == "nosmooth" or not safety.guest() then return end
+    if stormWallTarget and live(stormWallTarget.st) then
+        pcall(function()
+            local sw = stormWallTarget
+            sw.st.Vol_Rad_Main = sw.st.Vol_Rad_Main + (sw.main - sw.st.Vol_Rad_Main) * 0.08
+            sw.st.Vol_Rad_Weak = sw.st.Vol_Rad_Weak + (sw.weak - sw.st.Vol_Rad_Weak) * 0.08
+        end)
+    end
     local now = os.clock()
     if now - scanned > 1 then
         scanned, hz = now, {}

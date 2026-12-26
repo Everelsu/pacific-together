@@ -242,7 +242,7 @@ end)
 
 -- guest ---------------------------------------------------------------------------------------------------------------------
 
-local phase, phaseAt, clientWorld, hostMap, charSince = nil, 0, nil, "", nil -- phase: "fade" (black), "load" (loading screen up), nil
+local phase, phaseAt, clientWorld, hostMap, charSince, hostLoadAt = nil, 0, nil, "", nil, -999 -- phase: "fade" (black), "load" (loading screen up), nil
 local function fadeCamera(from, to, secs, hold)
     local pc = UEHelpers.GetPlayerController()
     local cm = valid(pc) and pc.PlayerCameraManager
@@ -323,8 +323,8 @@ net.on("g.trans", function(_, data)
         closeRoute()
         if phase == nil then fadeCamera(0, 1, 1.2, true); overlay.post("Host is travelling\226\128\166") end
         if phase ~= "load" then setPhase("fade", "host fades") end
-    elseif data == "load" then closeRoute(); setPhase("load", "host loads")
-    elseif data == "go" then setPhase(nil, "host says go")
+    elseif data == "load" then hostLoadAt = os.clock(); closeRoute(); setPhase("load", "host loads")
+    elseif data == "go" then hostLoadAt = -999; setPhase(nil, "host says go")
     end
 end)
 
@@ -388,7 +388,13 @@ LoopInGameThreadWithDelay(100, function()
         clientWorld = nil
         setPhase("load", "connection dropped")
     end
-    if phase and os.clock() - phaseAt > 150 then setPhase(nil, "timeout") end
+    if phase and os.clock() - phaseAt > 85 then
+        local wasLoad = phase == "load"
+        setPhase(nil, "timeout")
+        if wasLoad and not client and s and s.cancelConnect then
+            s.cancelConnect("Превышено время ожидания хоста")
+        end
+    end
     -- the host's transition was called off (nobody in the car at the portal): no drop followed the fade
     if phase == "fade" and os.clock() - phaseAt > 15 then setPhase(nil, "no travel followed") end
     -- no "go" within 3 s of having our own character: the host's word is what makes both fade in together, but it must not
@@ -400,5 +406,11 @@ LoopInGameThreadWithDelay(100, function()
         and (not net.hostSupports("intents") or net.lifecycle() == "active") then setPhase(nil, "own character, no go") end
 end)
 
+function M.hostLoadPending() return os.clock() - hostLoadAt < 90 end
+function M.cancel()
+    hostLoadAt = -999
+    closeRoute()
+    setPhase(nil, "cancelled")
+end
 function M.state() return { phase = phase, holding = holdSince ~= nil } end
 return M

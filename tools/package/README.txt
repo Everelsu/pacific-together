@@ -8,24 +8,28 @@ Early access: fully playable, still being polished. If something breaks mid-run,
 Both players need this same mod version (0.9.7, protocol 11) and the supported Pacific Drive build, v1.15.0 (build 21896301), on Windows.
 
 Features
-- One car, two players: the host drives, the guest rides in the passenger seat and can start the engine or shift gears.
-  Fuel, battery, damage, parts and storage are shared; both can repair, refuel and swap parts.
-- Scavenge together: containers, pickups, abandoned cars and garage storage are shared; items keep their condition.
-- The same Zone for both: storms, instability, gateways and most anomalies.
+- One car, two players (up to 4 in a lobby): either player can drive or ride shotgun, use the key, shifter, dome light,
+  wipers, headlights and radio. Fuel, battery, damage, parts and storage are shared; both can repair, refuel and swap parts.
+- Scavenge together: containers, locks, doors, pickups, abandoned cars, garage storage and garage stations (Battery Charger,
+  Matter Regenerator, Matter Deconstructor, Gas Pumps, etc.) are shared; items keep their condition.
+- The same Zone for both: weather, time of day, storms, instability, gateways and anomalies.
 - One run, start to finish: junctions and the way back to the garage together. Missions, radio, research, upgrades and
-  the journal are shared; the guest can use garage stations.
-- See each other: a hooded body with a glowing face (different for host and guest), held tools, a name tag with health,
-  and middle-mouse pings.
+  the journal are shared; guests can use garage stations.
+- See each other: a hooded body with a glowing face, native animated held tools (Scrapper, Vacuum, Impact Hammer,
+  Blowtorch, Prybar, Flashlights, Gas Nozzle with stretching hose), name tag with health, and middle-mouse pings.
 - Your own health and backpack: the guest takes their own damage and radiation; on death their items wait in a crate
   and they respawn at the car. The host keeps the guest's backpack for next time.
-- Join through Steam invites or by IP address. The host owns the world and save; the guest's own saves are protected.
+- Native Multiplayer menu right on the title screen: join via Steam invites, local LAN discovery, or IPv4 address.
+  The host owns the world and save; the guest's own saves are protected.
 
-Install
-1. Close the game. Extract PacificTogether-<version>.zip to a folder (right-click, Extract All) and open
-   PacificTogether.exe inside it. Check the game folder it found. The Nexus Mods download has no PacificTogether.exe:
-   use install.cmd instead (see "Command line" below).
-2. Click Install. When it finishes, start Pacific Drive through Steam.
+Install / Update
+1. Close Pacific Drive. Extract PacificTogether-<version>.zip to a folder (right-click, Extract All) and open
+   PacificTogether.exe inside it. Check the game folder it found. (If downloading the Nexus/Vortex archive without
+   PacificTogether.exe, install via Vortex or run install.cmd.)
+2. Click Install. The installer automatically backs up your saves on first install of a new build, cleanly replaces
+   old script layouts, installs the single unified PT_Coop_P.pak into ~mods, and removes any legacy PT_Multiplayer_P.pak.
    Windows may warn about an unknown publisher: More info, Run anyway.
+3. Launch Pacific Drive through Steam and open Multiplayer below Play.
 
 Play with a friend
 - The host opens Multiplayer below Play, sets the player limit and visibility, then chooses Create lobby and selects a save.
@@ -56,7 +60,7 @@ The log is in PenDriverPro\Binaries\Win64\ue4ss. More help is in GUIDE.md. Relea
 
 Uninstall
 Close Pacific Drive and click Uninstall in the installer, or run install.cmd -Uninstall.
-This removes Pacific Together's mod folders and both paks. Saves, shared UE4SS files and other mods are kept.
+This removes Pacific Together's mod folders and PT_Coop_P.pak (plus any legacy PT_Multiplayer_P.pak). Saves, shared UE4SS files and other mods are kept.
 Every first install of a build backs up your saves to Documents\PacificDrive-saves-backup-<date>.zip; to restore, close
 the game and extract it over %LOCALAPPDATA%\PenDriverPro\.
 

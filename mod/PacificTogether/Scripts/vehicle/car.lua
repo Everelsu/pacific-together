@@ -1498,15 +1498,24 @@ local function applyState(data)
         local part = slot and dmap[slot] or nil
         if o.Open ~= want then
             pcall(function()
+                local dm = package.loaded.doors
+                if dm and dm.setCarDoorApplying then dm.setCarDoorApplying(true) end
+                M.localDoorAction = true
+                if valid(part) then
+                    if want then
+                        pcall(function() part:AttemptOpen() end)
+                    else
+                        pcall(function() part:AttemptShut() end)
+                    end
+                end
+                M.localDoorAction = false
+                if dm and dm.setCarDoorApplying then dm.setCarDoorApplying(false) end
                 if not want and valid(part) and valid(part.MainMesh) then
                     local m = part.MainMesh
                     local root = valid(part.DefaultSceneRoot) and part.DefaultSceneRoot or part.RootComponent
                     if m:IsSimulatingPhysics(NONE) then m:SetSimulatePhysics(false) end
                     if valid(part.PhysicsConstraint) then pcall(function() part.PhysicsConstraint:BreakConstraint() end) end
                     if valid(root) then pcall(function() m:K2_AttachToComponent(root, NONE, 2, 2, 2, true) end) end
-                    M.dw.sound(part, slot, false)
-                elseif want and valid(part) then
-                    M.dw.sound(part, slot, true)
                 end
                 cm:SetDoorState(d, want)
                 if want and valid(part) and valid(part.MainMesh) then

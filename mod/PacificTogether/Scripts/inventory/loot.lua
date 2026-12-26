@@ -328,6 +328,17 @@ local function partLockers()
             end
         end
     end
+    -- Also sync Matter Regenerator (BP_Garage_PartIncubator_01) container (Matter Deconstructor stays managed by stations.lua)
+    local bfl = ids.bfl()
+    if alive(bfl) then
+        for _, a in ipairs(FindAllOf("BP_Garage_PartIncubator_01_C") or {}) do
+            if alive(a) and not a:GetFullName():find("/Engine/Transient", 1, true) and alive(a.Instance) then
+                local out = {}
+                pcall(function() bfl:GetInstanceContainer(a.Instance, a, out) end)
+                if alive(out.Container) then boxes["PartsLocker.Incubator.1"] = out.Container; break end
+            end
+        end
+    end
     return boxes
 end
 local function register(id, kind, actor, invName)

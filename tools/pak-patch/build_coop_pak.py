@@ -39,6 +39,7 @@ sys.path.insert(0, str(ROOT / "tools/pak-patch"))
 import kdis
 import uinfo
 import patch_door_solo as door_patch
+import patch_doors as building_door_patch
 import cabin
 
 SRC_DIR = ROOT / "local/extracted_car_entry/PenDriverPro/Content"
@@ -995,6 +996,25 @@ def stage_navigator_models(staged_root: Path) -> None:
         print(f"Patched model {name}: moved={changed}, removed={len(removed)}")
 
 
+MENU_COOKED_DIR = ROOT / "tools/menu-pak/cooked"
+
+
+def stage_menu_widgets(staged_root: Path) -> set[Path]:
+    """Copy cooked native multiplayer menu widgets into the unified PT_Coop_P.pak."""
+    staged: set[Path] = set()
+    if not MENU_COOKED_DIR.is_dir():
+        return staged
+    for src in sorted(MENU_COOKED_DIR.rglob("*")):
+        if src.is_file() and src.suffix in (".uasset", ".uexp"):
+            rel = src.relative_to(MENU_COOKED_DIR)
+            dst = staged_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+            staged.add(rel)
+    print(f"Staged {len(staged)} native multiplayer menu asset file(s)")
+    return staged
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-only", action="store_true", help="Leave the installed pak untouched")
@@ -1003,20 +1023,40 @@ def main() -> None:
     dst_door = OUT_ROOT / REL_DOOR
     dst_car = OUT_ROOT / REL_CAR
     dst_char = OUT_ROOT / REL_CHAR
+    dst_bldg_single = OUT_ROOT / building_door_patch.REL_DOOR_SINGLE
+    dst_bldg_double = OUT_ROOT / building_door_patch.REL_DOOR_DOUBLE
 
+    building_door_patch.ensure_stock_door_assets()
     door_patch.patch_door_asset(SRC_DIR / REL_DOOR, dst_door)
     patch_player_car(SRC_DIR / REL_CAR, dst_car)
     patch_main_character(SRC_DIR / REL_CHAR, dst_char)
+    building_door_patch.patch_door_single(
+        building_door_patch.EXTRACTED_DOORS_DIR / building_door_patch.REL_DOOR_SINGLE,
+        dst_bldg_single,
+        splice_export_uexp,
+    )
+    building_door_patch.patch_door_double(
+        building_door_patch.EXTRACTED_DOORS_DIR / building_door_patch.REL_DOOR_DOUBLE,
+        dst_bldg_double,
+        splice_export_uexp,
+    )
     stage_navigator_models(OUT_ROOT)
     cabin.animations(OUT_ROOT, door_patch.MODS_DIR.parent)
+    menu_files = stage_menu_widgets(OUT_ROOT)
 
     verify_all(dst_door, dst_car, dst_char)
+    building_door_patch.verify_doors(dst_bldg_single, dst_bldg_double)
     # Do not silently include unrelated files from another local test.
-    expected = {p.with_suffix(ext) for p in (REL_DOOR, REL_CAR, REL_CHAR) for ext in (".uasset", ".uexp")}
+    expected = {
+        p.with_suffix(ext)
+        for p in (REL_DOOR, REL_CAR, REL_CHAR, building_door_patch.REL_DOOR_SINGLE, building_door_patch.REL_DOOR_DOUBLE)
+        for ext in (".uasset", ".uexp")
+    }
     for model in (*MODEL_SPECS, "SM_CarPart_Internal_DoctorGobbler_01"):
         src, = MODEL_SRC_DIR.rglob(model + ".uexp")
         expected.update(src.relative_to(MODEL_SRC_DIR).with_suffix(ext) for ext in (".uasset", ".uexp"))
     expected.update(cabin.animation_paths())
+    expected.update(menu_files)
     actual = {p.relative_to(OUT_ROOT) for p in OUT_ROOT.rglob("*") if p.is_file()}
     if expected != actual:
         raise ValueError(f"Unexpected or missing staged files: {expected ^ actual}")

@@ -165,15 +165,13 @@ end
 local ALLOW = { "BP_Destruct_", "BP_Door_", "BP_Prop_", "BP_Poster_", "BP_Decal_", "BP_TpoleTool_", "BP_RoadObstruct_", "BP_BuildingFrame_", "BP_Building_", "BP_Spawn_Anchor_",
     -- Road obstructions & spawned nature/structures (fallen trees, saplings, electric fences, water/mud volumes, road endings)
     "BP_Tree_Multi", "BP_IF_", "BP_ElectricFence_Dynamic", "BP_WheelVolume_Water", "BP_Layout_BioluminescencePatch", "BP_RoadEnding_",
-    -- Ida's trailer: the guest had none (playtest 2026-10-31). shortcut: the copy rolls its own stock and the guest trades from its
-    -- own backpack; share the stock if players ask for it
+    -- Zone fuel barrels (fuel level synced both ways via fl= and g.vis.barrel)
+    "BP_Spawn_GasBarrel",
+    -- Ida's trailer (shared stock via g.vis.trader + ShopClosed)
     "BP_ZoneTrader",
-    -- grab clusters the host's spawn pass makes (Salamander nest eggs, coal, grav, biolum): the guest runs no spawn pass and had no
-    -- eggs at the mid zone junction (friend session 2026-11-08). shortcut: harvests are not mirrored (each side can take a cluster
-    -- once, a copy starts full); send the cluster count if the double take matters
+    -- Grab clusters (Salamander nest eggs, coal, grav, biolum — harvest count synced both ways via gm= and g.vis.grab)
     "BP_Spawn_Resource_Grab_Multi_",
-    -- door keypads and hand-dryer locks (the red light by a locked door): without a copy the guest had nothing to press and its E on the
-    -- locked door went to the host's door, which stayed locked (friend session 2026-11-01, "red doors do not open for the guest")
+    -- Door keypads & hand-dryer locks (unlocked green light synced via lk=1)
     "BP_ExternalDoorLock_" }
 local function allowed(cn)
     for _, p in ipairs(ALLOW) do
@@ -207,8 +205,29 @@ local function state(o)
     if ok and type(v) == "number" then t[#t + 1] = string.format("ot=%.0f", v) end
     ok, v = pcall(function() return o.IsBroken end)
     if ok and v then t[#t + 1] = "br=1" end
-    ok, v = pcall(function() return o.SuccessfullyGrabbed end) -- an ARC anchor structure someone pulled: the other side's copy goes
+    ok, v = pcall(function() return o.SuccessfullyGrabbed end) -- an ARC anchor or grab cluster someone pulled
     if ok and v == true then t[#t + 1] = "tk=1" end
+    -- BP_Spawn_Resource_Grab_Multi_*: count of already-looted sub-meshes so clusters cannot be double-harvested
+    ok, v = pcall(function() return o.DataBlock_LootedMeshes and o.DataBlock_LootedMeshes:GetArrayNum() or nil end)
+    if ok and type(v) == "number" and v > 0 then t[#t + 1] = "gm=" .. v end
+    -- BP_Spawn_GasBarrel: current fuel level
+    ok, v = pcall(function()
+        local fc = o.BP_FuelableComponent
+        if not live(fc) then return nil end
+        local a, b, c, d, e, f, g = {}, {}, {}, {}, {}, {}, {}
+        fc:GetFuelStatus(a, b, c, d, e, f, g)
+        return a.Fuel
+    end)
+    if ok and type(v) == "number" then t[#t + 1] = string.format("fl=%.1f", v) end
+    -- BP_ExternalDoorLock_*: unlocked state (Highlight disabled -> green light on keypad!)
+    ok, v = pcall(function()
+        if not o:GetClass():GetFName():ToString():find("^BP_ExternalDoorLock_") then return nil end
+        return live(o.Highlight) and not o.Highlight:IsActive()
+    end)
+    if ok and v == true then t[#t + 1] = "lk=1" end
+    -- BP_ZoneTrader: shop closed flag
+    ok, v = pcall(function() return o.ShopClosed end)
+    if ok and v == true then t[#t + 1] = "sc=1" end
     return table.concat(t, ";")
 end
 local NONE = FName("None")
@@ -467,6 +486,16 @@ end)
 
 local mine, todo, specs, guestMap = {}, {}, {}, nil -- guest: host actor key -> our copy; lines to apply; the line each copy was made from
 local dict, gone = {}, {} -- guest: id -> path (the host's "M" lines); keys the host removed
+-- Helpers exposed to doors.lua for O(1) zone door copy lookup
+function M.findCopy(key) return mine[key] end
+function M.copyKey(a)
+    if not live(a) then return nil end
+    local addr = a:GetAddress()
+    for name, copy in pairs(mine) do
+        if live(copy) and copy:GetAddress() == addr then return name end
+    end
+    return nil
+end
 
 local function dropAll()
     for _, a in pairs(mine) do if live(a) then pcall(function() a:K2_DestroyActor() end) end end -- a copy the game freed at the load reads as valid but has no methods (soak 2026-11-20)
@@ -597,6 +626,43 @@ local function applyState(a, st)
         if not (ok and taken) then pcall(function() a:K2_DestroyActor() end) end
         return
     end
+    -- Grab cluster harvest progress (BP_Spawn_Resource_Grab_Multi_*)
+    local gm = tonumber(st:match("gm=(%d+)"))
+    if gm and gm > 0 then
+        pcall(function()
+            local cur = a.DataBlock_LootedMeshes and a.DataBlock_LootedMeshes:GetArrayNum() or 0
+            while cur < gm do
+                local out = {}
+                a:assignActiveCluster(out)
+                cur = cur + 1
+            end
+        end)
+    end
+    -- Fuel barrel fuel level (BP_Spawn_GasBarrel)
+    local fl = tonumber(st:match("fl=([%d%.]+)"))
+    if fl then
+        pcall(function()
+            local fc = a.BP_FuelableComponent
+            if not live(fc) then return end
+            local r1, r2, r3, r4, r5, r6, r7 = {}, {}, {}, {}, {}, {}, {}
+            fc:GetFuelStatus(r1, r2, r3, r4, r5, r6, r7)
+            if type(r1.Fuel) ~= "number" or math.abs(r1.Fuel - fl) > 0.2 then
+                fc["Set Fuel"](fc, fl)
+                if fl <= 0.05 then pcall(function() a:DoFuelEmpty() end) end
+            end
+        end)
+    end
+    -- Keypad / hand-dryer lock unlocked state (green light!)
+    if st:find("lk=1", 1, true) then
+        pcall(function()
+            if live(a.Highlight) then a.Highlight:SetActive(false, false) end
+            if live(a.matKey) then a.matKey:SetScalarParameterValue(FName("animCorrect"), 1.0) end
+        end)
+    end
+    -- ZoneTrader closed state
+    if st:find("sc=1", 1, true) then
+        pcall(function() a.ShopClosed = true end)
+    end
     if st:find("br=1", 1, true) then
         fromHostBreak = true
         pcall(function() -- crates and fences are "complex", cones and signs "simple" destructibles; both take the break impulse
@@ -606,7 +672,14 @@ local function applyState(a, st)
         fromHostBreak = false
     end
     local s, o = tonumber(st:match("st=(%d+)")), tonumber(st:match("ot=(%-?%d+)"))
-    if s or o then pcall(applyDoor, a, s, o, false) end -- 0 closed, 1 and 2 open (either way), 3 and up shut
+    if s or o then
+        local dm = package.loaded.doors
+        if dm and dm.applyBuildingDoor then
+            pcall(dm.applyBuildingDoor, a, s, o and tostring(o) or "")
+        else
+            pcall(applyDoor, a, s, o, false)
+        end
+    end
 end
 
 -- Guest -> Host destructible break sync: when the guest (or car driven by the guest) smashes a fence, barricade,
@@ -638,7 +711,116 @@ local function hookDestructBreaks()
             end)
         end
     end
+    -- Guest -> Host grab cluster harvest sync (BP_Spawn_Resource_Grab_Multi_Base)
+    local grabPath = "/Game/Gameplay/Resources/BP_Spawn_Resource_Grab_Multi_Base.BP_Spawn_Resource_Grab_Multi_Base_C:OnItemPicked__DelegateSignature"
+    if not brkHooked[grabPath] then
+        brkHooked[grabPath] = pcall(RegisterHook, grabPath, function(self)
+            if not (M.enabled and safety.guest()) then return end
+            local a = self:get()
+            if not live(a) then return end
+            local addr = a:GetAddress()
+            for name, copy in pairs(mine) do
+                if live(copy) and copy:GetAddress() == addr then
+                    common.defer(200, function()
+                        if not live(a) then return end
+                        local n = 0
+                        pcall(function() n = a.DataBlock_LootedMeshes and a.DataBlock_LootedMeshes:GetArrayNum() or 0 end)
+                        local done = false
+                        pcall(function() done = a.SuccessfullyGrabbed == true end)
+                        net.toHost("g.vis.grab", string.format("%s|%d|%d", name, n, done and 1 or 0))
+                    end)
+                    return
+                end
+            end
+        end)
+    end
 end
+net.on("g.vis.grab", function(_, data)
+    if not M.enabled or safety.guest() then return end
+    local name, cntStr, doneStr = data:match("^([^|]+)|(%d+)|([01])$")
+    local wantN = tonumber(cntStr) or 0
+    local wantDone = doneStr == "1"
+    if not name then return end
+    for _, a in ipairs(FindAllOf("BP_Spawn_Resource_Grab_Multi_Base_C") or {}) do
+        if live(a) and a:GetFName():ToString() == name then
+            pcall(function()
+                if wantDone then
+                    a.SuccessfullyGrabbed = true
+                    a:K2_DestroyActor()
+                else
+                    local cur = a.DataBlock_LootedMeshes and a.DataBlock_LootedMeshes:GetArrayNum() or 0
+                    while cur < wantN do
+                        local out = {}
+                        a:assignActiveCluster(out)
+                        cur = cur + 1
+                    end
+                end
+            end)
+            return
+        end
+    end
+end)
+-- Guest -> Host gas barrel siphon sync: mirror fuel level changes back to host's barrel
+net.on("g.vis.barrel", function(_, data)
+    if not M.enabled or safety.guest() then return end
+    local name, flStr = data:match("^([^|]+)|([%d%.]+)$")
+    local fl = tonumber(flStr)
+    if not (name and fl) then return end
+    for _, a in ipairs(FindAllOf("BP_Spawn_GasBarrel_C") or {}) do
+        if live(a) and a:GetFName():ToString() == name and live(a.BP_FuelableComponent) then
+            pcall(function()
+                a.BP_FuelableComponent["Set Fuel"](a.BP_FuelableComponent, fl)
+                if fl <= 0.05 then pcall(function() a:DoFuelEmpty() end) end
+            end)
+            return
+        end
+    end
+end)
+-- Shared Zone Trader (Ida) stock sync: host broadcasts SaleContainer layout, guest mirrors it (and purchases sync back!)
+local lastTraderSig, guestTraderSig = nil, nil
+local function syncTraderHost()
+    local ids = package.loaded.ids
+    if not ids then return end
+    for _, t in ipairs(FindAllOf("BP_ZoneTrader_C") or {}) do
+        if live(t) and live(t.SaleContainer) then
+            local body = ids.layout(t.SaleContainer, true)
+            if body and body ~= lastTraderSig then
+                lastTraderSig = body
+                net.toGuests("g.vis.trader", t:GetFName():ToString() .. "\n" .. body)
+            end
+            return
+        end
+    end
+end
+net.on("g.vis.trader", function(pc, data)
+    if not M.enabled then return end
+    local ids = package.loaded.ids
+    if not ids then return end
+    local name, body = data:match("^([^\n]+)\n(.*)$")
+    if not (name and body) then return end
+    if safety.guest() then
+        local a = mine[name]
+        if live(a) and live(a.SaleContainer) then
+            if ids.layout(a.SaleContainer) ~= body then
+                pcall(ids.applyLayout, a.SaleContainer, body)
+                guestTraderSig = body
+                log("PT|visual synced Ida trader stock from host")
+            end
+        end
+    else
+        for _, t in ipairs(FindAllOf("BP_ZoneTrader_C") or {}) do
+            if live(t) and t:GetFName():ToString() == name and live(t.SaleContainer) then
+                if ids.layout(t.SaleContainer) ~= body then
+                    pcall(ids.applyLayout, t.SaleContainer, body)
+                    lastTraderSig = body
+                    log("PT|visual applied guest purchase to Ida trader stock")
+                end
+                return
+            end
+        end
+    end
+end)
+RegisterLoadMapPreHook(function() lastTraderSig, guestTraderSig = nil, nil end)
 net.on("g.vis.brk", function(_, key)
     if not M.enabled or safety.guest() or not key or key == "" then return end
     local placed = key:sub(1, 2) == "P:"
@@ -765,6 +947,8 @@ local function hookDoor(cls, event, msg)
     end
 end
 local function hookPlacedDoors()
+    -- doors.lua owns real-time building door hooks (Single, Double, Sliding) for both zone copies and map-placed doors.
+    if package.loaded.doors then return end
     for _, c in ipairs({ "BP_Door_Single_C", "BP_Door_Sliding_Single_C" }) do
         for _, d in ipairs(FindAllOf(c) or {}) do
             if live(d) then
@@ -940,18 +1124,19 @@ local function make(f)
         applyState(a, f[8] or "")
     end
     local door = f[1] == "B" and asset:find("/BP_Door_", 1, true) ~= nil
-    if door then hookDoor(cls, INTERACT, "g.vis.door"); hookDoor(cls, UNLOCK, "g.vis.unlock") end
+    if door and not package.loaded.doors then hookDoor(cls, INTERACT, "g.vis.door"); hookDoor(cls, UNLOCK, "g.vis.unlock") end
     local lock = f[1] == "B" and asset:find("/BP_ExternalDoorLock_", 1, true) ~= nil and M.mutate ~= "nokeypad"
     if lock then -- the guest's press goes to the host's lock (which of its four highlight events is the press is not known: all of them)
         for i = 0, 3 do hookDoor(cls, "BndEvt__Highlight_K2Node_ComponentBoundEvent_" .. i .. "_OnHighlightInteract__DelegateSignature", "g.vis.keypad") end
         door = true -- keeps the interact trace
     end
+    local interactable = door or (f[1] == "B" and (asset:find("/BP_Spawn_GasBarrel", 1, true) ~= nil or asset:find("/BP_ZoneTrader", 1, true) ~= nil or asset:find("/BP_Spawn_Resource_Grab_Multi_", 1, true) ~= nil))
     -- copies block pawns and the car but not the interaction/camera traces: a guest's interact, pickup and aim trace must not hit a copy
-    -- (playpath, lootsync2 failed with the copies blocking them). Doors keep the interact trace: the guest's E on one goes to the host.
+    -- (playpath, lootsync2 failed with the copies blocking them). Doors, barrels, trader & grab clusters keep the interact trace.
     pcall(function()
         for _, c in ipairs(a:K2_GetComponentsByClass(StaticFindObject("/Script/Engine.PrimitiveComponent"))) do
             local p = c:get()
-            if not door then p:SetCollisionResponseToChannel(0, 0) end -- ECC_Visibility
+            if not interactable then p:SetCollisionResponseToChannel(0, 0) end -- ECC_Visibility
             p:SetCollisionResponseToChannel(1, 0) -- ECC_Camera
         end
     end)
@@ -1053,6 +1238,7 @@ local function hostTick()
     if not M.ready then return end
     hookPaint()
     if beat % 20 == 7 then try("zone", syncZoneStructure, false) end
+    if beat % 12 == 9 then try("trader", syncTraderHost) end
     if beat % 40 == 5 then try("anchorhook", hookAnchors) end -- the host's own pulls go to the guest at once
     if beat % 8 == 1 then
         local s = table.concat(levelPackages(), "\n")
@@ -1107,7 +1293,35 @@ local function guestTick()
     if (baselineReceived and #todo == 0) or os.clock() - mapSince > 30 then net.baselineComplete("visual") end
     if beat % 40 == 3 then try("doorhooks", hookPlacedDoors) end -- map-placed doors (garage)
     if beat % 40 == 5 then try("anchorhook", hookAnchors) end -- ARC anchor structures (zones)
-    if beat % 40 == 7 then try("brkhook", hookDestructBreaks) end -- guest -> host destructible breaks
+    if beat % 40 == 7 then try("brkhook", hookDestructBreaks) end -- guest -> host destructible breaks & grab clusters
+    -- Poll guest gas barrel fuel & Ida trader stock changes back to host
+    if beat % 8 == 4 then
+        pcall(function()
+            local ids = package.loaded.ids
+            for name, a in pairs(mine) do
+                if live(a) then
+                    local cn = a:GetClass():GetFName():ToString()
+                    if cn == "BP_Spawn_GasBarrel_C" and live(a.BP_FuelableComponent) then
+                        local r1, r2, r3, r4, r5, r6, r7 = {}, {}, {}, {}, {}, {}, {}
+                        a.BP_FuelableComponent:GetFuelStatus(r1, r2, r3, r4, r5, r6, r7)
+                        local fl = r1.Fuel
+                        local sp = specs[name]
+                        local oldFl = sp and tonumber(sp:match("fl=([%d%.]+)"))
+                        if type(fl) == "number" and oldFl and fl < oldFl - 0.3 then
+                            specs[name] = sp:gsub("fl=[%d%.]+", string.format("fl=%.1f", fl))
+                            net.toHost("g.vis.barrel", string.format("%s|%.1f", name, fl))
+                        end
+                    elseif cn == "BP_ZoneTrader_C" and ids and live(a.SaleContainer) and guestTraderSig then
+                        local cur = ids.layout(a.SaleContainer)
+                        if cur and cur ~= guestTraderSig then
+                            guestTraderSig = cur
+                            net.toHost("g.vis.trader", name .. "\n" .. cur)
+                        end
+                    end
+                end
+            end
+        end)
+    end
     for name, a in pairs(mine) do if not live(a) then mine[name], specs[name] = nil, nil end end
     if beat % 20 == 0 then
         local n = 0

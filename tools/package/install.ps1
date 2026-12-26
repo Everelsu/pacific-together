@@ -35,7 +35,8 @@ Write-Host "Game: $GameDir"
 $modNames = @('PacificTogether', 'PacificTogetherNative')
 $modDir = Join-Path $bin 'ue4ss\Mods'
 $modsDir = Join-Path $GameDir 'PenDriverPro\Content\Paks\~mods'
-$pakNames = @('PT_Coop_P.pak', 'PT_Multiplayer_P.pak')
+$pakNames = @('PT_Coop_P.pak')
+$legacyPakNames = @('PT_Multiplayer_P.pak')
 $movies = Join-Path $GameDir "PenDriverPro\Content\Movies"
 $skipped = Join-Path $movies "PacificTogether-skipped"
 
@@ -67,7 +68,7 @@ foreach ($mod in $modNames) {
     Assert-GamePath $path
     Assert-PlainTree $path
 }
-foreach ($pak in $pakNames) { Assert-GamePath (Join-Path $modsDir $pak) }
+foreach ($pak in ($pakNames + $legacyPakNames)) { Assert-GamePath (Join-Path $modsDir $pak) }
 
 if ($Uninstall) {
     # Older installers moved the intro movies. Restore missing originals without replacing existing files.
@@ -83,7 +84,7 @@ if ($Uninstall) {
         $path = Join-Path $modDir $mod
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
-    foreach ($pak in $pakNames) {
+    foreach ($pak in ($pakNames + $legacyPakNames)) {
         $path = Join-Path $modsDir $pak
         if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
     }
@@ -122,6 +123,12 @@ if (!(Test-Path -LiteralPath $runtime)) {
     Copy-Item -LiteralPath (Join-Path $source 'ue4ss\UE4SS.dll') -Destination $runtime
 }
 New-Item -ItemType Directory -Force -Path $modDir | Out-Null
+# Cleanly replace Scripts/ so stale flat .lua files from older versions cannot shadow the organized subfolders,
+# while preserving user files (nickname.txt, player_id.txt) in Mods\PacificTogether\.
+$oldScripts = Join-Path $modDir 'PacificTogether\Scripts'
+if (Test-Path -LiteralPath $oldScripts -PathType Container) {
+    Remove-Item -LiteralPath $oldScripts -Recurse -Force
+}
 foreach ($mod in $modNames) {
     Copy-Item -LiteralPath (Join-Path $source "ue4ss\Mods\$mod") -Destination $modDir -Recurse -Force
 }
@@ -129,10 +136,18 @@ foreach ($mod in $modNames) {
 $legacyDll = Join-Path $modDir 'PacificTogether\dlls\main.dll'
 if (Test-Path -LiteralPath $legacyDll -PathType Leaf) { Remove-Item -LiteralPath $legacyDll -Force }
 New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
+# Remove legacy split paks now merged into PT_Coop_P.pak so they never conflict.
+foreach ($oldPak in $legacyPakNames) {
+    $oldPath = Join-Path $modsDir $oldPak
+    if (Test-Path -LiteralPath $oldPath -PathType Leaf) {
+        Remove-Item -LiteralPath $oldPath -Force
+        Write-Host "Removed legacy $oldPak (now merged into PT_Coop_P.pak)."
+    }
+}
 foreach ($pak in $pakNames) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "paks\$pak") -Destination (Join-Path $modsDir $pak) -Force
 }
-Write-Host "Installed the vehicle and multiplayer menu paks into ~mods."
+Write-Host "Installed unified PT_Coop_P.pak into ~mods."
 $joinFile = Join-Path $bin "ue4ss\Mods\PacificTogether\join.txt"
 if ($Join) {
     [IO.File]::WriteAllText($joinFile, $Join)

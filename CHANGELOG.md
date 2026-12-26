@@ -7,29 +7,43 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ### Added
 
-- Open Multiplayer below Play. Host through the standard save picker with a 2–4 player limit and LAN or Steam visibility settings.
-- Join by IPv4 address or pick a discovered local lobby. The multiplayer screen also sets your nickname.
-- Ship the multiplayer entry and lobby as cooked Unreal widgets in `PT_Multiplayer_P.pak`.
+- **Unified single-pak distribution (`PT_Coop_P.pak`):**
+  - Merged native car/seating/character patches, cooked native multiplayer menu widgets (`WBP_*`), and native world door bytecode patches (`BP_Door_Single`, `BP_Door_Double`) into a single `PT_Coop_P.pak`.
+  - Open **Multiplayer** directly below **Play** on the main menu: host through the native save picker (2–4 players, LAN or Steam), or join via IPv4 / local lobby discovery and set your nickname.
+- **Native Doors v3 (`world/doors.lua`, `stations/garage.lua`, `PT_Coop_P.pak`):**
+  - Bytecode-level directional door opening (`CalcPlayerDotProduct` override) so single and double doors swing away from whichever player opens them.
+  - Full lock-state, highlight, and `ActionText` sync on `BP_Door_Single` and `BP_Door_Double`, plus 60 Hz garage roll-up door and wall button (`BP_BackDoorButton_01`) synchronization.
+- **Containers, Universal Locks & Garage Stations v3 (`inventory/containers.lua`, `stations/stations_fx.lua`, `inventory/loot.lua`):**
+  - Multi-hit lock prying/cutting/smashing (`BP_LockedComponent:WorkLock`) and container open/empty visual state sync.
+  - Full Garage Station v3 sync: Battery Charger (`MID_ChargeBar`, sparks, lever pull), Matter Regenerator (`BP_Garage_PartIncubator_01` bidirectional container `PartsLocker.Incubator.1`, door, green god-rays, `RECORDING` light, and piano kicks), Matter Deconstructor (`BP_Garage_PartShredder` rate-matched visual dissolve and clean beam/particle/audio shutdown), real stretching-hose Gas Pump nozzles (`BP_Garage_GasPump` and `BP_Resource_GasPumpBase`) tracked on `hand_r` at 60 Hz, plus Car Repairer, Lucky Junk Heap, Auto-Store Vacuum, In/Out Box, and Transfer Tube.
+- **Native Tool Mirrors & Built-in Animations (`player/hands.lua`):**
+  - Spawn real native `BP_Tool_Target_*_C` mirror actors on partners for animated tools (Scrapper T1/T2, Vacuum T1/T2, Impact Hammer T1/T2, Blowtorch T1/T2a) and drive their own built-in animations, timelines, Niagara VFX, and `AkComponent` audio (`SetStopWhenOwnerDestroyed(true)`).
+- **Weather, Storm, Lights & Anomalies v3 (`world/world.lua`, `world/world_lights.lua`, `anomalies/anommove.lua`, `anomalies/smhost.lua`):**
+  - Weather preset sync with `LoadAsset`, 60 Hz storm wall interpolation, garage light switch (`BP_Garage_LightSwitch`) and guest Time-of-Day pause, plus 30 Hz binary UDP anomaly motion (`PTNative_EntityMotionStage`) with 60 Hz C++ interpolation.
+
+### Changed
+
+- The multiplayer screen now uses the save menu’s newspaper layout, numbered LAN rows and original sidebar artwork. Joining by IP, editing your name and hosting are grouped in the middle column. Hosts can name their LAN lobby. F1–F6 trigger the actions shown next to each key, and Esc returns to the main menu.
+
+- **Organized Lua module layout (`mod/PacificTogether/Scripts/`):**
+  - Reorganized all 73 feature modules into 8 domain folders (`core/`, `vehicle/`, `player/`, `inventory/`, `stations/`, `world/`, `anomalies/`, `ui/`) loaded transparently via `main.lua` (`package.path`).
+  - Removed dead legacy modules (`hudmap.lua`, `wheelmotion.lua`) and runtime clutter from the repository.
+- **Installer & packaging overhaul (`tools/package/`):**
+  - `install.ps1` now installs a single `PT_Coop_P.pak`, automatically removes the legacy `PT_Multiplayer_P.pak`, and cleanly replaces `Mods\PacificTogether\Scripts` on upgrade (preventing stale flat `.lua` files while preserving `nickname.txt` and `player_id.txt`).
+  - Updated `package.ps1`, `package-full.ps1`, and `package-nexus.ps1` for the unified `.pak` and new `Scripts/core/common.lua` path.
 
 ### Fixed
 
-- Replace the launcher with a game-folder installer and uninstaller. Uninstall preserves saves, shared UE4SS files and other mods.
-- Search all active IPv4 broadcast interfaces for local games, including when a VPN is the default route.
-
-- Sanitize repeated guest handshakes before the game writes the display name. Repair stale guest camera and movement state after spawning into a zone.
-- Mirror visible quest markers on the garage map when the host board has rendered them.
-- Copy checkpoint lamp colors from the host without triggering a level transition.
-- Restore solid doors and hood and let nearby players push hinged doors on the host without pushing the whole chassis.
-
-- Car simulation stays on the host by default. Seated guests can drive while the host occupies the passenger seat, and delayed gearbox snapshots no longer undo a shift.
-- Passengers retain their seat through pose corrections. Remote seated bodies use the whole cabin transform, including pitch and roll.
-- Recheck the guest handshake if its pawn has not arrived after a map change. Restore the host's driver seat after a garage return.
-- Refresh the garage route planner when a guest opens it, retry early snapshots, and sync scanner charges from the host.
-- Mirror the garage first-aid cabinet animation between players while treatment stays with the player using it.
-- Use the actual plant impact when available. Replay one break per instance on join and discard pending breaks from the previous map.
-- Refresh stopped wheel meshes as soon as the incoming wheel pose changes.
-- Suppress false fall impacts while a guest walks on the stationary shared car.
-- Keep audio interpolation separate from vehicle control. Spread zone hazard checks across frames.
+- **Tools & character polish:**
+  - Eliminated orphaned looping Niagara clouds and stuck looping audio (`NS_Vacuum_Suck`, `NS_ItemHarvester_Scrapper_Muzzle`, `sfx_tool_vacuum_lp`, `sfx_tool_scrapper_padlock_chain_lp`) by replacing fire-and-forget spawns with owned native tool components.
+  - Isolated Host's `BP_MainCharacterManager` sprint/velocity state so a sprinting Guest no longer shakes the Host's held item.
+  - Fixed duplicate 4-arm/4-leg survivor meshes (`core/session.lua`).
+- **Matter Regenerator & Matter Deconstructor:**
+  - Fixed wrong `BFL_ItemPropertyUtilityFns` path in `loot.lua` and `stations_fx.lua` (now uses `ids.bfl()`), restoring bidirectional Matter Regenerator inventory sync.
+  - Fixed Matter Deconstructor dissolve speed mismatch and stuck blue beams/particles/grinding sound on Guest after `SmashedProducts:Empty()`.
+- **Vehicle, transitions, map & stability:**
+  - Car simulation stays on the host by default while seated guests can drive smoothly; fixed cabin interaction debouncing (dome light, gear shifter hold-to-shift, ignition), guest map markers and arrow direction, host-authoritative difficulty settings, smooth passenger boarding camera, and guest camera/movement recovery after zone transitions.
+  - Search all active IPv4 broadcast interfaces for local games (including behind VPNs), sanitize repeated guest handshakes, mirror garage quest markers and checkpoint lamp colors, and suppress false fall impacts while walking on the stationary car.
 
 ## [0.9.7-dev-c077e32] - 2026-12-24
 

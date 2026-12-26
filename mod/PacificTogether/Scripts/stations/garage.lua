@@ -21,51 +21,128 @@ local SW = {
     { "GSS_Garage_FrontDoorOpened", "LegSelectedAndEmbark", "BP_Director_GSS_GarageFrontDoor_C" },
     { "GSS_Garage_RearDoorOpened", "ButtonToggle" },
     { "GSS_Garage_ExitGateOpened", "GarageFrontDoor", "BP_Director_GSS_GarageExitGate_C" },
+    { "GSS_Garage_DoorToLobbyEnabled", "GarageDoorToLobby" },
 }
 local function asset(n) return StaticFindObject("/Game/Systems/GlobalStateSwitches/" .. n .. "." .. n) end
 local function gi() local g = FindFirstOf("DrivingGameInstance"); return live(g) and g or nil end
 
 local function netted() local m = common.netMode(); return m == "listen" or m == "client" end
 
--- MoveDoorPosition is the call the state machine makes every tick; here it runs over MoveDuration seconds.
--- shortcut: no obstruction check (the machine reverses a rear door that hits something); add one if players get crushed.
+-- 60 Hz native-grade garage roll-up doors:
+--   Host drives Front/Rear doors with native CheckForObstructions() + ReversePauseDuration halt-and-reverse (matching
+--   BPSM_GarageDoor), native Wwise start/stop sounds, and streams exact (pos, dir) at 30 Hz while moving (0 B/s idle).
+--   Guest smoothly tracks Host's exact (pos, dir) at 60 Hz with zero choppiness or drift.
 local lastDrive = os.clock()
-local moving = {} -- door address -> "Opening" or "Closing": the state machine's start/stop sound events (pro_garageDoor_start/stop) never ran either
+local moving = {}      -- door address -> "Opening" | "Closing"
+local pauseUntil = {}  -- host: door address -> os.clock() end of ReversePauseDuration halt
+local lastPosSentAt, lastPosMsg = 0, ""
+local remotePos = {}   -- guest: "F"|"R" -> { pos, dir, dur, rxAt }
 local function sound(d, what) if os.getenv("PT_MUTATE") ~= "nogaragedoorvisual" then pcall(function() d["On" .. what]() end) end end
 local doors, doorsAt = {}, -math.huge
 local quietUntil = 0 -- doors are torn down across a map load: reading them then returned garbage property types (suite 2026-10-22)
-RegisterLoadMapPreHook(function() quietUntil, doors, doorsAt, moving = math.huge, {}, -math.huge, {} end)
-RegisterLoadMapPostHook(function() quietUntil = os.clock() + 3 end)
+RegisterLoadMapPreHook(function() quietUntil, doors, doorsAt, moving, pauseUntil, remotePos, lastPosMsg = math.huge, {}, -math.huge, {}, {}, {}, "" end)
+RegisterLoadMapPostHook(function() quietUntil = os.clock() + 2.5 end)
+
+net.on("g.garage.pos", function(_, data)
+    if not safety.guest() then return end
+    local fp, fd, rp, rd = data:match("^([%d%.%-]+)|([%d%-]+)|([%d%.%-]+)|([%d%-]+)$")
+    if not fp then return end
+    local now = os.clock()
+    remotePos.F = { pos = tonumber(fp) or 0, dir = tonumber(fd) or 0, rxAt = now }
+    remotePos.R = { pos = tonumber(rp) or 0, dir = tonumber(rd) or 0, rxAt = now }
+end)
+
+local function setMovingSound(d, key, wantDir)
+    if moving[key] ~= wantDir then
+        if moving[key] then sound(d, moving[key] .. "End") end
+        moving[key] = wantDir
+        if wantDir then sound(d, wantDir .. "Start") end
+    end
+end
+
 local function driveDoors()
     local now = os.clock()
-    local dt = math.min(now - lastDrive, 0.25)
+    local dt = math.min(now - lastDrive, 0.1)
     lastDrive = now
     if now < quietUntil then return end
     local g = gi()
     if not g then return end
-    -- the doors are placed in the map: the list is read again every 2 s, not every 50 ms
     if now - doorsAt > 2 then doors, doorsAt = FindAllOf("BP_GarageDoor_C") or {}, now end
+    local mode = common.netMode()
+    local fPos, fDir, rPos, rDir = -1, 0, -1, 0
+    local anyMoving = false
+
     for _, d in ipairs(doors) do
         if live(d) and not d:GetFullName():find("/Engine/Transient", 1, true) then
-            local a = asset(d.IsFrontGarageDoor and SW[1][1] or SW[2][1])
-            if a:IsValid() then
-                local target = g:GetGlobalSwitch(a) and 1 or 0
-                local pos = d.CurrentDoorPosition
-                local key = d:GetAddress()
-                if type(pos) == "number" and math.abs(target - pos) > 0.001 then
-                    local dir = target > pos and "Opening" or "Closing"
-                    if moving[key] ~= dir then
-                        if moving[key] then sound(d, moving[key] .. "End") end
-                        moving[key] = dir
-                        sound(d, dir .. "Start")
+            local isFront = d.IsFrontGarageDoor and true or false
+            local key = d:GetAddress()
+            local dur = math.max(d.MoveDuration or 3.0, 0.5)
+            local pos = d.CurrentDoorPosition
+            if type(pos) == "number" then
+                if mode == "client" and remotePos[isFront and "F" or "R"] then
+                    -- Guest: dead-reckon + softly converge to Host's exact 30 Hz stream at 60 FPS!
+                    local st = remotePos[isFront and "F" or "R"]
+                    local age = math.min(now - st.rxAt, 0.25)
+                    local pred = math.max(0, math.min(1, st.pos + (st.dir / dur) * age))
+                    local err = pred - pos
+                    if math.abs(err) > 0.0005 then
+                        local maxStep = (dt / dur) * 2.5 + math.abs(err) * math.min(1, dt * 14)
+                        local step = math.max(-maxStep, math.min(maxStep, err))
+                        d:SetDoorPosition(math.max(0, math.min(1, pos + step)))
                     end
-                    local step = math.min(dt / math.max(d.MoveDuration, 0.5), math.abs(target - pos))
-                    d:MoveDoorPosition(target > pos and step or -step)
-                elseif moving[key] then
-                    sound(d, moving[key] .. "End")
-                    moving[key] = nil
+                    local sdir = st.dir > 0 and "Opening" or (st.dir < 0 and "Closing" or nil)
+                    setMovingSound(d, key, sdir)
+                else
+                    local swName = isFront and SW[1][1] or SW[2][1]
+                    local a = asset(swName)
+                    if a:IsValid() then
+                        local target = g:GetGlobalSwitch(a) and 1 or 0
+                        local dirNum = 0
+                        if (pauseUntil[key] or 0) > now then
+                            -- Halting briefly before reversing (native ReversePauseDuration)
+                            setMovingSound(d, key, nil)
+                            anyMoving = true
+                        elseif math.abs(target - pos) > 0.001 then
+                            local closing = target < pos
+                            -- Host obstruction check on closing rear door (matches BPSM_GarageDoor)
+                            if mode == "listen" and closing and not isFront then
+                                local ob = {}
+                                local okOb = pcall(function() d:CheckForObstructions(ob) end)
+                                if okOb and ob["Has Obstruction"] then
+                                    local revPause = tonumber(d.ReversePauseDuration) or 0.4
+                                    pauseUntil[key] = now + revPause
+                                    setMovingSound(d, key, nil)
+                                    -- Flip rear door switch back to open so both Host & Guest reverse cleanly!
+                                    pcall(function() g:SetGlobalSwitch(a, FName(SW[2][2]), 1) end)
+                                    anyMoving = true
+                                    closing = nil
+                                end
+                            end
+                            if closing ~= nil then
+                                local dir = closing and "Closing" or "Opening"
+                                dirNum = closing and -1 or 1
+                                setMovingSound(d, key, dir)
+                                local step = math.min(dt / dur, math.abs(target - pos))
+                                d:MoveDoorPosition(closing and -step or step)
+                                pos = d.CurrentDoorPosition
+                                anyMoving = true
+                            end
+                        else
+                            setMovingSound(d, key, nil)
+                        end
+                        if isFront then fPos, fDir = pos, dirNum else rPos, rDir = pos, dirNum end
+                    end
                 end
             end
+        end
+    end
+
+    -- Host streams exact garage door positions at 30 Hz while moving (or immediately on state change)
+    if mode == "listen" and #net.guests() > 0 and (fPos >= 0 or rPos >= 0) then
+        local msg = string.format("%.3f|%d|%.3f|%d", math.max(0, fPos), fDir, math.max(0, rPos), rDir)
+        if msg ~= lastPosMsg and (not anyMoving or now - lastPosSentAt >= 0.033) then
+            lastPosMsg, lastPosSentAt = msg, now
+            net.toGuests("g.garage.pos", msg)
         end
     end
 end
@@ -180,7 +257,7 @@ local last, lastSent, lastUp, lastUpSent, lastUpCheck = nil, 0, nil, 0, 0
 local function hostTick()
     local s = readSwitches()
     if s and (s ~= last or os.clock() - lastSent > 3) then
-        last, lastSent = s, os.clock()
+        last, lastSent, lastPosMsg = s, os.clock(), ""
         net.toGuests("g.garage.sw", s)
     end
     if os.clock() - lastUpCheck < 6 then return end -- 71 spawners' installs read: every 2 s it was ~1 s a minute on a host
@@ -235,53 +312,63 @@ end
 
 RegisterLoadMapPostHook(function() done, tries, screenOn = {}, {}, nil end)
 
--- The guest presses the back-door button: its own press toggles its own switch, the host's copy of the button gets the same press
--- (the host's switch is the truth and comes back in g.garage.sw). Registered once the button's class is loaded (garage map).
-local hooked = false
+-- The guest presses the back-door button: its own press plays the button animation locally and sends g.garage.btn
+-- to the host, which presses its button and streams exact switch + 30 Hz door position back to all guests.
+local hooked, btnReplaying = false, false
 local function hookButton()
     if hooked or not live(FindFirstOf("BP_BackDoorButton_01_C")) then return end
     local ok = pcall(RegisterHook, "/Game/Gameplay/CarGarage/BP_BackDoorButton_01.BP_BackDoorButton_01_C:BndEvt__Highlight_K2Node_ComponentBoundEvent_0_OnHighlightInteract__DelegateSignature", function()
-        if M.enabled and safety.guest() then net.toHost("g.garage.btn", "") end
+        if not M.enabled or btnReplaying then return end
+        if safety.guest() then
+            net.toHost("g.garage.btn", "")
+        elseif common.netMode() == "listen" and #net.guests() > 0 then
+            net.toGuests("g.garage.btnfx", "")
+            common.defer(40, function()
+                local s = readSwitches()
+                if s then last, lastSent = s, os.clock(); net.toGuests("g.garage.sw", s) end
+            end)
+        end
     end)
     hooked = ok
 end
-net.on("g.garage.btn", function()
+net.on("g.garage.btn", function(pc)
     local b = FindFirstOf("BP_BackDoorButton_01_C")
     if M.enabled and live(b) then
-        b.Highlight:InteractPressed(nil)
-        b.Highlight:InteractReleased(nil)
+        btnReplaying = true
+        pcall(function()
+            b.Highlight:InteractPressed(nil)
+            b.Highlight:InteractReleased(nil)
+        end)
+        btnReplaying = false
+        for _, g in ipairs(net.guests()) do
+            if not pc or g:GetAddress() ~= pc:GetAddress() then pcall(net.toGuest, g, "g.garage.btnfx", "") end
+        end
+        common.defer(40, function()
+            local s = readSwitches()
+            if s then last, lastSent = s, os.clock(); net.toGuests("g.garage.sw", s) end
+        end)
+    end
+end)
+net.on("g.garage.btnfx", function()
+    if not (M.enabled and safety.guest()) then return end
+    local b = FindFirstOf("BP_BackDoorButton_01_C")
+    if live(b) and live(b.buttonAnim) then
+        pcall(function()
+            b.buttonAnim:SetPlayRate(1.0)
+            b.buttonAnim:PlayFromStart()
+        end)
     end
 end)
 
--- The battery charger's lever (either player): the same press runs on the other side too, lever, sparks and charge alike (hand test
--- 2026-11-01: the other player saw nothing, and a guest's pull charged nothing on the host). Its event does not read its arguments.
-local CHARGE = "BndEvt__Highlight_K2Node_ComponentBoundEvent_0_OnHighlightInteract__DelegateSignature"
-local chargeHooked, replaying = false, false
-local function hookCharger()
-    if chargeHooked or not live(FindFirstOf("BP_Garage_BatteryCharger_C")) then return end
-    chargeHooked = pcall(RegisterHook, "/Game/Gameplay/CarGarage/Stations/BatteryCharger/BP_Garage_BatteryCharger.BP_Garage_BatteryCharger_C:" .. CHARGE, function()
-        if replaying or not (M.enabled and safety.active()) then return end
-        net.send("g.garage.charge", "")
-        log("PT|garage charger pulled, sent")
-    end)
-end
-net.share("g.garage.charge", function() -- the host passes a guest's pull on to the other guests
-    local c = FindFirstOf("BP_Garage_BatteryCharger_C")
-    if not (M.enabled and safety.active() and live(c)) then return end
-    replaying = true
-    try("charger", function() c[CHARGE](c, c.Highlight, nil) end)
-    replaying = false
-    log("PT|garage charger pulled by the other player")
-end, true) -- an event: not replayed to a guest who joins later
+-- Battery charger lever + charge state + sparks are now owned by stations_fx.lua (full state + visual sync).
 
 LoopInGameThreadWithDelay(500, function()
     if not M.enabled or not netted() then last, want = nil, nil return end
     try("hook", hookButton)
-    try("hook", hookCharger)
     if safety.guest() then try("guest", guestTick) elseif safety.active() then try("host", hostTick) end
 end)
 
-LoopInGameThreadWithDelay(50, function()
+LoopInGameThreadWithDelay(16, function()
     if not M.enabled or not netted() then return end
     try("drive", driveDoors)
 end)

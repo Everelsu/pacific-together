@@ -18,15 +18,22 @@ if (-not $AllowDirty -and (git -C $Repo status --porcelain -- mod native)) {
     throw "mod/ or native/ has uncommitted changes; commit first or pass -AllowDirty"
 }
 
-$version = [regex]::Match((Get-Content "$mod\Scripts\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
+$version = [regex]::Match((Get-Content "$mod\Scripts\core\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
 $commit = git -C $Repo rev-parse --short HEAD
 $name = "PacificTogether-$version-$commit-nexus-vortex"
 $stage = Join-Path $Repo "dist\$name"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 
+$coopPak = Join-Path $Repo "local\pak_patch\PT_Coop_P.pak"
+if (-not (Test-Path -LiteralPath $coopPak -PathType Leaf)) {
+    & python "$Repo\tools\pak-patch\build_coop_pak.py" --build-only
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $coopPak -PathType Leaf)) {
+        throw "Failed to build unified PT_Coop_P.pak"
+    }
+}
 $modsRoot = New-Item -ItemType Directory -Force "$stage\PenDriverPro\Binaries\Win64\ue4ss\Mods"
 $paks = New-Item -ItemType Directory -Force "$stage\PenDriverPro\Content\Paks\~mods"
-Copy-Item "$Repo\local\pak_patch\PT_Coop_P.pak", "$Repo\local\menu-pak\PT_Multiplayer_P.pak" $paks
+Copy-Item $coopPak $paks -Force
 $dst = New-Item -ItemType Directory -Force "$modsRoot\PacificTogether"
 Copy-Item "$mod\enabled.txt", "$mod\Scripts" $dst -Recurse
 Copy-Item "$Repo\LICENSE" $dst
@@ -55,7 +62,10 @@ Install:
   - Vortex / Mod Manager: install this zip directly into the Pacific Drive game folder.
   - Manual: extract the 'PenDriverPro' folder into your Pacific Drive root folder
     (so 'ue4ss\Mods\PacificTogether' and 'ue4ss\Mods\PacificTogetherNative' land inside
-    'PenDriverPro\Binaries\Win64\ue4ss\Mods\').
+    'PenDriverPro\Binaries\Win64\ue4ss\Mods\' and 'PT_Coop_P.pak' lands in
+    'PenDriverPro\Content\Paks\~mods\').
+  - Upgrading from an older build: delete the old 'Mods\PacificTogether\Scripts' folder
+    and any legacy 'PT_Multiplayer_P.pak' in '~mods' before extracting.
 
 Note:
   This Nexus package intentionally excludes executables, batch/PowerShell scripts and

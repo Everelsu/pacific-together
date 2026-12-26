@@ -35,16 +35,19 @@ local function fullpath(o) return o:GetFullName():match("^%S+ (.+)$") end
 
 local SHRED = "/Game/Gameplay/CarGarage/Stations/PartShredder/BP_Garage_PartShredder.BP_Garage_PartShredder_C"
 local shredded, shredAt = {}, 0 -- guest: specs of what the local shredder took, sent once the run is over
+M.shredVisualOnly = false       -- guest: true while replaying host's visual shred animation (empty products, do not send back)
+M.shredSourcePC = nil           -- host: guest PC that initiated g.st.shred so we don't bounce visual shred back to them
 
 local function shredHook(self, inst)
     if not guest() then return end
+    local s = self:get()
+    -- the local products would be a second copy of what the host's shredder makes
+    pcall(function() s.SmashedProducts:Empty() end)
+    if M.shredVisualOnly then return end
     local i = inst:get()
     if not valid(i) then return end
     shredded[#shredded + 1] = ids.spec(i)
     shredAt = os.clock()
-    -- the local products would be a second copy of what the host's shredder makes
-    local s = self:get()
-    pcall(function() s.SmashedProducts:Empty() end)
 end
 
 local kick = false
@@ -70,6 +73,7 @@ net.on("g.st.shred", function(pc, data)
         log("PT|st shred: %d items sent back to the guest", #back)
     end
     kick = n > 0
+    if kick then M.shredSourcePC = pc end
     log("PT|st shred %d items put in the host's shredder", n)
     if n > 0 then ov.post(ov.nameOf(pc) .. " is using the part shredder", "good", "st.shred") end
 end)
@@ -97,6 +101,7 @@ local function hostShredder()
     if not s or s.IsShredding then return end
     kick = false
     s:OnTransactionEnd(s.BP_InventoryContainerComponent) -- what closing the shredder's container does
+    common.defer(8000, function() M.shredSourcePC = nil end)
 end
 
 -- Research ------------------------------------------------------------------------------------------------------------------

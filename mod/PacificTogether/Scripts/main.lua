@@ -1,9 +1,17 @@
+-- Add organized feature subfolders to Lua search path so every require("...") works cleanly without changing imports.
+do
+    local dir = (debug.getinfo(1, "S").source or ""):match("^@?(.*[/\\])") or ""
+    for _, sub in ipairs({ "core", "vehicle", "player", "inventory", "stations", "world", "anomalies", "ui" }) do
+        package.path = dir .. sub .. "/?.lua;" .. package.path
+    end
+end
+
 local UEHelpers = require("UEHelpers")
 local common = require("common")
 local log = common.log
 
 -- One file per feature, so parallel work does not collide; each module sets itself up when required.
-local FEATURES = { "blocklist", "foliage", "overlay", "steam", "session", "safety", "nametag", "health", "world", "difficulty", "anomalies", "anomalies2", "car", "car_sync", "carteleport", "quirks", "loot", "backpack", "guestact", "story", "progression", "garage", "junkheap", "desync", "guestparts", "carfeel", "radio", "guestswap", "anomalies3", "anomhit", "anomtail", "anommove", "smhost", "anomrest", "anomvis", "mapmark", "ping", "upgrades", "stations", "hands", "survivor", "gestures", "visual", "guestui", "radiation", "wheelflat", "pause", "transition", "cutscene", "ambient", "rescue", "coopmenu", "heal", "perf" }
+local FEATURES = { "blocklist", "foliage", "overlay", "steam", "session", "safety", "nametag", "health", "world", "world_lights", "difficulty", "anomalies", "anomalies2", "car", "car_sync", "doors", "containers", "carteleport", "quirks", "loot", "backpack", "guestact", "story", "progression", "garage", "junkheap", "desync", "guestparts", "carfeel", "radio", "guestswap", "anomalies3", "anomhit", "anomtail", "anommove", "smhost", "anomrest", "anomvis", "mapmark", "ping", "upgrades", "stations", "stations_fx", "hands", "survivor", "gestures", "visual", "guestui", "radiation", "wheelflat", "pause", "transition", "cutscene", "ambient", "rescue", "coopmenu", "heal", "perf" }
 
 -- Status lines are for the test runner only; players never set PT_STATUS, so the mod stays silent in single player.
 local STATUS_MS = tonumber(os.getenv("PT_STATUS") or "")

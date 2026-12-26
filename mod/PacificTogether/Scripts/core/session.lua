@@ -11,8 +11,11 @@ local MENU = "RB_MainMenu"
 -- the guest's hello only arrives once its first zone load ends: 20 s kicked slow loaders, who then sat frozen ~65 s until
 -- the rejoin (two games on one PC, 2026-10-22)
 local HELLO_WAIT_MS = 90000
--- X11: address resolution and the pending connection must both survive the host's map load.
-local CONNECT_TIMEOUT = 120
+-- X11: pending connection survives host map load, while our Lua auto-reconnect & cancel guard prevents infinite hangs.
+local CONNECT_TIMEOUT = 30
+local RETRY_INTERVAL = 8
+local MAX_CONNECT_WAIT = 35
+local MAX_TRAVEL_WAIT = 80
 local function connectTimeouts()
     if os.getenv("PT_MUTATE") == "shortconnect" then return end
     local driver = StaticFindObject("/Script/OnlineSubsystemUtils.Default__IpNetDriver")
@@ -259,6 +262,7 @@ local function refreshBodies()
             end
             local remote = not same(c, pc.Pawn) and not same(c, own)
             isolate(c, remote)
+            if remote then pcall(function() c:SetActorHiddenInGame(false) end) end
             -- the survivor parts (survivor.lua, the Rogue) replace the visible mannequin when they are on
             local sv = survivor and survivor.set(c, remote)
             setBody(c, remote and not sv)
@@ -570,27 +574,64 @@ end
 -- guest -------------------------------------------------------------------------------------------------------------
 
 local attempt, lastJoin = 0, -100
+local connectSince, connectWasInGame = nil, false
+local function currentConnectMax()
+    local tr = package.loaded["transition"]
+    local travelPending = tr and tr.hostLoadPending and tr.hostLoadPending()
+    return travelPending and MAX_TRAVEL_WAIT or MAX_CONNECT_WAIT
+end
+function M.connectState()
+    if not (guestActive and JOIN) then return { active = false } end
+    local mode = common.netMode()
+    if mode == "client" then return { active = false } end
+    local elapsed = connectSince and (os.clock() - connectSince) or 0
+    return {
+        active = connectSince ~= nil,
+        elapsed = elapsed,
+        max = currentConnectMax(),
+        retrying = connectWasInGame,
+        target = tostring(M.join or JOIN),
+    }
+end
+function M.cancelConnect(reason)
+    if not guestActive and common.netMode() ~= "client" then return end
+    log("PT|session cancelConnect: %s", tostring(reason or "user cancelled"))
+    JOIN, M.join, guestActive, connectSince, connectWasInGame = nil, nil, false, nil, false
+    if PTNative_SetRejoin then PTNative_SetRejoin("") end
+    if PTNative_TunnelDirect then PTNative_TunnelDirect(false) end
+    if steam and steam.leave then pcall(steam.leave) end
+    local tr = package.loaded["transition"]
+    if tr and tr.cancel then pcall(tr.cancel) end
+    local ov = package.loaded["overlay"]
+    if ov and ov.post and reason then pcall(ov.post, reason, "warn") end
+    if mapOf(world()) ~= MENU then
+        console("open " .. MENU)
+    end
+end
 local function join()
-    -- the boot menu load and the start-up both ask; one open at a time
-    if not JOIN or not guestActive or mapOf(world()) ~= MENU or os.time() - lastJoin < 5 then return end
-    attempt, lastJoin = attempt + 1, os.time()
-    local mine = attempt
+    if not JOIN or not guestActive or os.clock() - lastJoin < RETRY_INTERVAL then return end
+    if common.netMode() == "client" then return end
+    connectSince = connectSince or os.clock()
+    if os.clock() - connectSince >= currentConnectMax() then
+        M.cancelConnect("Хост недоступен или завершил сессию")
+        return
+    end
+    attempt, lastJoin = attempt + 1, os.clock()
     connectTimeouts()
-    log("PT|session join %s attempt=%d", JOIN, mine)
+    log("PT|session join %s attempt=%d (%.0f/%.0fs)", JOIN, attempt, os.clock() - connectSince, currentConnectMax())
     console("open " .. JOIN)
-    -- a connect that fails without a map load leaves us in the menu: try again once it has surely timed out
-    ExecuteInGameThreadWithDelay((CONNECT_TIMEOUT + 10) * 1000, function() if mine == attempt then join() end end)
 end
 
 -- M6: steam.lua resolved the lobby's host to a tunnel address; from here on we are an ordinary guest
 function M.setJoin(addr)
     if not addr then -- the Steam join failed or the guest session ended: a host again
-        JOIN, M.join, guestActive = nil, nil, false
+        JOIN, M.join, guestActive, connectSince, connectWasInGame = nil, nil, false, nil, false
         if PTNative_SetAutoListen then PTNative_SetAutoListen(true) end
         if PTNative_SetRejoin then PTNative_SetRejoin("") end
         return
     end
     JOIN, M.join, guestActive, lastJoin = addr, "via Steam", true, -100
+    connectSince, connectWasInGame = os.clock(), false
     if PTNative_SetAutoListen then PTNative_SetAutoListen(false) end
     connectTimeouts()
     log("PT|session steam join %s rejoin without menu=%s", addr, tostring(PTNative_SetRejoin and PTNative_SetRejoin(addr)))
@@ -610,6 +651,7 @@ function M.connectDirect(rawAddr)
     if not port or port < 1 or port > 65535 then return false, "Invalid port" end
     local addr = ip .. ":" .. port
     JOIN, M.join, guestActive, lastJoin = addr, addr, true, -100
+    connectSince, connectWasInGame = os.clock(), false
     if PTNative_SetAutoListen then PTNative_SetAutoListen(false) end
     connectTimeouts()
     if PTNative_SetRejoin then PTNative_SetRejoin(addr) end
@@ -619,7 +661,7 @@ function M.connectDirect(rawAddr)
 end
 function M.disconnectDirect()
     os.remove(DIR .. "join.txt")
-    JOIN, M.join, guestActive = nil, nil, false
+    JOIN, M.join, guestActive, connectSince, connectWasInGame = nil, nil, false, nil, false
     M.cancelHosting()
     if PTNative_SetRejoin then PTNative_SetRejoin("") end
     if PTNative_TunnelDirect then PTNative_TunnelDirect(false) end
@@ -787,6 +829,23 @@ LoopInGameThreadWithDelay(250, function()
     beat = beat + 1
     -- both sides: the other player's body is looked at again every 2 s (the game can put its invisible material back)
     if (mode == "client" or mode == "listen") and beat % 8 == 0 then pcall(refreshBodies) end
+    -- Auto-reconnect + hard timeout guard: if guest is trying to connect or lost connection mid-session,
+    -- retry every 8 s and cleanly return to main menu after MAX_CONNECT_WAIT / MAX_TRAVEL_WAIT instead of looping forever!
+    if guestActive and JOIN then
+        if mode == "client" then
+            connectSince = nil
+            connectWasInGame = true
+        else
+            connectSince = connectSince or os.clock()
+            local elapsed = os.clock() - connectSince
+            if elapsed >= currentConnectMax() then
+                M.cancelConnect("Хост недоступен или завершил сессию")
+                return
+            elseif os.clock() - lastJoin >= RETRY_INTERVAL then
+                pcall(join)
+            end
+        end
+    end
     if mode ~= "client" then return end
     local ok, err = pcall(function()
         local pc, cm = localPC(world()), charManager()

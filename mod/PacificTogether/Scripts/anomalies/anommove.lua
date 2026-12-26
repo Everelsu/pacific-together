@@ -62,11 +62,11 @@ local function grabRow(o)
     return { homes[key][1], homes[key][2], l.X, l.Y, l.Z, c.X, c.Y, c.Z, cr.Pitch, cr.Yaw, cr.Roll, g.X, g.Y, g.Z, gr.Pitch, gr.Yaw, gr.Roll, o.armAnim }
 end
 
-LoopInGameThreadWithDelay(100, function()
+local hostBinAt = 0
+LoopInGameThreadWithDelay(33, function()
     if not (M.enabled and safety.active() and not safety.guest()) then return end
     try("host", function()
         if #net.guests() == 0 then return end
-        beat = beat + 1
         local now = os.clock()
         if now - hostAt > 2 then -- the lists are refetched every 2 s, a spawned one shows up late
             hostList, hostAt = {}, now
@@ -74,25 +74,28 @@ LoopInGameThreadWithDelay(100, function()
             for _, o in ipairs(fetch(GRAB)) do hostList[#hostList + 1] = { o = o, k = "G", row = grabRow } end
         end
         if #hostList == 0 then return end
-        local pts, L = players(), {}
+        local pts = players()
         local useBin = PTNative_EntityMotionStage ~= nil and PTNative_EntityMotionFlush ~= nil
             and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
-        local staged = false
+        local sendMeta = (now - hostBinAt) >= 0.20 -- 5 Hz metadata (vis / armAnim / home), 30 Hz binary UDP poses!
+        if sendMeta then hostBinAt = now; beat = beat + 1 end
+        local L, staged = {}, false
         for _, h in ipairs(hostList) do
             if h.o:IsValid() and near(h.o:K2_GetActorLocation(), pts) then
                 local row = h.row(h.o)
                 local key = h.o:GetAddress()
-                if beat % 10 == 0 or changed(sent[key], row) then
-                    sent[key] = row
-                    if useBin then
-                        local tag = string.format("%s:%.0f,%.0f", h.k, math.floor(row[1] / 50 + 0.5) * 50, math.floor(row[2] / 50 + 0.5) * 50)
-                        if h.k == "S" then
-                            if PTNative_EntityMotionStage(tag, row[3], row[4], row[5], row[6], row[7], row[8], 0, 0, 0) then staged = true end
-                        else
-                            if PTNative_EntityMotionStage(tag .. ":c", row[6], row[7], row[8], row[9], row[10], row[11], 0, 0, 0) then staged = true end
-                            if PTNative_EntityMotionStage(tag .. ":m", row[12], row[13], row[14], row[15], row[16], row[17], 0, 0, 0) then staged = true end
-                        end
+                local dirty = changed(sent[key], row)
+                if useBin and (dirty or sendMeta) then
+                    local tag = string.format("%s:%.0f,%.0f", h.k, math.floor(row[1] / 50 + 0.5) * 50, math.floor(row[2] / 50 + 0.5) * 50)
+                    if h.k == "S" then
+                        if PTNative_EntityMotionStage(tag, row[3], row[4], row[5], row[6], row[7], row[8], 0, 0, 0) then staged = true end
+                    else
+                        if PTNative_EntityMotionStage(tag .. ":c", row[6], row[7], row[8], row[9], row[10], row[11], 0, 0, 0) then staged = true end
+                        if PTNative_EntityMotionStage(tag .. ":m", row[12], row[13], row[14], row[15], row[16], row[17], 0, 0, 0) then staged = true end
                     end
+                end
+                if sendMeta and (beat % 5 == 0 or dirty) then
+                    sent[key] = row
                     local f = {}
                     for i, v in ipairs(row) do f[i] = string.format("%.1f", v) end
                     L[#L + 1] = h.k .. "\t" .. table.concat(f, "\t")

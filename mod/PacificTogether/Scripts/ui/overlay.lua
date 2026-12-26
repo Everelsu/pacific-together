@@ -101,6 +101,7 @@ local function build()
     n.arc = text(tree, "PTArc", 16, "status"); n.arc:SetVisibility(1); add(n.arc) -- "ARC 3.0 / 7.0": the device sits behind the seats in co-op (D12)
     -- rescue.lua's menu: a card on the left like the game's own (cream frame, dark panel, spaced caps kicker, big title)
     local B = StaticFindObject("/Script/UMG.Border")
+    local SB = StaticFindObject("/Script/UMG.SizeBox")
     local frame = StaticConstructObject(B, tree, FName("PTCardFrame"))
     local inner = StaticConstructObject(B, tree, FName("PTCardInner"))
     frame:SetBrushColor({ R = COLOR.card.R, G = COLOR.card.G, B = COLOR.card.B, A = 0.8 })
@@ -142,7 +143,6 @@ local function build()
     row:SetVisibility(1)
     n.hintRow, n.hintKeyBox = row, keyFrame
     -- radiomusic.lua's song transfer: a line and a thin bar like the HUD's health bar (cream outline, cream fill), above the feed
-    local SB = StaticFindObject("/Script/UMG.SizeBox")
     n.progText = text(tree, "PTProgText", 14, "status", "small"); add(n.progText)
     local pFrame = StaticConstructObject(B, tree, FName("PTProgFrame"))
     local pInner = StaticConstructObject(B, tree, FName("PTProgInner"))
@@ -350,6 +350,10 @@ local function arc(show)
     local v = str == "" and 1 or 3
     if ui.cache.av ~= v then ui.cache.av = v; ui.arc:SetVisibility(v) end
 end
+local function isRu()
+    local ok, lang = pcall(require, "lang")
+    return ok and lang and lang.current and lang.current() == "ru"
+end
 local function status()
     local mode = common.netMode()
     local w = UEHelpers.GetWorld()
@@ -380,7 +384,7 @@ local function status()
         for n in pairs(names) do if not cur[n] then push(n .. " left", "warn") end end
         names = kept
         if count > 0 then connected, str = true, string.format("Host \194\183 %d guest%s \194\183 %d ms", count, count == 1 and "" or "s", ping) end
-    elseif mode == "client" or (join and s.wanted()) then
+    elseif mode == "client" or (join and s and s.wanted()) then
         local mine = valid(w) and UEHelpers.GetPlayerController()
         local host
         if mode == "client" and valid(w) and valid(mine) and valid(mine.PlayerState) then
@@ -394,7 +398,7 @@ local function status()
         end
         if not connected then str = "Joining " .. tostring(join or "the host") .. "\226\128\166" end
         -- once this side has a character: during the map load the line expired unseen
-        if connected and not greeted and valid(mine.Pawn) then push("Connected to " .. hostName, "good"); greeted = true end
+        if connected and not greeted and valid(mine) and valid(mine.Pawn) then push("Connected to " .. hostName, "good"); greeted = true end
         if not connected then greeted = false end
         if not connected and wasConnected then push("Connection lost, rejoining", "warn") end
     end
@@ -406,11 +410,110 @@ local function status()
     arc(connected and valid(w) and not UEHelpers.GetGameplayStatics():GetCurrentLevelName(w, true):ToString():find("Garage", 1, true))
 end
 
+-- High-Z interactive Cancel / Return-to-Menu overlay (Z=25000, above LoadingScreen Z=20000) shown ONLY while
+-- the guest is connecting, reconnecting, or waiting for host — guarantees the player can never get stuck on loading!
+local cancelUI = nil
+local cancelCursorOn = false
+local function destroyCancelUI()
+    if cancelUI then
+        pcall(function() if valid(cancelUI.w) then cancelUI.w:RemoveFromParent() end end)
+        cancelUI = nil
+    end
+    if cancelCursorOn then
+        cancelCursorOn = false
+        pcall(function()
+            local pc = UEHelpers.GetPlayerController()
+            if valid(pc) and not ui.menu then
+                pc.bShowMouseCursor = false
+                StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameOnly(pc)
+            end
+        end)
+    end
+end
+local function updateCancelUI()
+    local s = package.loaded["session"]
+    local tr = package.loaded["transition"]
+    local cs = s and s.connectState and s.connectState() or nil
+    local ts = tr and tr.state and tr.state() or nil
+    local waiting = (cs and cs.active) or (ts and ts.phase == "load")
+    if not waiting then
+        if cancelUI then destroyCancelUI() end
+        return
+    end
+    local pc = UEHelpers.GetPlayerController()
+    if not valid(pc) then return end
+    -- ESC key immediately cancels connecting / returns to main menu
+    local escPressed = false
+    pcall(function() escPressed = pc:WasInputKeyJustPressed({ KeyName = FName("Escape") }) == true end)
+    if escPressed then
+        destroyCancelUI()
+        if s and s.cancelConnect then s.cancelConnect(isRu() and "Подключение отменено" or "Connection cancelled") end
+        return
+    end
+    if not cancelUI or not valid(cancelUI.w) or not cancelUI.w:IsInViewport() then
+        local w = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):Create(pc, StaticFindObject("/Script/UMG.UserWidget"), pc)
+        if not valid(w) or not valid(w.WidgetTree) then return end
+        local tree = w.WidgetTree
+        local canvas = StaticConstructObject(StaticFindObject("/Script/UMG.CanvasPanel"), tree, FName("PTCancelRoot"))
+        tree.RootWidget = canvas
+        local B = StaticFindObject("/Script/UMG.Border")
+        local frame = StaticConstructObject(B, tree, FName("PTCancelFrame"))
+        local inner = StaticConstructObject(B, tree, FName("PTCancelInner"))
+        frame:SetBrushColor({ R = CREAM.R, G = CREAM.G, B = CREAM.B, A = 0.85 })
+        frame:SetPadding({ Left = 1, Top = 1, Right = 1, Bottom = 1 })
+        inner:SetBrushColor({ R = 0.012, G = 0.014, B = 0.012, A = 0.90 })
+        inner:SetPadding({ Left = 20, Top = 10, Right = 20, Bottom = 10 })
+        local row = StaticConstructObject(StaticFindObject("/Script/UMG.HorizontalBox"), tree, FName("PTCancelRow"))
+        local info = text(tree, "PTCancelInfo", 15, "info", "body", 60, 0)
+        row:AddChildToHorizontalBox(info):SetVerticalAlignment(2)
+        local btn = StaticConstructObject(StaticFindObject("/Script/UMG.Button"), tree, FName("PTCancelBtn"))
+        local btnTxt = text(tree, "PTCancelBtnTxt", 14, "warn", "small", 200, 1)
+        btnTxt:SetText(FText(isRu() and "[ESC]  ОТМЕНИТЬ" or "[ESC]  CANCEL"))
+        btn:SetContent(btnTxt)
+        btn:SetBackgroundColor({ R = 0.14, G = 0.06, B = 0.02, A = 0.95 })
+        local bSlot = row:AddChildToHorizontalBox(btn)
+        bSlot:SetVerticalAlignment(2); bSlot:SetPadding({ Left = 18, Top = 0, Right = 0, Bottom = 0 })
+        frame:SetContent(inner); inner:SetContent(row)
+        local slot = canvas:AddChildToCanvas(frame)
+        slot:SetAnchors({ Minimum = { X = 0.5, Y = 1 }, Maximum = { X = 0.5, Y = 1 } })
+        slot:SetAlignment({ X = 0.5, Y = 1 })
+        slot:SetPosition({ X = 0, Y = -48 })
+        slot:SetAutoSize(true)
+        w:AddToViewport(25000)
+        cancelUI = { w = w, info = info, btn = btn, lastStr = "" }
+        if not cancelCursorOn then
+            cancelCursorOn = true
+            pcall(function() pc.bShowMouseCursor = true end)
+        end
+    end
+    -- Check clickable button press
+    local clicked = false
+    pcall(function() clicked = valid(cancelUI.btn) and cancelUI.btn:IsPressed() == true end)
+    if clicked then
+        destroyCancelUI()
+        if s and s.cancelConnect then s.cancelConnect(isRu() and "Подключение отменено" or "Connection cancelled") end
+        return
+    end
+    local ru = isRu()
+    local msg
+    if cs and cs.active then
+        local verb = cs.retrying and (ru and "Переподключение к хосту" or "Reconnecting to host") or (ru and "Подключение к хосту" or "Connecting to host")
+        msg = string.format("%s...  %d / %d %s", verb, math.floor(cs.elapsed), math.floor(cs.max), ru and "с" or "s")
+    else
+        msg = ru and "Ожидание загрузки хоста..." or "Waiting for host to load..."
+    end
+    if cancelUI.lastStr ~= msg then
+        cancelUI.lastStr = msg
+        cancelUI.info:SetText(FText(msg))
+    end
+end
+
 -- A map change frees the widget with its world, and a call on the dead handle crashed the game (AV in a guest's zone load):
 -- let go of it before the load and build a fresh one once the new world is up.
 local tick, loading = 0, nil
 RegisterLoadMapPreHook(function()
     pcall(function() if ui then ui.widget:RemoveFromParent() end end)
+    destroyCancelUI()
     ui, loading = nil, os.clock()
 end)
 RegisterLoadMapPostHook(function() loading = nil end)
@@ -425,6 +528,7 @@ local function update()
     end
     tick = tick + 1
     if tick % 5 == 1 then status() end
+    pcall(updateCancelUI)
     render()
 end
 

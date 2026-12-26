@@ -14,15 +14,18 @@ if (-not $UE4SSDir) {
     if ((Get-FileHash $UE4SSZip).Hash -ne "82378CD7F679D055026286F11347355AC67C712F21EB892060C902BB0184B907") { throw "UE4SS zip hash mismatch: $UE4SSZip" }
 }
 $coopPak = Join-Path $Repo "local\pak_patch\PT_Coop_P.pak"
-if (-not (Test-Path -LiteralPath $coopPak -PathType Leaf)) { throw "Native seats require PT_Coop_P.pak. Build tools/pak-patch/build_coop_pak.py --build-only first." }
-$menuPak = Join-Path $Repo "local\menu-pak\PT_Multiplayer_P.pak"
-if (-not (Test-Path -LiteralPath $menuPak -PathType Leaf)) { throw "Build the multiplayer pak with tools/menu-pak/build.ps1 first." }
+if (-not (Test-Path -LiteralPath $coopPak -PathType Leaf)) {
+    & python "$Repo\tools\pak-patch\build_coop_pak.py" --build-only
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $coopPak -PathType Leaf)) {
+        throw "Failed to build unified PT_Coop_P.pak via tools/pak-patch/build_coop_pak.py --build-only"
+    }
+}
 $mod = Join-Path $Repo "mod\PacificTogether"
 $native = Join-Path $Repo "mod\PacificTogetherNative"
 if (-not (Test-Path "$native\dlls\main.dll")) { throw "build the native layer first (tools\build-native.cmd)" }
 if (-not $AllowDirty -and (git -C $Repo status --porcelain -- mod)) { throw "mod/ has uncommitted changes; commit first so the zip name matches its contents" }
 
-$version = [regex]::Match((Get-Content "$mod\Scripts\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
+$version = [regex]::Match((Get-Content "$mod\Scripts\core\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
 $name = "PacificTogether-$version-dev-$(git -C $Repo rev-parse --short HEAD)"
 if ($BuildLabel) { $name = "$name-$BuildLabel" }
 $stage = Join-Path $Repo "dist\$name"
@@ -61,7 +64,7 @@ if ([IO.File]::ReadAllText("$ndst\dlls\main.dll", [Text.Encoding]::ASCII) -match
 Set-Content "$dst\version.txt" $name -Encoding ascii  # install.ps1 skips the copy and backup when this matches
 Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\install.cmd", "$PSScriptRoot\README.txt", "$PSScriptRoot\GUIDE.md", "$Repo\CHANGELOG.md", "$Repo\LICENSE" $stage
 $paksDst = New-Item -ItemType Directory -Force "$stage\paks"
-Copy-Item $coopPak, $menuPak $paksDst -Force
+Copy-Item $coopPak $paksDst -Force
 
 & "$PSScriptRoot\build-app.ps1" -Out "$stage\PacificTogether.exe"
 # tar (bsdtar, in Windows 10+) writes '/' separators; PowerShell 5.1's zip writes backslashes, which some unzip tools mangle

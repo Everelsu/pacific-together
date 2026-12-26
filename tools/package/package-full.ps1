@@ -23,7 +23,7 @@ if (-not $AllowDirty -and (git -C $Repo status --porcelain -- mod native)) {
     throw "mod/ or native/ has uncommitted changes; commit first or pass -AllowDirty"
 }
 
-$version = [regex]::Match((Get-Content "$mod\Scripts\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
+$version = [regex]::Match((Get-Content "$mod\Scripts\core\common.lua" -Raw), 'MOD_VERSION = "([^"]+)"').Groups[1].Value
 $commit = git -C $Repo rev-parse --short HEAD
 $name = "PacificTogether-$version-$commit-full"
 $stage = Join-Path $Repo "dist\$name"
@@ -52,8 +52,15 @@ if ([IO.File]::ReadAllText("$ndst\dlls\main.dll", [Text.Encoding]::ASCII) -match
 }
 
 Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\install.cmd", "$PSScriptRoot\README.txt", "$PSScriptRoot\GUIDE.md", "$Repo\CHANGELOG.md", "$Repo\LICENSE" $stage
+$coopPak = Join-Path $Repo "local\pak_patch\PT_Coop_P.pak"
+if (-not (Test-Path -LiteralPath $coopPak -PathType Leaf)) {
+    & python "$Repo\tools\pak-patch\build_coop_pak.py" --build-only
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $coopPak -PathType Leaf)) {
+        throw "Failed to build unified PT_Coop_P.pak"
+    }
+}
 $paks = New-Item -ItemType Directory -Force "$stage\paks"
-Copy-Item "$Repo\local\pak_patch\PT_Coop_P.pak", "$Repo\local\menu-pak\PT_Multiplayer_P.pak" $paks
+Copy-Item $coopPak $paks -Force
 & "$PSScriptRoot\build-app.ps1" -Out "$stage\PacificTogether.exe"
 
 $zip = "$Repo\dist\$name.zip"

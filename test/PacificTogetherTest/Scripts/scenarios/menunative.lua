@@ -7,8 +7,8 @@ return function(T)
             local parent=menu.Start:GetParent()
             local at=parent:GetChildIndex(menu.Start)
             local next=parent:GetChildAt(at+1)
-            return next:IsValid() and next:GetClass():GetFName():ToString()=="WBP_MultiplayerEntry_C"
-                and next.PTMultiplayerTxt.Font.FontObject:IsValid()
+            return next:IsValid() and next:GetClass():GetFName():ToString()=="UMG_MainMenuButton_C"
+                and next.ButtonText:GetText():ToString() ~= ""
         end
     }
     local function screenVisible()
@@ -25,7 +25,7 @@ return function(T)
                 {check="find_host_in_lan_menu",timeout=100,cond=function()
                     local found, visible=false,0
                     for _, x in ipairs(FindAllOf("WBP_LobbyRow_C") or {}) do
-                        if x:IsValid() and x:IsVisible() then
+                        if x:IsValid() and x:IsVisible() and x.PTJoinSlot:GetChildAt(0):IsVisible() then
                             visible=visible+1
                             local label=x.PTLanRowTxt:GetText():ToString()
                             if mode == "laninterface" then
@@ -64,8 +64,20 @@ return function(T)
         T.onMap("RB_MainMenu",90),entry,
         {run=function() T.console("Shot showui"); T.console("pt_menu_test_open") end},
         {check="multiplayer_screen_visible",timeout=10,cond=screenVisible},
+        {wait=1},
         {run=function() T.console("Shot showui") end},
-        {wait=2},
+        {check="lan_row_in_booklet",timeout=10,cond=function()
+            PTNative_LanAdvertise("0123456789abcdef|16771|11|0.9.7|1|3|Test garage")
+            for _, row in ipairs(FindAllOf("WBP_LobbyRow_C") or {}) do
+                if row:IsValid() and row:IsVisible() and row.PTJoinSlot:GetChildAt(0):IsVisible()
+                    and row.PTLanRowTxt:GetText():ToString():find("Test garage",1,true) then
+                    return row.PTNumber:GetText():ToString()=="01"
+                end
+            end
+        end},
+        {run=function() T.console("Shot showui"); PTNative_LanAdvertise("") end},
+        {run=function() T.first("WBP_Multiplayer_C").PTLobbyName:SetText(FText("Olympic | Garage")) end},
+        {wait=1},
         {run=function() T.console("pt_menu_test_host") end},
         {check="native_save_picker",timeout=10,cond=function()
             local picker=T.first("UMG_SaveLoad_Menu_C")
@@ -77,6 +89,9 @@ return function(T)
             T.saveMgr():OnDialogClosed(true,-1)
         end},
         {check="cancel_save_returns_to_multiplayer",timeout=10,cond=screenVisible},
+        {check="lobby_name_survives_picker",timeout=5,cond=function()
+            return T.first("WBP_Multiplayer_C").PTLobbyName:GetText():ToString()=="Olympic   Garage"
+        end},
         {run=function()
             assert(PTNative_LanAdvertise("16771|11|0.9.7|1|3|Test garage"))
             assert(PTNative_LanSearch())

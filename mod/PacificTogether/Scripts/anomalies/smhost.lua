@@ -33,8 +33,13 @@ local function fix(c)
     end
 end
 
+local loadAt, lastScan = os.clock(), 0
 LoopInGameThreadWithDelay(500, function()
     if not (M.enabled and common.netMode() == "listen") then return end
+    local now = os.clock()
+    -- Burst every 500 ms for 6 s after map load, then relax to 2.5 s to avoid GUObjectArray scan spikes while driving
+    if now - loadAt > 6.0 and now - lastScan < 2.5 then return end
+    lastScan = now
     for _, c in ipairs(FindAllOf("SMStateMachineComponent") or {}) do
         if c:IsValid() and not c:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) then
             local key = c:GetAddress()
@@ -57,6 +62,6 @@ LoopInGameThreadWithDelay(500, function()
     end
 end)
 
-RegisterLoadMapPostHook(function() seen = {} end)
+RegisterLoadMapPostHook(function() seen, loadAt, lastScan = {}, os.clock(), 0 end)
 
 return M
