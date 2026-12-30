@@ -178,9 +178,41 @@ local function otherChars()
     return list
 end
 
+local missingObj = {}
+local assetRegObj
+local function assetExists(p)
+    if type(p) ~= "string" or p == "" or p:find("/Engine/Transient", 1, true) then return false end
+    if missingObj[p] then return false end
+    if valid(StaticFindObject(p)) then return true end
+    local ok, exists = pcall(function()
+        if not valid(assetRegObj) then
+            local helpers = StaticFindObject("/Script/AssetRegistry.Default__AssetRegistryHelpers")
+            if valid(helpers) then assetRegObj = helpers:GetAssetRegistry() end
+        end
+        if not valid(assetRegObj) then return nil end
+        local data = assetRegObj:GetAssetByObjectPath(FName(p), false)
+        if not data then return false end
+        local pn = data.PackageName
+        local s = pn and pn.ToString and pn:ToString() or tostring(pn or "")
+        return s ~= "" and s ~= "None"
+    end)
+    if ok and exists ~= nil then
+        if not exists then missingObj[p] = true end
+        return exists
+    end
+    return true
+end
+
 local function loadObj(p)
+    if type(p) ~= "string" or p == "" or p:find("/Engine/Transient", 1, true) or missingObj[p] then return nil end
     local o = StaticFindObject(p)
-    if not valid(o) then pcall(LoadAsset, p); o = StaticFindObject(p) end
+    if valid(o) then return o end
+    -- For content packages, verify in-memory AssetRegistry first so we NEVER trigger FlushAsyncLoading disk hitches or LogStreaming errors!
+    if (p:sub(1, 6) == "/Game/" or p:sub(1, 11) == "/PDFeature_") and not p:find("_C$", 1, false) then
+        if not assetExists(p) then return nil end
+    end
+    pcall(LoadAsset, p)
+    o = StaticFindObject(p)
     if not valid(o) then
         pcall(function()
             local sys = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
@@ -189,7 +221,9 @@ local function loadObj(p)
             end
         end)
     end
-    return valid(o) and o or nil
+    if valid(o) then return o end
+    missingObj[p] = true
+    return nil
 end
 
 local function spawn(char, classPath)
@@ -320,6 +354,10 @@ local function dropMirror(key)
     end
     for _, a in ipairs(m.parts) do
         if valid(a) then
+            pcall(function()
+                local tlc = a.BP_ToggleableLightComponent
+                if valid(tlc) and PTNative_Unmute then PTNative_Unmute(tlc:GetAddress()) end
+            end)
             mirrorActors[a:GetAddress()] = nil
             a:K2_DestroyActor()
         end
@@ -335,17 +373,25 @@ local worldNames={
 }
 local noWorld = {}
 local function worldMesh(p)
-    if noWorld[p] then return nil end
-    local name=p:match("%.([^%.]+)$")
-    local mapped=worldNames[name]
+    if type(p) ~= "string" or p == "" or noWorld[p] then return nil end
+    local name = p:match("%.([^%.]+)$")
+    if not name then noWorld[p] = true; return nil end
+    -- Already a _World mesh: never append a second _World (_World_World)!
+    if name:sub(-6) == "_World" then return p end
+    local mapped = worldNames[name]
     if mapped then
-        local path=p:match("^(.+/)")..mapped.."."..mapped
-        if loadObj(path) then return path end
+        local path = p:match("^(.+/)") .. mapped .. "." .. mapped
+        if assetExists(path) and loadObj(path) then return path end
+    end
+    -- Only first-person tool meshes (SM_Tool_*) have separate _World twins; car parts, anchors, etc. use their own mesh.
+    if name:sub(1, 8) ~= "SM_Tool_" then
+        noWorld[p] = true
+        return nil
     end
     local w = p:gsub("([^/%.]+)%.([^/%.]+)$", "%1_World.%2_World")
-    if w ~= p and loadObj(w) then return w end
+    if w ~= p and assetExists(w) and loadObj(w) then return w end
     local nb = w:gsub("_Base_", "_")
-    if nb ~= w and loadObj(nb) then return nb end
+    if nb ~= w and assetExists(nb) and loadObj(nb) then return nb end
     noWorld[p] = true
 end
 
@@ -405,6 +451,16 @@ local function spawnNativeTool(char, spec, partsStr, tintSpec)
     local deferred = gs:BeginDeferredActorSpawnFromClass(char, cls, xf, 1, nil)
     if not valid(deferred) then return nil end
     mirrorActors[deferred:GetAddress()] = true
+    -- Neutralize BP_ToggleableLightComponent BEFORE FinishSpawningActor/BeginPlay: mirrored tools have no ItemInstance,
+    -- and SetUpLight dereferences a null Instance on Vacuum T2 (crash dump FE6FF343)!
+    pcall(function()
+        local tlc = deferred.BP_ToggleableLightComponent
+        if valid(tlc) then
+            if PTNative_Mute then pcall(PTNative_Mute, tlc:GetAddress(), "SetUpLight|K2_OnReady|ReceiveBeginPlay|ReceiveTick") end
+            tlc:SetComponentTickEnabled(false)
+            tlc:Deactivate()
+        end
+    end)
     local a = gs:FinishSpawningActor(deferred, xf)
     if not valid(a) then
         mirrorActors[deferred:GetAddress()] = nil
@@ -1444,11 +1500,12 @@ local function isMirrorSelf(self)
     return not (ok and valid(t)) or mirrorActors[t:GetAddress()] == true
 end
 
+local hookBudget, nextHookPass = 0, 0
 local function hookTool(p, fn)
-    if toolHooked[p] then return end
+    if toolHooked[p] or hookBudget == 0 then return end
     if StaticFindObject(p):IsValid() then
-        toolHooked[p] = true
-        pcall(RegisterHook, p, fn)
+        toolHooked[p] = pcall(RegisterHook, p, fn)
+        if toolHooked[p] then hookBudget = hookBudget - 1 end
     end
 end
 
@@ -1561,6 +1618,8 @@ local function hookUse()
         if not valid(t) then return end
         local isDecal = false
         pcall(function() isDecal = t.IsDecalApplier == true end)
+        local vis = package.loaded.visual
+        if safety.guest() and vis then pcall(vis.beginPaint, t) end
         if isDecal then
             send("g.hands.act", "decal|1")
         else
@@ -1582,10 +1641,13 @@ local function hookUse()
         end)
     end
     hookTool(PAINT .. "OnUseComplete", function(self)
-        if not safety.active() or isMirrorSelf(self) then return end
+        if not safety.active() then return end
         local t = self:get()
+        if valid(t) and mirrorActors[t:GetAddress()] then return end
         local isDecal = false
         if valid(t) then pcall(function() isDecal = t.IsDecalApplier == true end) end
+        local vis = package.loaded.visual
+        if safety.guest() and vis then pcall(vis.finishPaint, t, isDecal) end
         send("g.hands.act", isDecal and "decal|2" or "paint|0")
     end)
 end
@@ -1599,7 +1661,11 @@ end)
 
 LoopInGameThreadWithDelay(100, function()
     local ok, err = pcall(function()
-        hookUse()
+        if safety.active() and os.clock() >= nextHookPass then
+            hookBudget = 2
+            hookUse()
+            nextHookPass = os.clock() + (hookBudget == 0 and 0.08 or 0.5)
+        end
         report()
         update()
     end)

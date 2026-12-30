@@ -7,6 +7,7 @@ local common = require("common")
 local M = {}
 
 local meshCache = {} -- asset path -> UStaticMesh
+local meshMiss = {}  -- asset path -> true (avoid repeated LoadAsset disk hitches)
 local chosen = {}    -- ItemInstance address -> { lease, mesh }
 local altArch = {}   -- archetype full name -> bool (has IP_AltMeshes)
 local SMC = nil
@@ -34,12 +35,13 @@ local function hasAltMeshes(it)
 end
 
 local function loadMesh(p)
-    if type(p) ~= "string" or #p > 512 or p:find("..", 1, true) or p:find("/Engine/", 1, true) or not p:match("^/[%w_-]+/[%w_/%.-]+$") then return nil end
+    if type(p) ~= "string" or #p > 512 or meshMiss[p] or p:find("..", 1, true) or p:find("/Engine/", 1, true) or not p:match("^/[%w_-]+/[%w_/%.-]+$") then return nil end
     local cached = meshCache[p]
     if valid(cached) then return cached end
     local o = StaticFindObject(p)
     if not valid(o) then pcall(LoadAsset, p); o = StaticFindObject(p) end
     if valid(o) then meshCache[p] = o; return o end
+    meshMiss[p] = true
     return nil
 end
 

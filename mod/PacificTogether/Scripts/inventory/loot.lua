@@ -148,22 +148,56 @@ end
 local dirty = {} -- container address -> true
 for _, fn in ipairs({ "HandleSlotItemAdded", "HandleSlotItemRemoved" }) do
     local ok, err = pcall(RegisterHook, "/Script/PenDriverInventory.ItemContainer:" .. fn, function(self)
-        pcall(function() dirty[self:get():GetAddress()] = true end)
+        pcall(function()
+            local addr = self:get():GetAddress()
+            dirty[addr] = true
+            local storage = package.loaded.storage
+            if storage and storage.markSlotChange then storage.markSlotChange(addr) end
+        end)
     end)
     if not ok then log("PT|error loot hook %s %s", fn, tostring(err)) end
 end
 
--- opened and emptied look: the game's own visual switches
+-- opened and emptied look: the game's own visual switches (two-way: also restores closed visuals if RNG/sync opened it)
+local applyingContainer = false
+function M.isApplying() return applyingContainer end
+
 local function applyFlags(a, f)
-    a.RolledOnOpenItems = f & 1 ~= 0
-    if f & 2 ~= 0 and not a.DataBlock_WasOpened then
-        a.DataBlock_WasOpened = true
-        pcall(function() a:SwitchToOpenedVisuals() end)
-    end
-    if f & 4 ~= 0 and not a.Empty then
-        a.Empty = true
-        pcall(function() a:UpdateVisualsForEmpty() end)
-    end
+    if not alive(a) or not f then return end
+    local prevApplying = applyingContainer
+    applyingContainer = true
+    pcall(function()
+        a.RolledOnOpenItems = f & 1 ~= 0
+        local wantOpen = (f & 2) ~= 0
+        local wantEmpty = (f & 4) ~= 0
+        if wantOpen then
+            if not a.DataBlock_WasOpened then
+                a.DataBlock_WasOpened = true
+                pcall(function() a:SwitchToOpenedVisuals() end)
+                pcall(function() a:UpdateInteractionOpened() end)
+            end
+        elseif a.DataBlock_WasOpened then
+            a.DataBlock_WasOpened = false
+            if alive(a.BaseMesh) then
+                a.BaseMesh:SetVisibility(true, false)
+                a.BaseMesh:SetCollisionEnabled(3)
+            end
+            if alive(a.OpenMesh) then
+                a.OpenMesh:SetVisibility(false, false)
+                a.OpenMesh:SetCollisionEnabled(0)
+            end
+            if alive(a.BaseMesh) then pcall(function() a:SetupVisibilityOverlay(a.BaseMesh) end) end
+        end
+        if wantEmpty ~= (a.Empty and true or false) then
+            a.Empty = wantEmpty
+            if wantEmpty then
+                pcall(function() a:UpdateVisualsForEmpty() end)
+            elseif alive(a.VisibilityOverlay) then
+                a.VisibilityOverlay:SetVisibility(true, false)
+            end
+        end
+    end)
+    applyingContainer = prevApplying
 end
 
 -- a template part (abandoned-car door, wheel, gas cap): "pitch,roll,item spec,mesh"
@@ -252,7 +286,12 @@ local function applyState(e, s)
     if e.kind == "P" then
         local spec = s:match("^[^,]*,[^,]*,([^,]*),")
         if entityAlive(e) and alive(e.actor.ItemInstance) and spec then
-            ids.setProps(e.actor.ItemInstance, spec)
+            -- Host is authoritative for wreck part health/break/visual damage; never let a guest S|P echo overwrite Host HP,
+            -- and never let a slow 500 ms S|P packet clobber Guest's live 60 FPS scrapper progress!
+            local gp = package.loaded.guestparts
+            if common.netMode() ~= "listen" and not (gp and gp.isScrapping and gp.isScrapping("P", e.id)) then
+                ids.setProps(e.actor.ItemInstance, spec)
+            end
             local body, box = s:match(";(.*)$"), partBox(e.actor)
             if box and body and body ~= "-" and not (common.netMode()=="client" and net.hostSupports("wreck-state") and body:sub(1,1)~="@") then
                 if menuShows(box) and body:sub(1,1) ~= "@" then e.pendingPartState=s;return end
@@ -277,23 +316,38 @@ local function applyState(e, s)
     local steps = {}
     local sliced = os.getenv("PT_MUTATE") ~= "noslice"
     local stor = package.loaded.storage
+    local savedName = nil
+    if e.kind == "L" and entityAlive(e) then
+        pcall(function() savedName = e.actor.ContainerName end)
+    end
+    applyingContainer = true
     if stor and stor.setApplying then stor.setApplying(true) end
-    if body:sub(1, 1) == "@" or body:sub(1,1)=="!" then ids.applyLayout(c, body, sliced and steps or nil)
-    else ids.apply(c, ids.decode(body), sliced and steps or nil) end
+    local ok, err = pcall(function()
+        if body:sub(1, 1) == "@" or body:sub(1,1)=="!" then ids.applyLayout(c, body, sliced and steps or nil)
+        else ids.apply(c, ids.decode(body), sliced and steps or nil) end
+    end)
     if stor and stor.setApplying then stor.setApplying(false) end
+    applyingContainer = false
+    if not ok then error(err) end
     local function finish()
         if (e.kind == "I" or e.kind == "L") and stor and stor.setContainerBusy then stor.setContainerBusy(e.id, false) end
         if not alive(c) then return end
-        if e.kind == "L" and flags ~= "-" then applyFlags(e.actor, tonumber(flags)) end
+        if e.kind == "L" and flags ~= "-" and entityAlive(e) then
+            local fnum = tonumber(flags)
+            if savedName and fnum and (fnum & 4) == 0 then
+                pcall(function() e.actor.ContainerName = savedName end)
+            end
+            applyFlags(e.actor, fnum)
+        end
         e.last, e.n, e.rolled = stateOf(e), ids.numItems(c), flagsOf(e)
         if (e.kind == "I" or e.kind == "L") and stor and stor.onLootApplied then
             local curLay = e.last and e.last:match("^.;(.*)$") or body
-            pcall(stor.onLootApplied, e.id, curLay, e.get, e.kind)
+            pcall(stor.onLootApplied, e.id, curLay, e.get, e.kind, c)
         end
     end
     if #steps == 0 then finish() return end
     e.busy = true
-    if (e.kind == "I" or e.kind == "L") and stor and stor.setContainerBusy then stor.setContainerBusy(e.id, true) end
+    if (e.kind == "I" or e.kind == "L") and stor and stor.setContainerBusy then stor.setContainerBusy(e.id, true, e.get, e.kind) end
     filling[#filling + 1] = { e = e, steps = steps, i = 1, finish = finish, before = e.n, t0 = os.clock() }
 end
 
@@ -391,7 +445,7 @@ local function register(id, kind, actor, invName)
     else e.get = function() return nil end end
     e.rolled = flagsOf(e)
     ents[id] = e
-    if kind == "P" then partIds[e.name] = id end
+    if kind == "P" or kind == "R" then partIds[e.name] = id end
     return e
 end
 
@@ -410,14 +464,18 @@ validItemSpec=function(spec, path)
     while rest ~= "" do
         local field, tail = rest:match("^:([^:]+)(.*)$")
         if not field then return false end
-        local key, raw = field:match("^([dfbhpctlmur])(.*)$")
+        local key, raw = field:match("^([dfbhkpctlmurv])(.*)$")
         if not key or seen[key] then return false end
         if key=="p" or key=="c" then
             if raw~="-" and (#raw>1024 or raw:find("..",1,true) or raw:find("/Engine/",1,true) or not raw:match("^/[%w_-]+/[%w_/%.-]+$")) then return false end
         elseif key=="m" then
             if #raw>512 or raw:find("..",1,true) or raw:find("/Engine/",1,true) or not raw:match("^/[%w_-]+/[%w_/%.-]+$") then return false end
         elseif key=="u" or key=="r" then
-            if #raw>512 or raw:find("..",1,true) or raw:find("/Engine/",1,true) or not raw:match("^/[%w_-]+/[%w_/%.-~]+$") then return false end
+            if #raw>512 or raw:find("..",1,true) or raw:find("/Engine/",1,true) or not raw:match("^/[%w_%-]+/[%w_%-/%.~]+$") then return false end
+        elseif key=="v" then
+            local bS, iS, rS = raw:match("^([%d%.%-]+)~([%d%.%-]+)~([%d%.%-]+)$")
+            local b, i, r = tonumber(bS), tonumber(iS), tonumber(rS)
+            if not (b and i and r) or b~=b or i~=i or r~=r or math.abs(b)>100 or math.abs(i)>100 or math.abs(r)>100 then return false end
         elseif key=="t" or key=="l" then if raw~="0" and raw~="1" then return false end
         else
             if not raw:match("^[%d%.%+%-eE]+$") then return false end
@@ -564,8 +622,13 @@ local function scanHost()
         if not ents[id] then
             local e = register(id, "I", nil, p)
             local c = e.get()
-            if alive(c) then
-                e.last, e.n = stateOf(e), ids.numItems(c)
+            if alive(c) then e.last = stateOf(e) end
+            if e.last then
+                e.n, e.box = ids.numItems(c), c:GetAddress()
+                local storage = package.loaded.storage
+                if storage and storage.onLootApplied then
+                    storage.onLootApplied(id, e.last:sub(3), e.get, e.kind, c)
+                end
                 log("PT|loot container %s items=%d state=%d bytes", id, e.n, #e.last)
                 say("S|" .. id .. "|" .. e.last)
             else ents[id] = nil end
@@ -596,7 +659,9 @@ local function sendSome()
     while #allQueue > 0 and os.clock() - t0 < BUDGET_HOST do
         local id = table.remove(allQueue)
         local e = ents[id]
-        if e and e.kind == "I" then say("S|" .. id .. "|" .. (stateOf(e) or "-;"))
+        if e and e.kind == "I" then
+            local state = stateOf(e)
+            if state then say("S|" .. id .. "|" .. state) end
         elseif e and entityAlive(e) then say(line(e)) end
     end
     -- F only once the host has registered everything: the guest purges what the list does not hold
@@ -824,8 +889,12 @@ local function scanGuest()
             local i = e.actor.Instance
             if alive(i) then e.inst, e.instLease = i, common.lease(i) end
         elseif (e.kind == "P" or e.kind == "R") and not entityAlive(e) then
-            -- scrapped or taken here: the host removes its part
-            say("T|" .. id)
+            -- If broken by Guest's own scrapper/tool, Host breaks it authoritatively via g.parts.dmg/fin (with real loot);
+            -- sending T| here would destroy Host's actor before it drops scrap!
+            local gp = package.loaded.guestparts
+            if not (gp and gp.wasBrokenByGuest and gp.wasBrokenByGuest(id)) then
+                say("T|" .. id)
+            end
             replica.remove(replicas, id)
             ents[id] = nil
         elseif e.pending then applyState(e, e.pending) end
@@ -871,16 +940,25 @@ local function scanDrops()
             if v and v.X ^ 2 + v.Y ^ 2 + v.Z ^ 2 > 100 then
                 -- still falling: kept, the host's copy is spawned where it comes to rest (a mid-air report hung both copies in the air)
             elseif p and (l.X - p.X) ^ 2 + (l.Y - p.Y) ^ 2 + (l.Z - p.Z) ^ 2 < DROP ^ 2 then
+                local archPath = ids.path(a.Instance.Archetype)
+                -- Never report a blank Fabricator dummy blueprint as a guest drop
+                if archPath:find("IA_Blueprint_Dummy", 1, true) then
+                    reported[n] = true
+                    pcall(function() a:K2_DestroyActor() end)
+                else
                 reported[n] = true
                 local r, v, av = a:K2_GetActorRotation(), a:GetVelocity(), { X = 0, Y = 0, Z = 0 }
-                for _, wrapped in ipairs(a:K2_GetComponentsByClass(StaticFindObject("/Script/Engine.PrimitiveComponent"))) do
-                    local c = wrapped:get()
-                    if c:IsSimulatingPhysics(FName("None")) then
-                        v, av = c:GetPhysicsLinearVelocity(FName("None")), c:GetPhysicsAngularVelocityInDegrees(FName("None"))
-                        break
+                v3.primCls = v3.primCls or StaticFindObject("/Script/Engine.PrimitiveComponent")
+                if alive(v3.primCls) then
+                    for _, wrapped in ipairs(a:K2_GetComponentsByClass(v3.primCls) or {}) do
+                        local c = wrapped:get()
+                        if alive(c) and c:IsSimulatingPhysics(FName("None")) then
+                            v, av = c:GetPhysicsLinearVelocity(FName("None")), c:GetPhysicsAngularVelocityInDegrees(FName("None"))
+                            break
+                        end
                     end
                 end
-                local drop = string.format("N|%s|%.1f|%.1f|%.1f|%.1f", ids.path(a.Instance.Archetype), l.X, l.Y, l.Z, r.Yaw)
+                local drop = string.format("N|%s|%.1f|%.1f|%.1f|%.1f", archPath, l.X, l.Y, l.Z, r.Yaw)
                 if DROPVEL and net.hostSupports("drop-velocity") then
                     drop = drop .. string.format("|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f", r.Pitch, r.Roll, v.X, v.Y, v.Z, av.X, av.Y, av.Z)
                 end
@@ -896,9 +974,10 @@ local function scanDrops()
                     end
                 end
                 say(drop)
-                log("PT|loot guest drop %s told the host", ids.path(a.Instance.Archetype):match("[^/]+$"))
+                log("PT|loot guest drop %s told the host", archPath:match("[^/]+$"))
                 -- without adoption the host's copy comes back as an "A": keeping this one too left two tools on the ground (a dupe)
                 if not adopt and os.getenv("PT_MUTATE") ~= "nodropfix" then a:K2_DestroyActor() end
+                end
             else
                 a:K2_DestroyActor()
             end
@@ -1152,19 +1231,19 @@ local function scanChanges()
                 end
             end
         elseif e.kind == "P" then
-            -- a part's full key (fuel, wear, contents) is costly (~0.4 ms) and changes slowly: every 2 s near a player
-            -- (all 206 parts of a zone took 60-250 ms per check, 2026-10-22)
-            local close = spots and entityAlive(e) and inReach(e.actor, spots)
-            local due = close or (far > 0 and now - (e.at or 0) > 30)
-            if due and not close then far = far - 1 end
-            if due then e.at = now end
-            if due and entityAlive(e) and alive(e.actor.ItemInstance) then
-                e.at = os.clock()
-                -- siphoned fuel, worn durability: the part's item state
-                local s = partKey(e.actor)
-                if s ~= e.last then
-                    e.last = s
-                    say("S|" .. id .. "|" .. partState(e.actor))
+            -- Host streams wreck part state (fuel, durability, contents); guests never push HP back via S|P (guestparts.lua owns damage intents).
+            if listening then
+                local close = spots and entityAlive(e) and inReach(e.actor, spots)
+                local due = close or (far > 0 and now - (e.at or 0) > 30)
+                if due and not close then far = far - 1 end
+                if due then e.at = now end
+                if due and entityAlive(e) and alive(e.actor.ItemInstance) then
+                    e.at = os.clock()
+                    local s = partKey(e.actor)
+                    if s ~= e.last then
+                        e.last = s
+                        say("S|" .. id .. "|" .. partState(e.actor))
+                    end
                 end
             end
         elseif not e.busy and not e.pending and (listening or e.last ~= nil) and ((e.box and dirty[e.box]) or now >= (e.nextAt or 0)) then
@@ -1177,7 +1256,8 @@ local function scanChanges()
             local r = alive(c) and flagsOf(e) or nil
             local stor = package.loaded.storage
             if (e.kind == "I" or (e.kind == "L" and r == e.rolled)) and stor and stor.owns and stor.owns(id) then
-                -- Managed by StorageSync v2 (50 ms slot-delta + rev + anti-dupe); skip legacy 500 ms full-snapshot broadcast
+                -- A rebuilt trunk may have a new address before discovery runs.
+                if alive(c) and stor.observeContainer then stor.observeContainer(id, c, e.n) end
                 if e.box then dirty[e.box] = nil end
             elseif alive(c) then
                 dirty[e.box] = nil
@@ -1399,9 +1479,11 @@ LoopInGameThreadWithDelay(16, function()
         local f = filling[1]
         if f then
             local stor = package.loaded.storage
+            applyingContainer = true
             if stor and stor.setApplying then stor.setApplying(true) end
             local ok, err = pcall(f.steps[f.i])
             if stor and stor.setApplying then stor.setApplying(false) end
+            applyingContainer = false
             if not ok then log("PT|error loot fill %s %s", f.e.id, tostring(err)) end
             f.i = f.i + 1
             if f.i > #f.steps then
@@ -1457,7 +1539,7 @@ local function tick()
         for _, pc in ipairs(net.guests()) do here[pc:GetAddress()] = true end
         for a in pairs(readyFor) do if not here[a] then readyFor[a] = nil end end
         if not next(readyFor) then allQueue, fullSentAt = nil, -math.huge end
-        listening = #net.guests() > 0
+        listening = next(here) ~= nil
         if not listening then return end
         -- discovery every 2 s: it took ~340 ms of each 500 ms tick in a zone (local playtest 2026-10-22); until the guest's
         -- first full list it runs every tick
@@ -1661,12 +1743,12 @@ LoopInGameThreadWithDelay(50, function()
     if not ok then log("PT|error loot backlog %s", tostring(err)) end
 end)
 
--- for guestparts.lua: the shared id of a wreck part's actor, and the actor of an id
+-- for guestparts.lua: the shared id of a wreck part (P) or scrappable resource (R), and instant 0-ms break push
 function M.idOf(a)
     local n = alive(a) and a:GetFullName()
     local id = n and partIds[n]
     local e = id and ents[id]
-    if e and e.kind == "P" and e.name == n and entityAlive(e) and common.identity(a) == e.lease.key then return id end
+    if e and (e.kind == "P" or e.kind == "R") and e.name == n and entityAlive(e) and common.identity(a) == e.lease.key then return id end
 end
 -- guest: the host's last state of a container applied again (its container was rebuilt, car.lua trunkFix); the tick works off e.pending
 -- shortcut: the guest's own edits since that state are overwritten, fine right after a rebuild
@@ -1676,7 +1758,18 @@ function M.reapply(id)
 end
 function M.actorOf(id)
     local e = ents[id]
-    return e and e.kind == "P" and entityAlive(e) and e.actor or nil
+    return e and (e.kind == "P" or e.kind == "R") and entityAlive(e) and e.actor or nil
+end
+-- Host: called on frame 0 when a wreck part or scrappable resource breaks, pushing D|<id> immediately (zero 500 ms wait!)
+function M.notifyRemoved(id)
+    if common.netMode() ~= "listen" then return end
+    local e = id and ents[id]
+    if not e or (e.kind ~= "P" and e.kind ~= "R") then return end
+    ents[id] = nil
+    if e.addr then byName[e.addr] = nil end
+    if e.name then partIds[e.name] = nil end
+    say("D|" .. id)
+    if not DEAF then flush() else out = {} end
 end
 
 -- Wreck presentation/layout extends the author's inventory messages only for negotiated peers.
@@ -1767,14 +1860,40 @@ LoopInGameThreadWithDelay(16,function()
                 else done=false end
             elseif row.kind=='T' and e.kind=='P' and a:IsA(StaticFindObject(TRUNK))and alive(a.BP_LockedComponent)then
                 local state,strength,opened=row.body:match('^(%d+),(%d+),([01])$')
-                a.BP_LockedComponent:SetLockStrength(tonumber(strength))
+                local stNum, strNum = tonumber(state) or 0, tonumber(strength) or 0
+                a.BP_LockedComponent:SetLockStrength(strNum)
                 e.hostOpened=opened=='1'
-                if e.hostOpened then openLid(a)
-                elseif not a.AnimStateOpened and tonumber(state)~=0 then a:InitializeTrunk(1) end
+                if e.hostOpened then
+                    openLid(a)
+                else
+                    -- Explicitly force closed visuals so Guest RNG (TrunkState==2) never leaves closed trunks popped open!
+                    a.AnimStateOpened = false
+                    a.TrunkState = stNum
+                    pcall(function()
+                        if alive(a.Mesh) then
+                            a.Mesh:SetVisibility(true, false)
+                            a.Mesh:SetCollisionEnabled(3)
+                            a.Mesh:K2_SetRelativeRotation(a.UnlockedRotation, false, {}, false)
+                        end
+                        if alive(a.Highlight) then a.Highlight:SetActive(true, false) end
+                    end)
+                    if stNum ~= 0 then pcall(function() a:InitializeTrunk(1) end) end
+                end
                 a:UpdateTrunkState()
             elseif row.kind=='C' and e.kind=='P' then
                 local c=partBox(a)
-                if c and not linking and not next(wreckBodies) then ids.applyLayout(c,row.body);e.wreckLayout=row.body;e.last=partKey(a)
+                if c and not linking and not next(wreckBodies) then
+                    local steps = {}
+                    ids.applyLayout(c, row.body, steps)
+                    if #steps > 0 then
+                        e.busy = true
+                        local bodyCopy = row.body
+                        filling[#filling + 1] = { e = e, steps = steps, i = 1, before = e.n, t0 = os.clock(), finish = function()
+                            if entityAlive(e) then e.wreckLayout = bodyCopy; e.last = partKey(e.actor) end
+                        end }
+                    else
+                        e.wreckLayout=row.body; e.last=partKey(a)
+                    end
                 else done=false end
             end
             if done then wreckPending[key]=nil end
@@ -1902,6 +2021,11 @@ function M.syncFromStorage(id, layoutStr, numItems)
     if not (e and (e.kind == "I" or e.kind == "L")) then return end
     local prefix = (e.last and e.last:match("^(.;)")) or (e.kind == "L" and (tostring(flagsOf(e)) .. ";")) or "-;"
     e.last = prefix .. layoutStr
+    -- Rebuilding the trunk must not replay the original join snapshot.
+    if e.rx then
+        e.rx = e.last
+        if e.pending and not e.busy then e.pending = e.rx end
+    end
     if numItems then e.n = numItems end
 end
 function M.markContainerDirty(c)

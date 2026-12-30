@@ -77,7 +77,7 @@ net.on('g.motion.worldclock',receive)
 LoopInGameThreadWithDelay(50,function()
     if common.netMode()=='listen' then
         local now=os.clock()
-        if now-lastHost>=0.1 then
+        if now-lastHost>=0.33 then
             lastHost=now
             local data
             for _,pc in ipairs(net.guests())do
@@ -95,7 +95,8 @@ LoopInGameThreadWithDelay(50,function()
         return
     end
     local now=os.clock()
-    if now-askedAt>=0.25 and (not pending or now-pending.at>3) then
+    local probeGap = (#probes >= 4) and 2.0 or 0.25
+    if now-askedAt>=probeGap and (not pending or now-pending.at>3) then
         askedAt=now;pending={at=now,id=string.format('%.6f',now)}
         net.toHost('g.world.clock',net.worldToken()..'|q|'..pending.id)
     end

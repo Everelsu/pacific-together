@@ -146,6 +146,21 @@ local lastGuestAnchorSent = -99
 local guest, arcHost
 RegisterLoadMapPreHook(function() anchorAt, arcReplaying, guestArcReplayUntil, lastGuestAnchorSent = {}, false, 0, -99 end)
 
+local function activeGobbler(forHost)
+    local c = car.theCar and car.theCar(forHost) or nil
+    local fallback = nil
+    for _, o in ipairs(FindAllOf("BP_Carpart_Internal_Gobbler_C") or {}) do
+        if valid(o) and not o:GetFullName():find("/Engine/Transient", 1, true) then
+            if valid(c) then
+                local ok, par = pcall(function() return o:GetAttachParentActor() end)
+                if ok and same(par, c) then return o end
+            end
+            if not fallback then fallback = o end
+        end
+    end
+    return fallback
+end
+
 net.on("g.act.anchor", function(pc, data)
     if not hostCar() then return end
     -- the item goes into the bank (permanent energy): only anchor items, one deposit per guest per 2 s
@@ -155,8 +170,7 @@ net.on("g.act.anchor", function(pc, data)
     local who = pc and pc:GetAddress() or 0
     if os.clock() - (anchorAt[who] or -10) < 2 then log("PT|act anchor refused (too soon)"); return end
     anchorAt[who] = os.clock()
-    local gob
-    for _, o in ipairs(FindAllOf("BP_Carpart_Internal_Gobbler_C") or {}) do if valid(o) then gob = o break end end
+    local gob = activeGobbler(true)
     local arch = StaticFindObject(data)
     if not valid(arch) then pcall(LoadAsset, data); arch = StaticFindObject(data) end
     if not (gob and valid(arch)) then log("PT|act anchor: no gobbler or archetype %s", data); return end
@@ -188,8 +202,7 @@ end)
 net.on("g.act.arcfx", function(_, data)
     if not guest() then return end
     if type(data) ~= "string" or not data:find("^/Game/Gameplay/Inventory/Items/Resources/Anchor/") then return end
-    local gob
-    for _, o in ipairs(FindAllOf("BP_Carpart_Internal_Gobbler_C") or {}) do if valid(o) then gob = o break end end
+    local gob = activeGobbler(false)
     local arch = StaticFindObject(data)
     if not valid(arch) then pcall(LoadAsset, data); arch = StaticFindObject(data) end
     if not (valid(gob) and valid(arch)) then return end
@@ -199,6 +212,20 @@ net.on("g.act.arcfx", function(_, data)
     guestArcReplayUntil = os.clock() + 5.0
     pcall(gob.AnchorAdded, gob, nil, inst)
     arcReplaying = false
+    -- Watchdog: ensure Gobbling & Highlight never stay stuck false if the dissolve timeline gets interrupted
+    local gobLease = common.lease(gob)
+    common.defer(5500, function()
+        if not guest() then return end
+        local g2 = common.resolve(gobLease)
+        if not valid(g2) then return end
+        local playing = false
+        pcall(function() if valid(g2.AnchorDissovleTimeline) then playing = g2.AnchorDissovleTimeline:IsPlaying() end end)
+        if g2.Gobbling and not playing then
+            g2.Gobbling = false
+            pcall(function() if valid(g2.Highlight) then g2.Highlight:SetActive(true, false) end end)
+            log("PT|act guest cleared stuck ARC Gobbling after replay")
+        end
+    end)
     log("PT|act guest replayed ARC anchor dissolve %s", data:match("[^.]+$") or data)
 end)
 
@@ -430,6 +457,58 @@ net.on("g.act.grab", function(pc, data)
     log("PT|act grab: no pickup %s", data)
 end)
 
+-- Sealant cures a condition, even when the wheel gains no HP. Replay the native
+-- cure on the equipped wheel so the host also gets OnStatusEffectCured.
+local function wheel(name)
+    return name and name:match("^Essentials%.Wheel[FR][LR]$")
+end
+local STATUS = COMP .. "BP_StatusEffectComponent.BP_StatusEffectComponent_C"
+local function flatEffect(sm, item)
+    local list = sm:GetStatusEffects(item)
+    for i = 1, #list do
+        local effect = list[i]:get()
+        if valid(effect) and effect:GetClass():GetFName():ToString() == "SE_FlatTire_C" then return effect end
+    end
+end
+-- Both native cure paths increment this counter only after a successful
+-- removal. The manager's flat flag may still lag behind the item at this point.
+local function sealHook(self)
+    if not guest() then return end
+    local comp = self:get()
+    local name = valid(comp) and carSlotOf(comp)
+    if not wheel(name) then return end
+    local part = car.lastPartsMap and car.lastPartsMap[name]
+    if not part or not part.se:find("SE_FlatTire_C", 1, true) then return end
+    local sm = common.first("BP_StatusEffectManager_C")
+    if not valid(sm) or not valid(comp.Instance) or flatEffect(sm, comp.Instance) then return end
+    part.checked = nil
+    car.healHold[name] = now() + 1.5
+    car.lastPartsSig = nil
+    net.toHost("g.act.seal", name)
+end
+
+net.on("g.act.seal", function(pc, name)
+    if not hostCar() or not wheel(name) or not valid(pc.Pawn) then return end
+    local cm = car.carManager()
+    local m = cm and car.manifestation(cm, name)
+    if not valid(m) or pc.Pawn:GetDistanceTo(m) > 500 then return end
+    local cls = StaticFindObject(STATUS)
+    local sm = common.first("BP_StatusEffectManager_C")
+    if not valid(cls) or not valid(sm) then return end
+    for _, entry in ipairs(m:K2_GetComponentsByClass(cls)) do
+        local comp = entry:get()
+        if valid(comp) and valid(comp.Instance) then
+            local effect = flatEffect(sm, comp.Instance)
+            if effect then
+                local result = {}
+                comp:CureStatusEffect(effect, result)
+                log("PT|act seal %s cured=%s", name, tostring(result.Cured))
+                return
+            end
+        end
+    end
+end)
+
 local HOOKS = {
     { BITS .. ":ShortGrabComplete", grabHook },
     { BITS .. ":Long Grab Complete", grabHook },
@@ -442,6 +521,7 @@ local HOOKS = {
     { "/Game/Gameplay/Inventory/Items/Car/Internal/Gobbler/BP_Carpart_Internal_Gobbler.BP_Carpart_Internal_Gobbler_C:AnchorAdded", anchorStartHook },
     { "/Game/Gameplay/Inventory/Items/Car/Internal/Gobbler/BP_Carpart_Internal_Gobbler.BP_Carpart_Internal_Gobbler_C:AddingAnchorCompleteLogic", anchorHook },
 }
+HOOKS[#HOOKS + 1] = { STATUS .. ":IncrementCureCounter", sealHook }
 local done = {}
 local function hookAll()
     for i, h in ipairs(HOOKS) do
@@ -460,37 +540,64 @@ end
 -- Re-evaluate the native insert interaction after the guest's hand or
 -- receiver changes. Leave aim, reach, door checks and deposit to the game.
 local arcFocus
+local function holdingAnchor(pawn)
+    local hand = {}
+    pcall(function() pawn:GetActiveHandItem(false, hand) end)
+    local item = hand["Hand Item"]
+    if valid(item) and valid(item.Instance) and valid(item.Instance.Archetype)
+        and item.Instance.Archetype:GetFName():ToString():match("^IA_Resource_Anchor_") then
+        return item
+    end
+    for _, a in ipairs(FindAllOf("BP_HandManifestation_Anchor_C") or {}) do
+        if valid(a) and not a:GetFullName():find("/Engine/Transient", 1, true) then
+            return a
+        end
+    end
+    return nil
+end
 local function refreshAnchor()
-    local pc=UEHelpers.GetPlayerController()
-    local pawn=valid(pc) and pc.Pawn
-    if not valid(pawn) or pawn:GetClass():GetFName():ToString()~="PDP_MainCharacter_C" then arcFocus=nil;return end
-    local hand={}
-    pawn:GetActiveHandItem(false,hand)
-    local item=hand["Hand Item"]
-    if not valid(item) or not valid(item.Instance) or not valid(item.Instance.Archetype)
-        or not item.Instance.Archetype:GetFName():ToString():match("^IA_Resource_Anchor_") then
-        arcFocus=nil
+    local pc = UEHelpers.GetPlayerController()
+    local pawn = valid(pc) and pc.Pawn
+    if not valid(pawn) or pawn:GetClass():GetFName():ToString() ~= "PDP_MainCharacter_C" then arcFocus = nil; return end
+    local item = holdingAnchor(pawn)
+    if not valid(item) then
+        arcFocus = nil
         return
     end
-    local arc=common.first("BP_Carpart_Internal_Gobbler_C")
-    if not arc or arc.Gobbling or not valid(arc.Highlight) then arcFocus=nil;return end
-    local key=common.identity(arc)..":"..common.identity(item)
-    local highlight=arc.Highlight
-    if arcFocus==key and highlight:IsActive() then return end
-    local inventory=common.first("BP_InventoryManager_C")
-    local hm=common.first("BP_HighlightManager_C")
-    if not inventory or not hm then return end
-    local out={}
+    local arc = activeGobbler(false)
+    if not valid(arc) or not valid(arc.Highlight) then arcFocus = nil; return end
+    if arc.Gobbling then
+        local playing = false
+        pcall(function() if valid(arc.AnchorDissovleTimeline) then playing = arc.AnchorDissovleTimeline:IsPlaying() end end)
+        if playing or os.clock() < guestArcReplayUntil then arcFocus = nil; return end
+        arc.Gobbling = false
+        log("PT|act guest recovered stuck ARC Gobbling state while holding anchor")
+    end
+    local highlight = arc.Highlight
+    local col = arc.HighlightCollision
+    pcall(function()
+        if valid(col) and col:GetCollisionEnabled() == 0 then col:SetCollisionEnabled(1) end
+    end)
+    local key = common.identity(arc) .. ":" .. common.identity(item)
+    if arcFocus == key and highlight:IsActive() then
+        local okS, should = pcall(function() return arc:K2_ShouldHighlight(highlight) end)
+        if okS and should then return end
+    end
+    local inventory = common.first("BP_InventoryManager_C")
+    local hm = common.first("BP_HighlightManager_C")
+    if not (valid(inventory) and valid(hm)) then return end
+    local out = {}
     inventory:GetAnchorInventories(out)
     if not valid(out.GobblerInventory) then return end
-    local external=arc.BP_InventoryContainerComponent_ExternalInventory
-    if valid(external) and not same(external.Container,out.GobblerInventory) then
-        external.Container=out.GobblerInventory
+    local external = arc.BP_InventoryContainerComponent_ExternalInventory
+    if valid(external) and not same(external.Container, out.GobblerInventory) then
+        external.Container = out.GobblerInventory
     end
-    if not arc:K2_ShouldHighlight(highlight) then return end
-    if not highlight:IsActive() then highlight:SetActive(true,false) end
-    hm["Refresh Highlight"](hm,highlight)
-    arcFocus=key
+    local okS, should = pcall(function() return arc:K2_ShouldHighlight(highlight) end)
+    if not (okS and should) then return end
+    if not highlight:IsActive() then highlight:SetActive(true, false) end
+    hm["Refresh Highlight"](hm, highlight)
+    arcFocus = key
 end
 RegisterLoadMapPreHook(function() arcFocus=nil end)
 

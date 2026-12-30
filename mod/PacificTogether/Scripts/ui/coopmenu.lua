@@ -50,7 +50,7 @@ local shuttingDown = false
 local statusUntil = 0
 local lobbyName = ""
 local shortcuts = {
-    ["menu.connect"]="F1", ["menu.save_nick"]="F2", ["menu.players"]="F3",
+    ["menu.connect"]="F1", ["menu.save_nick"]="F2",
     ["menu.lan_toggle"]="F4", ["menu.steam_toggle"]="F5", ["menu.host_save"]="F6",
     ["menu.close"]="Esc",
 }
@@ -450,7 +450,6 @@ local function syncSaveCoopPanel(pc)
             item.refresh()
         end
     end
-    saveOpt("menu.players", function() return settings.limit end, function() settings.limit = 2 + (settings.limit - 1) % 3 end)
     saveOpt("menu.lan_toggle", function() return state(settings.lan) end, function() settings.lan = not settings.lan end)
     saveOpt("menu.steam_toggle", function() return state(settings.steam) end, function() settings.steam = not settings.steam end)
 
@@ -569,7 +568,6 @@ local function build(pc)
         end
     end
     local function state(on) return T(on and "menu.enabled" or "menu.disabled") end
-    option("menu.players", function() return settings.limit end, function() settings.limit = 2 + (settings.limit - 1) % 3 end)
     option("menu.lan_toggle", function() return state(settings.lan) end, function() settings.lan = not settings.lan end)
     option("menu.steam_toggle", function() return state(settings.steam) end, function() settings.steam = not settings.steam end)
 
@@ -689,9 +687,10 @@ local function searchLan()
         local game=games[i]
         row.address=game and game.address
         row.frame:SetVisibility(game and 0 or (i <= 10 and 3 or 1))
+        if not (valid(row.widget) and valid(row.frame)) then break end
         row.widget:SetVisibility(game and 0 or 1)
         local label = game and game.label or T("menu.empty_slot")
-        row.frame.PTLanRowTxt:SetText(FText(label))
+        if valid(row.frame.PTLanRowTxt) then row.frame.PTLanRowTxt:SetText(FText(label)) end
         if game then setBookletText(row.widget, label, true) end
     end
 end
@@ -706,7 +705,7 @@ LoopInGameThreadWithDelay(250,function()
         if not name or name=="" then name=T("menu.host_default") end
         name=name:gsub("[%c|]"," ")
         local listening=PTNative_LanAdvertise(string.format("%s|%d|%d|%s|%d|%d|%s",
-            lanSession,session.listenPort(),common.PROTOCOL_VERSION,common.MOD_VERSION,1+#(status.guests or {}),lobby.armed and lobby.limit or 4,name))
+            lanSession,session.listenPort(),common.PROTOCOL_VERSION,common.MOD_VERSION,1+#(status.guests or {}),lobby.limit,name))
         if not listening and not advertOn then log("PT|coopmenu LAN advertisement failed to bind UDP 37779") end
     elseif advertOn then PTNative_LanAdvertise("") end
     advertOn=on
@@ -773,14 +772,18 @@ LoopInGameThreadWithDelay(33, function()
         wasEscDown = escDown
 
         if isOpen then
-            for _, row in ipairs(ui.lanRows) do
-                local hot = row.address ~= nil and row.widget:IsHovered()
-                if hot ~= row.hot then
-                    row.hot = hot
-                    row.frame.PTHighlight:SetVisibility(hot and 3 or 2)
-                    row.frame.PTLanRowTxt:SetColorAndOpacity(hot and {
-                        SpecifiedColor = { R=.85, G=.85, B=.81, A=1 }, ColorUseRule=0
-                    } or INK_COLOR)
+            for _, row in ipairs(ui.lanRows or {}) do
+                if valid(row.widget) and valid(row.frame) then
+                    local hot = row.address ~= nil and row.widget:IsHovered()
+                    if hot ~= row.hot then
+                        row.hot = hot
+                        if valid(row.frame.PTHighlight) then row.frame.PTHighlight:SetVisibility(hot and 3 or 2) end
+                        if valid(row.frame.PTLanRowTxt) then
+                            row.frame.PTLanRowTxt:SetColorAndOpacity(hot and {
+                                SpecifiedColor = { R=.85, G=.85, B=.81, A=1 }, ColorUseRule=0
+                            } or INK_COLOR)
+                        end
+                    end
                 end
             end
         end

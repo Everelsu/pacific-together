@@ -138,7 +138,8 @@ local function guestInCar()
     if not valid(pawn) then return end
     local car = package.loaded.car
     if car and car.gliding and car.gliding(pawn) then return end -- let entry/exit glide animate PercentInCar smoothly
-    local pct = seatedIn(pawn) and 1 or 0
+    -- A confirmed native seat can attach through a child actor while the car is rebound.
+    local pct = (seatedIn(pawn) or (car and car.isRiding and car.isRiding())) and 1 or 0
     if pawn.PercentInCar ~= pct then
         pawn.PercentInCar = pct
         log("PT|feel in-car percent %d", pct)
@@ -155,10 +156,8 @@ local function guestCabin()
 end
 
 local function refreshGuest()
-    gcar = carCar()
     gaudio = gcar and ownedBy("AC_CarAudio_C", gcar) or nil
     gsp = gcar and ownedBy("BP_CarPart_Internal_Speedometer_C", gcar) or nil
-    pcall(guestInCar)
     if os.clock() < cabinRetryAt then return end
     local ok, err = pcall(guestCabin)
     if not ok then cabinRetryAt = os.clock() + 10 log("PT|error feel cabin %s (again in 10 s)", tostring(err)) end
@@ -201,6 +200,10 @@ local scrapeAt = 0
 LoopInGameThreadWithDelay(100, function()
     role = mode()
     local ok, err = pcall(function()
+        if role == "client" then
+            gcar = carCar()
+            pcall(guestInCar)
+        end
         if active() then hookAudio() else unhookAudio() end
         if role == "client" then
             refreshGuest()

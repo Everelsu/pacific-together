@@ -72,6 +72,7 @@ local function account(where, d)
 end
 local function timed(fn, where)
     return function(...)
+        if common.isShuttingDown() then common.closeLog(); return end
         common.crumb(where)
         local t = os.clock()
         local r = table.pack(pcall(fn, ...))
@@ -103,7 +104,11 @@ LoopInGameThreadWithDelay = function(ms, fn)
             bucket = {}
             coalesced[ms] = bucket
             rawLoop(ms, function()
-                for i = 1, #bucket do bucket[i]() end
+                if common.isShuttingDown() then common.closeLog(); return end
+                for i = 1, #bucket do
+                    if common.isShuttingDown() then common.closeLog(); return end
+                    bucket[i]()
+                end
             end)
         end
         bucket[#bucket + 1] = wrapped
@@ -122,7 +127,12 @@ end
 
 -- the native layer registers its functions only after this script has started
 ExecuteInGameThreadWithDelay(1000, function()
+    if common.isShuttingDown() then return end
     log("PT|native version=%s", PTNative_Version and PTNative_Version() or "missing")
+    pcall(RegisterHook, "/Script/Engine.GameInstance:ReceiveShutdown", function()
+        common.shuttingDown = true
+        common.closeLog()
+    end)
 end)
 
 if STATUS_MS then

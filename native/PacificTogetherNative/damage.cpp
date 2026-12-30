@@ -10,6 +10,8 @@
 #include <deque>
 #include <unordered_map>
 
+#include "transport.hpp"
+
 using namespace RC;
 using namespace RC::Unreal;
 namespace {
@@ -26,7 +28,7 @@ void clear() {
     hits.clear(); receivers.clear();
 }
 void intercept(Hook::TCallbackIterationData<void>& call, UObject* context, UFunction* function, void* params) {
-    if (!context || !function || !params || receivers.empty()) return;
+    if (pt_is_shutting_down() || !context || !function || !params || receivers.empty()) return;
     auto it = receivers.find(context);
     if (it == receivers.end() || it->second.Get() != context) return;
     auto name = function->GetName();
@@ -41,6 +43,8 @@ void intercept(Hook::TCallbackIterationData<void>& call, UObject* context, UFunc
     hits.push_back({FWeakObjectPtr(context), FWeakObjectPtr(payload), rooted});
 }
 }
+auto pt_damage_shutdown() -> void { clear(); }
+
 auto pt_register_damage(const LuaMadeSimple::Lua& lua) -> void {
     lua.register_function("PTNative_DamageReceiver", [](const LuaMadeSimple::Lua& l) -> int {
         if (l.get_stack_size() != 1 || !l.is_integer()) { l.set_bool(false); return 1; }

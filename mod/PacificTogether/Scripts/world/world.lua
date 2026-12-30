@@ -251,12 +251,23 @@ local function hookGlob()
     end)
 end
 
+local lastWorldSig, lastWorldAt, lastWorldGuests = nil, 0, 0
+RegisterLoadMapPreHook(function() lastWorldSig, lastWorldAt, lastWorldGuests = nil, 0, 0 end)
 local function hostTick()
     try("globhook", hookGlob)
     replicate()
     if M.coopWeather then try("coopweather", spookyTick) end
     local data = snapshot()
-    net.toGuests("g.world.state", data)
+    local gn = #net.guests()
+    -- Send immediately when weather/storm/gate/boons/overrides change or a new guest joins; otherwise 4 s heartbeat for ToD.
+    local sig = data:gsub("tod\t[^\n]*", "tod")
+    local nowT = os.clock()
+    if sig ~= lastWorldSig or gn > lastWorldGuests or nowT - lastWorldAt >= 4.0 then
+        lastWorldSig, lastWorldAt, lastWorldGuests = sig, nowT, gn
+        net.toGuests("g.world.state", data)
+    else
+        lastWorldGuests = gn
+    end
 end
 
 -- ---------------------------------------------------------------- guest
@@ -542,13 +553,14 @@ local function ambience()
     local char = cm and cm:GetCharacterActor()
     if not (am and char and char:IsValid()) then return end
     if ambienceFor ~= char:GetFullName() then ambienceFor, tries = char:GetFullName(), 3 end
-    if tries <= 0 or (am.VFXInitialized and am.AmbsReadyToPlay) then return end
+    -- Even an initialized manager can lack the two client-only capture actors.
+    if tries <= 0 then return end
     tries = tries - 1
     if not am.AmbsReadyToPlay then am:RetryInitialize() end
     if not am.VFXInitialized then
         -- each call makes a new falling-rain component: the old one would stay where it stood
         local old = am.RainSystem
-        if old:IsValid() then pcall(function() old:DestroyComponent(old) end) end
+        if old and old:IsValid() then pcall(function() old:DestroyComponent(old) end) end
         am:InitializeAmbientVFX()
     end
     if not first("rainOcclusionCamera_Blueprint_C") then am:SpawnRainOcclusionCamera() end
@@ -560,6 +572,105 @@ local function ambience()
     end
     log("PT|world guest ambience vfx=%s ready=%s", tostring(am.VFXInitialized), tostring(am.AmbsReadyToPlay))
 end
+
+-- Signed precipitation is a simulation OUTPUT. Matching the preset alone still
+-- leaves rain density, wind and windshield spray on two independent timelines.
+local weather = {}
+RegisterLoadMapPreHook(function()
+    weather, ambienceFor, tries = {}, nil, nil
+end)
+-- UpdateRainVFX reads the rendered gust from the material collection, which
+-- can differ from the ToD wind vector. Preserve the collection's own units.
+local function gust(tod, target)
+    local lib, mpc = common.resolve(weather.lib), common.resolve(weather.mpc)
+    if not lib or not mpc then
+        lib = StaticFindObject("/Script/Engine.Default__KismetMaterialLibrary")
+        mpc = StaticFindObject("/Game/BaseArt/MPC/MPC_GlobalProperties.MPC_GlobalProperties")
+        if not (lib:IsValid() and mpc:IsValid()) then return end
+        weather.lib, weather.mpc = common.lease(lib), common.lease(mpc)
+    end
+    local speed, direction = FName("Wind Speed"), FName("WindDir")
+    if target then
+        lib:SetScalarParameterValue(tod, mpc, speed, target[9])
+        lib:SetVectorParameterValue(tod, mpc, direction, {R=target[10], G=target[11], B=target[12], A=target[13]})
+    else
+        local c = lib:GetVectorParameterValue(tod, mpc, direction)
+        return string.format("|%.3f|%.3f|%.3f|%.3f|%.3f", lib:GetScalarParameterValue(tod, mpc, speed), c.R, c.G, c.B, c.A)
+    end
+end
+local function weatherTick()
+    local tod = FindFirstOf("BP_ToDManager_C")
+    if not (tod and live(tod)) then return end
+    local am = FindFirstOf("BP_AmbienceManager_C")
+    if not (am and live(am)) then am = nil end
+    local dir = tod.CurrentWindDirection
+    if not safety.guest() then
+        local data = string.format("%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d",
+            tod.Precipiation, tod.CurrentWindSpeed, tod.CurrentWindVariance,
+            dir.X, dir.Y, dir.Z, tod.CurrentWetnessBuildup, am and (am.AcidRainPlaying and 1 or 0) or -1)
+        local ok, wind = pcall(gust, tod)
+        if ok and wind then data = data .. wind end
+        if data ~= weather.last or os.clock() >= (weather.nextAt or 0) then
+            net.toGuests("g.world.fx", data)
+            weather.last, weather.nextAt = data, os.clock() + 2
+        end
+        return
+    end
+    local v = weather.target
+    if not v or os.clock() > weather.untilAt then return end
+    local drift = math.abs(tod.Precipiation - v[1]) > 0.0005
+    if drift then tod:SetCurrentPrecipitation(v[1]) end
+    if v[9] then pcall(gust, tod, v) end
+    if math.abs(tod.CurrentWindSpeed - v[2]) > 0.0005 then tod:SetCurrentWindSpeed(v[2]) end
+    if math.abs(tod.CurrentWindVariance - v[3]) > 0.0005 then tod:SetCurrentWindVariance(v[3]) end
+    if math.abs(dir.X-v[4]) + math.abs(dir.Y-v[5]) + math.abs(dir.Z-v[6]) > 0.002 then
+        tod:SetCurrentWindDirection({X=v[4], Y=v[5], Z=v[6]})
+    end
+    if math.abs(tod.CurrentWetnessBuildup - v[7]) > 0.001 then tod:SetCurrentWetnessBuildup(v[7]) end
+    if not am or not am.VFXInitialized or M.mutate == "noambience" then return end
+    if drift and am.RainSystem and am.RainSystem:IsValid() and am.RainSplashSystem and am.RainSplashSystem:IsValid() then
+        am:UpdateRainVFX()
+    end
+    local car = package.loaded.car
+    local actor = car and car.theCar(false)
+    if actor and actor:IsValid() then
+        local current = common.resolve(weather.car)
+        if not current or current:GetAddress() ~= actor:GetAddress() then
+            weather.car, weather.rain = nil, nil
+            local capture = actor.Capture_RainSim
+            if capture and capture:IsValid() and actor.NS_RainSim:IsValid() and actor.NS_RainWipeBurst_L:IsValid()
+                and actor.NS_RainWipeBurst_R:IsValid() then
+                actor:RainSimSetup()
+                capture:SetActive(true, false)
+                if am.RainSystem and am.RainSystem:IsValid() then actor:SetCarRainVFXVisibility(not am.RainSystem.bHiddenInGame) end
+                weather.car = common.lease(actor)
+            end
+        end
+        -- Native density curve, local cave/roof occlusion and graphics options.
+        if weather.car and (drift or weather.rain ~= v[1]) then
+            am:UpdateWindshield()
+            weather.rain = v[1]
+        end
+    end
+    if am.AmbsReadyToPlay and v[8] >= 0 and am.AcidRainPlaying ~= (v[8] == 1) then
+        if v[8] == 1 then am:PlayAcidRainEvent() else am:StopAcidRainEvent() end
+    end
+end
+net.on("g.world.fx", function(_, data)
+    if not M.enabled or not safety.guest() or #data > 192 then return end
+    local v = split(data)
+    if #v ~= 8 and #v ~= 13 then return end
+    for i = 1, #v do
+        v[i] = tonumber(v[i])
+        if not v[i] or math.abs(v[i]) > 100000 then return end
+    end
+    weather.target, weather.untilAt = v, os.clock() + 4
+end)
+LoopInGameThreadWithDelay(200, function()
+    if not M.enabled or not safety.active() then return end
+    if not safety.guest() and #net.guests() == 0 then weather.last = nil; return end
+    try("weather", weatherTick)
+end)
 
 -- G3: the mission-manager pre-hooks that keep the guest from starting a story live in story.lua.
 

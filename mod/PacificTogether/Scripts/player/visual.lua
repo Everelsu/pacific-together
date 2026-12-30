@@ -20,7 +20,8 @@ M.zone = os.getenv("PT_VISUAL_ZONE") ~= "0" -- the zone props mirror: on (2026-1
 
 local RF_WasLoaded = 0x00080000 -- placed in the map file: the guest has it already
 
-local function live(o) return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) end
+local unsafeFlags = EInternalObjectFlags.PendingKill | EInternalObjectFlags.AsyncLoading | EInternalObjectFlags.Unreachable
+local function live(o) return o and o:IsValid() and not o:HasAnyInternalFlags(unsafeFlags) end
 -- where the time goes, one line a minute (FPS hunt 2026-11-01: ~1.1 s a minute on the host in a zone)
 local spent, spentAt = {}, os.clock()
 local function try(what, fn, ...)
@@ -120,7 +121,7 @@ local function eachPart(fn)
             local name = car.slotName(slot)
             local m = car.manifestation and car.manifestation(cm, name)
             local tc = m and tintOf(m)
-            if tc then fn(name, tc) end
+            if tc then fn(name, tc, m) end
         end
     end)
 end
@@ -135,26 +136,113 @@ local function paintLines()
     return table.concat(L, "\n")
 end
 
+-- Observe completed local tool uses only. Network replay also calls SetPaint/SetDecal.
+local tint = { pending = {} }
+function M.beginPaint(tool)
+    tint.start = nil
+    local m = tool.TargetedActor
+    local tc = live(m) and tintOf(m)
+    if not tc then return end
+    local p, _, d = props(tc)
+    tint.start = { tool = tool:GetAddress(), part = common.lease(m), p = p, d = d, at = os.clock() }
+end
+function M.finishPaint(tool, decal)
+    local start = tint.start
+    tint.start = nil
+    -- The last charge may destroy the tool during OnUseComplete.
+    local m = live(tool) and tool.TargetedActor or nil
+    if start and os.clock() - start.at < 15 and (not live(tool) or start.tool == tool:GetAddress()) then
+        local old = common.resolve(start.part)
+        if not live(m) then m = old end
+        if not old or not live(m) or old:GetAddress() ~= m:GetAddress() then start = nil end
+    else start = nil end
+    local name = live(m) and require("guestact").slotOf(m)
+    local tc = name and tintOf(m)
+    if not tc then return end
+    local p, en, d = props(tc)
+    if not p then return end
+    local function send(channel, path)
+        if net.toHost("g.vis.tint", table.concat({name, fpath(m:GetClass()), channel, en, path}, "\t")) then
+            local key = name .. ":" .. channel
+            local entry = { path = path, part = common.lease(m) }
+            tint.pending[key] = entry
+            -- Ignore an older snapshot in flight only for this layer and this part.
+            -- On rejection the host's unchanged finish wins after the grace period.
+            common.defer(1200, function()
+                if tint.pending[key] == entry then
+                    tint.pending[key], tint.received = nil, true
+                end
+            end)
+        end
+    end
+    -- Use the same source palettes and layer flags as BP_Tool_Target_Paint.
+    -- A host snapshot during the spray can also change the unrelated layer.
+    if live(tool) and live(tool.BP_TintableComponent) then
+        local paint, _, sticker = props(tool.BP_TintableComponent)
+        if paint and (tool.SetPaint == true or tool.SetDecal == true) then
+            if tool.SetPaint == true then send("P", paint) end
+            if tool.SetDecal == true then send("D", sticker) end
+            return
+        end
+    end
+    if (start and start.p ~= p) or (not start and not decal) then send("P", p) end
+    if (start and start.d ~= d) or (not start and decal) then send("D", d) end
+end
+
+function tint.set(tc, channel, path)
+    local c
+    if path ~= "" then
+        local kind = channel == "P" and "Paint" or "Decal"
+        local leaf = path:match("^/Game/BaseArt/Palettes/" .. kind .. "s/(BP_Palette_" .. kind .. "_[%w_]+)%.")
+        if not leaf or path ~= "/Game/BaseArt/Palettes/" .. kind .. "s/" .. leaf .. "." .. leaf .. "_C" then return false end
+        c = loadObj(path)
+        if not c then return false end
+    end
+    if channel == "P" then tc:SetPaint(c, NOTAG) else tc:SetDecal(c, NOTAG) end
+    return true
+end
+function M.refreshPaint()
+    tint.received = true
+end
+function tint.waiting(key, path, m)
+    local entry = tint.pending[key]
+    if not entry then return false end
+    local old = common.resolve(entry.part)
+    if entry.path ~= path and old and old:GetAddress() == m:GetAddress() then return true end
+    tint.pending[key] = nil
+    return false
+end
 local function applyPaint(data)
     local want = {}
     for line in data:gmatch("[^\n]+") do
         local n, p, en, d = line:match("^([^\t]*)\t([^\t]*)\t([^\t]*)\t(.*)$")
         if n then want[n] = { p, en, d } end
     end
-    eachPart(function(name, tc)
+    eachPart(function(name, tc, m)
         local w = want[name]
         if not w then return end
         local p, en, d = props(tc)
         if not p then return end
-        if w[1] ~= p and w[1] ~= "" then
-            local c = loadObj(w[1])
-            if c then tc:SetPaint(c, NOTAG); log("PT|visual paint %s %s", name, w[1]:match("[^.]+$")) end
+        local changed = false
+        if not tint.waiting(name .. ":P", w[1], m) and w[1] ~= p then
+            local c = w[1] ~= "" and loadObj(w[1]) or nil
+            if c or w[1] == "" then tc:SetPaint(c, NOTAG); changed = true; log("PT|visual paint %s %s", name, w[1]:match("[^.]+$") or "clear") end
         end
-        if w[3] ~= d and w[3] ~= "" then
-            local c = loadObj(w[3])
-            if c then tc:SetDecal(c, NOTAG); log("PT|visual decal %s %s", name, w[3]:match("[^.]+$")) end
+        if not tint.waiting(name .. ":D", w[3], m) and w[3] ~= d then
+            local c = w[3] ~= "" and loadObj(w[3]) or nil
+            if c or w[3] == "" then tc:SetDecal(c, NOTAG); changed = true; log("PT|visual decal %s %s", name, w[3]:match("[^.]+$") or "clear") end
         end
-        if w[2] ~= en then tc:SetTintingEnabled(w[2] == "1") end
+        if w[2] ~= en then tc:SetTintingEnabled(w[2] == "1"); changed = true end
+        -- Repainting can replace or reset MIDs; always rebuild & re-apply visual damage on change or first sight of part!
+        if live(m) then
+            tint.seenParts = tint.seenParts or {}
+            local addr = m:GetAddress()
+            if changed or not tint.seenParts[addr] then
+                tint.seenParts[addr] = true
+                local car = package.loaded.car
+                if car and car.refreshPartDamageVisuals then pcall(car.refreshPartDamageVisuals, m, name) end
+            end
+        end
     end)
 end
 
@@ -297,6 +385,7 @@ local cache = {} -- host: actor name -> { addr, line } of static meshes (they ne
 -- address is checked every time: a freed address reused by an actor of another class is read again.
 -- shortcut: reuse by an actor of the same class keeps the old name and cached mesh line until the next map
 local kinds = {}
+local placedInit, lastZoneSig = {}, nil
 local function kindOf(o)
     local addr = o:GetAddress()
     -- live first: GetClass reads the object, and a sweep's list can hold actors destroyed since (IsValid does not read it)
@@ -306,7 +395,13 @@ local function kindOf(o)
     local e = kinds[addr]
     if e and e[1] == cls then return e[2], addr end
     local k = false
-    if not o:HasAnyFlags(RF_WasLoaded) then
+    if o:HasAnyFlags(RF_WasLoaded) then
+        -- Streamed fence sections may not exist during LoadMapPost.
+        local cn = o:GetClass():GetFName():ToString()
+        if cn:find("^BP_Destruct_.*Fence") then
+            placedInit[o:GetFName():ToString()] = common.lease(o)
+        end
+    else
         local cn = o:GetClass():GetFName():ToString()
         if (cn == "StaticMeshActor" or allowed(cn)) and not fpath(o):find("/Engine/Transient", 1, true) then k = { cn, o:GetFName():ToString() } end
     end
@@ -328,10 +423,11 @@ local function scanStep(budget)
     -- a sweep paused for a while (guest busy) or running long holds stale actors: start over (the verdicts in kinds stay)
     if sweep and (os.clock() - sweep.at > 5 or os.clock() - sweep.born > 60) then sweep = nil end
     if not sweep then
-        -- 5 s between sweeps: back to back they were ~1 s of every minute on the host (2298 actors, 5.1 s a sweep; FPS hunt
-        -- 2026-11-01). Doors pressed by a player go at once through their hooks; the sweep catches the rest.
+        -- Rest between sweeps (15 s in Garage where actors are mostly static, 10 s in Zones; hooks push doors/anchors/breaks at 0 ms).
+        -- Also return immediately after FindAllOf("Actor") so its C++ scan never stacks with Lua iteration on the same frame!
         if os.clock() < restAt then return nil end
-        sweep = { list = FindAllOf("Actor") or {}, i = 1, cur = {}, born = os.clock() }
+        sweep = { list = FindAllOf("Actor") or {}, i = 1, cur = {}, born = os.clock(), at = os.clock() }
+        return nil
     end
     sweep.at = os.clock()
     local t0 = os.clock()
@@ -348,13 +444,14 @@ local function scanStep(budget)
     sweeps = sweeps + 1
     if sweeps % 20 == 1 then log("PT|visual sweep %d actors in %.1f s", #sweep.list, os.clock() - sweep.born) end
     local cur = sweep.cur
-    sweep, restAt = nil, os.clock() + 5
+    local restSec = (mapName() == "RB_Garage") and 15 or 10
+    sweep, restAt = nil, os.clock() + restSec
     return cur
 end
 
 local sent, queue, lastMap, lastGuests = {}, {}, nil, 0
 local baselineQueued, baselineReceived = false, false
-local placedInit, leafGoneSent, lastZoneSig = {}, {}, nil
+
 local function reset() baselineQueued = false; sent, queue, cache, ids, nextId, newDefs, kinds, sweep = {}, {}, {}, {}, 0, {}, {}, nil; lastZoneSig = nil end
 -- Snapshot level-placed (RF_WasLoaded) actors right after map load on the host BEFORE BP_SpawningManager
 -- runs Execute Spawn Leafs / CloseUnusedEntranceExits, so any level-placed prefab variants or obstacles
@@ -364,7 +461,7 @@ local function isLeafCandidate(cn)
         or cn:find("^BP_Building") or cn:find("^BP_Prop_") or cn:find("^BP_Door_") or cn:find("^BP_RoadObstruct_")
 end
 RegisterLoadMapPostHook(function()
-    placedInit, leafGoneSent, lastZoneSig = {}, {}, nil
+    placedInit, lastZoneSig = {}, nil
     if common.netMode() ~= "listen" then return end
     local m = mapName()
     if m == "" or m == "RB_MainMenu" or m:find("Garage", 1, true) then return end
@@ -387,15 +484,14 @@ local function syncZoneStructure(force)
     local m = mapName()
     if m == "" or m == "RB_MainMenu" or m:find("Garage", 1, true) then return end
     local sm = common.first("BP_SpawningManager_C")
-    if not live(sm) then return end
     local entName, exitName = "", ""
     pcall(function()
-        if live(sm.PickedEntrance) then entName = sm.PickedEntrance:GetFName():ToString() end
-        if live(sm.PickedExit) then exitName = sm.PickedExit:GetFName():ToString() end
+        if live(sm) and live(sm.PickedEntrance) then entName = sm.PickedEntrance:GetFName():ToString() end
+        if live(sm) and live(sm.PickedExit) then exitName = sm.PickedExit:GetFName():ToString() end
     end)
     local removed = {}
     pcall(function()
-        if sm.LeafRemovedActors then
+        if live(sm) and sm.LeafRemovedActors then
             sm.LeafRemovedActors:ForEach(function(elem)
                 local a = elem:get()
                 if a and a:IsValid() then
@@ -411,7 +507,7 @@ local function syncZoneStructure(force)
     local rList = {}
     for nm in pairs(removed) do rList[#rList + 1] = nm end
     table.sort(rList)
-    local sig = entName .. "|" .. exitName .. "|" .. tostring(#rList)
+    local sig = entName .. "|" .. exitName .. "|" .. table.concat(rList, "\n")
     if not force and sig == lastZoneSig then return end
     lastZoneSig = sig
     if entName ~= "" or exitName ~= "" then
@@ -488,6 +584,7 @@ net.on("g.vis.hello", function()
     local alreadyPrescanned = (not M.ready) and (mapName() == lastMap) and (#queue > 0 or sweep ~= nil)
     if not alreadyPrescanned then M.hello = true end
     M.ready = true
+    tint.refresh = true
     log("PT|visual hello from the guest (prescanned=%s q=%d)", tostring(alreadyPrescanned), #queue)
     pcall(syncZoneStructure, true)
 end)
@@ -848,6 +945,41 @@ net.on("g.vis.brk", function(_, key)
     end
 end)
 
+-- Merge all packets of a cull pass. Never scan every actor once per packet.
+local culls = {}
+RegisterLoadMapPreHook(function() culls = {} end)
+local function drainCulls()
+    if not culls.names or os.clock() < culls.at then return end
+    if not culls.list then
+        culls.list, culls.index = FindAllOf("Actor") or {}, 1
+        culls.restart = false
+    end
+    local deadline = os.clock() + 0.0015
+    while culls.index <= #culls.list and os.clock() < deadline do
+        local o = culls.list[culls.index]
+        culls.index = culls.index + 1
+        if live(o) and o:HasAnyFlags(RF_WasLoaded) then
+            local name = o:GetFName():ToString()
+            if culls.names[name] then
+                local w = o:GetWorld()
+                local level = live(w) and w.PersistentLevel
+                local owner = live(level) and level.OwningWorld
+                if owner and live(owner) and owner:GetAddress() == world():GetAddress() then
+                    o:K2_DestroyActor()
+                    culls.names[name] = nil
+                end
+            end
+        end
+    end
+    if culls.index <= #culls.list then return end
+    culls.list = nil
+    for name, expiry in pairs(culls.names) do
+        if expiry <= os.clock() then culls.names[name] = nil end
+    end
+    if not next(culls.names) then culls = {}; return end
+    culls.at = os.clock() + (culls.restart and 0 or 3)
+end
+
 -- Guest: apply host's zone structure (destroy RF_WasLoaded leaf-removed ghost actors & close unused road exits)
 net.on("g.vis.zone", function(_, data)
     if not (M.enabled and M.zone and safety.guest()) then return end
@@ -865,18 +997,9 @@ net.on("g.vis.zone", function(_, data)
         end
         if closed > 0 then log("PT|visual guest closed %d unused road exits (ent=%s exit=%s)", closed, ent, ext) end
     elseif kind == "R" then
-        local want = {}
-        for nm in rest:gmatch("[^\n]+") do want[nm] = true end
-        local n = 0
-        for _, o in ipairs(FindAllOf("Actor") or {}) do
-            if live(o) and o:HasAnyFlags(RF_WasLoaded) then
-                local nm = o:GetFName():ToString()
-                if want[nm] then
-                    if pcall(function() o:K2_DestroyActor() end) then n = n + 1 end
-                end
-            end
-        end
-        if n > 0 then log("PT|visual guest removed %d host-culled level-placed actors", n) end
+        culls.names = culls.names or {}
+        culls.at, culls.restart = os.clock(), true
+        for nm in rest:gmatch("[^\n]+") do culls.names[nm] = os.clock() + 45 end
     end
 end)
 
@@ -1303,12 +1426,31 @@ end)
 
 local wantLevels, wantPaint
 net.on("g.vis.lv", function(_, data) wantLevels = data end)
-net.on("g.vis.paint", function(_, data) wantPaint = data end)
+net.on("g.vis.paint", function(_, data)
+    if safety.guest() then wantPaint = data; M.refreshPaint() end
+end)
 
 local beat, lastLv, lastPaint = 0, nil, nil
 -- paint is read on a hook (garage paint: SetPaint, SetDecal, SetTintingEnabled on the tintable component) or every 5 s, not every
 -- 500 ms (the part walk was ~1 ms of every 5 ms host tick); PT|probe lines show whether the hooks fire on the host
 local paintDirty, paintHooked, paintProbe = true, false, 0
+RegisterLoadMapPreHook(function()
+    tint.start, tint.pending, tint.received = nil, {}, nil
+    tint.refresh, tint.retry, wantPaint, lastPaint = true, nil, nil, nil
+end)
+net.on("g.vis.tint", function(pc, data)
+    if common.netMode() ~= "listen" or not safety.active() or not live(pc) or not live(pc.Pawn) or #data > 768 then return end
+    local slot, cls, channel, en, path = data:match("^([%w_.]+)\t([^\t]+)\t([PD])\t([01])\t([^\t]*)$")
+    if not slot then return end
+    tint.refresh = true
+    eachPart(function(name, tc, m)
+        if name ~= slot or fpath(m:GetClass()) ~= cls or pc.Pawn:GetDistanceTo(m) > 500 then return end
+        local p, enabled, d = props(tc)
+        if not p then return end
+        if (channel == "P" and p or d) ~= path and not tint.set(tc, channel, path) then return end
+        if enabled ~= en then tc:SetTintingEnabled(en == "1") end
+    end)
+end)
 local paintHooks = {} -- SetPaint etc. -> registered
 local function hookPaint()
     if paintHooked then return end
@@ -1338,10 +1480,11 @@ local function hostTick()
         local s = table.concat(levelPackages(), "\n")
         if s ~= lastLv or beat % 40 == 1 then lastLv = s; net.toGuests("g.vis.lv", s) end
     end
-    if paintDirty or beat % 20 == 0 then
+    if (tint.refresh and beat >= (tint.retry or 0)) or paintDirty or beat % 20 == 0 then
         paintDirty = false
+        tint.retry = beat + 4
         local p = paintLines()
-        if p ~= "" and (p ~= lastPaint or beat % 120 == 0) then lastPaint = p; net.toGuests("g.vis.paint", p) end
+        if p ~= "" and (tint.refresh or p ~= lastPaint or beat % 120 == 0) then tint.refresh, lastPaint = false, p; net.toGuests("g.vis.paint", p) end
     end
     if beat % 4 == 0 and mapName() == "RB_Garage" then -- zone doors are the game's prefab copies above (and a zone's list could pass the 32 KB message cap)
         local d = doorStates()
@@ -1380,7 +1523,7 @@ local function guestTick()
     end
     if wantLevels and beat % 8 == 0 then try("levels", applyLevels, wantLevels) end
     -- a new list, and every 10 s for parts installed since (each pass reads every part's tint)
-    if wantPaint and (wantPaint ~= paintDone or beat % 40 == 0) then paintDone = wantPaint; try("paint", applyPaint, wantPaint) end
+    if wantPaint and (tint.received or wantPaint ~= paintDone or beat % 40 == 0) then tint.received, paintDone = false, wantPaint; try("paint", applyPaint, wantPaint) end
     if #todo > 0 then try("props", applyProps) end
     -- shortcut: the loading screen waits at most 30 s for the copies (1300+ took 55 s, friend session 2026-11-08); the rest, nearest
     -- first, arrive in play. Upgrade: faster copy build or send if guests see props popping in.
@@ -1427,6 +1570,7 @@ end
 -- Fast 50 ms prop-build drain while behind the loading screen so the entire zone around the car spawns before fade-in!
 LoopInGameThreadWithDelay(50, function()
     if not M.enabled or not M.zone or not safety.active() or not safety.guest() then return end
+    if culls.names then try("culls", drainCulls) end
     if #todo > 0 and net.lifecycle() ~= "active" then try("props", applyProps) end
 end)
 

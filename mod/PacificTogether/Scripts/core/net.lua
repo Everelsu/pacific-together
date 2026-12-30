@@ -12,7 +12,7 @@ assert(type(PTNative_MsgReset) == "function", "PacificTogetherNative is outdated
 local M = {}
 local handlers = {}
 -- Extensions ride the author's PT1/PT1A contract, only after both peers opt in.
-local offered = "motion,item-tint,item-light,world-clock,item-clock,cosmetic-motion,antenna-motion,car-motion,door-motion,named-storage,foliage,foliage-state,foliage-impulse,wreck-state,drop-velocity,item-state,intents,heap,heap-lid" .. (PTNative_TunnelMotionSend and ",datagrams" or "")
+local offered = "motion,item-tint,item-light,world-clock,item-clock,cosmetic-motion,antenna-motion,car-motion,door-motion,car-rows,named-storage,foliage,foliage-state,foliage-impulse,wreck-state,drop-velocity,item-state,intents,heap,heap-lid" .. (PTNative_TunnelMotionSend and ",datagrams" or "")
 if os.getenv("PT_MUTATE")=="noitemlight" then offered=offered:gsub(",item%-light","") end
 if os.getenv("PT_MUTATE")=="noantennamotion" then offered=offered:gsub(",antenna%-motion","") end
 if os.getenv("PT_MUTATE")=="noworldclock" then offered=offered:gsub(",world%-clock","") end
@@ -56,9 +56,9 @@ local function protected(kind)
     return kind == "g.heap.intent" or kind:find("^g%.parts%.") or kind == "g.rescue.do" or kind == "g.story.task" or kind == "g.story.skip"
         or kind:find("^g%.act%.") or kind:find("^g%.st%.") or kind:find("^g%.sprop%.") or kind == "g.loot.b" or kind == "g.swap.set"
         or kind == "g.garage.btn" or kind == "g.garage.charge" or kind == "g.garage.map" or kind == "g.garage.zeti" or kind == "g.car.ctl" or kind == "g.car.drive"
-        or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.nativeSeat" or kind == "g.car.door" or kind == "g.doc.hp"
+        or kind == "g.vis.tint" or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.nativeSeat" or kind == "g.car.door" or kind == "g.doc.hp"
         or kind == "g.quirks.cure" or kind == "g.quirks.know" or kind == "g.rad.held" or kind == "g.rmap.act" or kind == "g.rmap.hover" or kind == "g.rmap.tbl"
-        or kind == "g.prog.lbadd"
+        or kind == "g.prog.lbadd" or kind == "g.prog.unlock"
 end
 -- seat intents only need the car itself: they do not wait for the loot/world baseline (a guest leaving the car after a junction waited ~10-40 s)
 local function carSeat(kind)
@@ -217,7 +217,8 @@ local function drain(f)
         f.ready = true
         log("PT|net guest not ready 90 s after its controller appeared, sending everything")
     end
-    while #f.queue > 0 do
+    local sentNow, bunchesNow = 0, 0
+    while #f.queue > 0 and sentNow < 12 and bunchesNow < 32 do
         local i = 1
         while i <= #f.queue and not urgent(f.queue[i][1]) do i = i + 1 end
         if i > #f.queue then
@@ -229,8 +230,11 @@ local function drain(f)
         for _, c in ipairs(f.inflight) do out = out + c end
         if out > 0 and out + m[3] > WINDOW then return end
         table.remove(f.queue, i)
+        if m == f.weather then f.weather = nil end
         if not PTNative_MsgToGuest(f.pc:GetAddress(), m[1], m[2]) then return end
         f.inflight[#f.inflight + 1] = m[3]
+        sentNow = sentNow + 1
+        bunchesNow = bunchesNow + m[3]
     end
 end
 -- bytes sent per kind, logged every 30 s (the guest's pawn waited minutes behind our traffic, hand play 2026-10-24)
@@ -264,13 +268,20 @@ function M.toGuest(pc, kind, data)
     -- transition.lua's one-word notices skip the queue: after a map load they would wait behind the loot lists for the guest
     if kind == "g.trans" or kind == "g.world.clock" then return PTNative_MsgToGuest(pc:GetAddress(), kind, data) end
     local f = flowFor(pc)
-    f.queue[#f.queue + 1] = { kind, data, costOf(data) }
+    -- Only the newest unsent sample matters when a guest is loading.
+    if kind == "g.world.fx" and f.weather then
+        f.weather[2], f.weather[3] = data, costOf(data)
+    else
+        local msg = { kind, data, costOf(data) }
+        f.queue[#f.queue + 1] = msg
+        if kind == "g.world.fx" then f.weather = msg end
+    end
     drain(f)
     return true
 end
 -- queued messages also go out between sends; no ack for 20 s while some wait (a lost ack, or a long load on the guest): the
 -- engine would have dropped a really full buffer by now, so the window starts over
-LoopInGameThreadWithDelay(100, function()
+LoopInGameThreadWithDelay(50, function()
     for key, f in pairs(flow) do
         if not common.resolve(f.lease) then flow[key], peers[key] = nil, nil
         elseif #f.queue > 0 then
@@ -337,7 +348,7 @@ M.on("g.net.intent", function(pc, data)
     peer.serial = n -- Consume before calling: an exception must not replay a partly applied action.
     handlers[kind](pc, payload)
     M.heardAt[kind] = os.clock()
-    if M.tap then M.tap(kind) end
+    if M.tap then M.tap(kind, payload) end
 end)
 function M.baselineComplete(part)
     if part then baselineParts[part] = true end
@@ -458,10 +469,21 @@ local received, ackSent, readySent = 0, -1, false
 RegisterLoadMapPreHook(function() received, ackSent, readySent = 0, -1, false end)
 local function dispatch()
     if not PTNative_MsgPoll then return end
+    local frameStart = os.clock()
+    local handled = 0
     while true do
+        -- Spread post-hitch bursts across frames (8 ms frame budget after at least 1 message) so no single frame freezes!
+        if handled > 0 and (os.clock() - frameStart) >= 0.008 then return end
         local kind, data, from = PTNative_MsgPoll("g.")
         if not kind then return end
-        if common.netMode() == "client" and kind:sub(1, 9) ~= "g.motion." and kind ~= "g.net.testintent" and kind ~= "g.world.clock" then received = received + 1 end -- motion and clock bypass the gameplay window
+        handled = handled + 1
+        if common.netMode() == "client" and kind:sub(1, 9) ~= "g.motion." and kind ~= "g.net.testintent" and kind ~= "g.world.clock" then
+            received = received + 1
+            if received - ackSent >= 16 then
+                ackSent = received
+                pcall(M.toHost, "g.net.ack", tostring(received))
+            end
+        end -- motion and clock bypass the gameplay window
         local fn, pc = handlers[kind], sender(from)
         if not fn then
             log("PT|error net no handler for %s", kind)
@@ -497,7 +519,7 @@ local function dispatch()
             M.heardAt[kind] = os.clock()
             -- which handler holds the frame (playtest 2026-10-24: this loop took 0.7-2.2 s at a time on both sides)
             if M.heardAt[kind] - t0 > 0.05 then log("PT|slow net %s %.0f ms %d bytes", kind, (M.heardAt[kind] - t0) * 1000, #data) end
-            if M.tap then pcall(M.tap, kind) end -- after the handler: car.lua drops its part cache once a guest changed a part
+            if M.tap then pcall(M.tap, kind, data) end -- after the handler: car.lua drops its part cache once a guest changed a part
         end
     end
 end

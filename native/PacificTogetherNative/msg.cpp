@@ -31,6 +31,8 @@
 #include <utility>
 #include <vector>
 
+#include "transport.hpp"
+
 using namespace RC;
 using namespace RC::Unreal;
 
@@ -109,10 +111,14 @@ auto link(UObject* pc) -> Link&
 // Both RPCs take the FString first, at offset 0; the rest of ClientMessage's parameters stay zero (Type None, lifetime 0).
 auto rpc(UObject* pc, UFunction* fn, const std::wstring& s) -> void
 {
-    std::vector<unsigned char> parms(std::max<size_t>(fn->GetStructureSize(), sizeof(FString)), 0);
-    auto* str = new (parms.data()) FString(s.c_str());
+    const size_t sz = std::max<size_t>(fn->GetStructureSize(), sizeof(FString));
+    alignas(16) unsigned char stack[256];
+    std::vector<unsigned char> heap;
+    unsigned char* p = (sz <= sizeof(stack)) ? stack : (heap.resize(sz), heap.data());
+    std::memset(p, 0, sz);
+    auto* str = new (p) FString(s.c_str());
     g_sending = true;
-    pc->ProcessEvent(fn, parms.data());
+    pc->ProcessEvent(fn, p);
     g_sending = false;
     str->~FString();
 }
@@ -219,7 +225,7 @@ auto send(UObject* pc, UFunction* fn, const std::string& kind, const std::string
 
 auto on_pre(Hook::TCallbackIterationData<void>& it, UObject* context, UFunction* function, void* parms) -> void
 {
-    if (g_sending || !g_capture || !parms || !function || (function != g_to_host && function != g_to_guest)) return;
+    if (pt_is_shutting_down() || g_sending || !g_capture || !parms || !function || (function != g_to_host && function != g_to_guest)) return;
     auto& chars = static_cast<FString*>(parms)->GetCharArray();
     const wchar_t* s = chars.GetData();
     size_t len = s ? wcslen(s) : 0;
@@ -273,11 +279,12 @@ auto ensure_hook() -> void
     if (auto m = std::getenv("PT_MUTATE"); m && std::string(m) == "nocapture") g_capture = false;
     if (auto m = std::getenv("PT_MUTATE"); m && std::string(m) == "nopace") g_pace = false; // every chunk at once, as before
     Hook::RegisterProcessEventPreCallback(on_pre, {false, false, STR("PacificTogether"), STR("Msg")});
-    Hook::RegisterEngineTickPreCallback([](auto&, UEngine*, float, bool) { tick(); }, {false, true, STR("PacificTogether"), STR("MsgFlow")});
+    Hook::RegisterEngineTickPreCallback([](auto&, UEngine*, float, bool) { if (!pt_is_shutting_down()) tick(); }, {false, true, STR("PacificTogether"), STR("MsgFlow")});
 }
 
 auto lua_send(const LuaMadeSimple::Lua& l, bool to_host) -> int
 {
+    if (pt_is_shutting_down()) { l.set_bool(false); return 1; }
     ensure_hook();
     auto address = static_cast<uintptr_t>(l.get_integer());
     auto kind = std::string(l.get_string());
@@ -286,6 +293,14 @@ auto lua_send(const LuaMadeSimple::Lua& l, bool to_host) -> int
     return 1;
 }
 } // namespace
+
+auto pt_msg_shutdown() -> void
+{
+    g_inbox.clear();
+    g_links.clear();
+    g_to_host = nullptr;
+    g_to_guest = nullptr;
+}
 
 auto pt_register_msg(const LuaMadeSimple::Lua& lua) -> void
 {

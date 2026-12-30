@@ -196,7 +196,7 @@ local function hostPushState(force, to)
     local payload = buildStatePayload()
     if not payload or payload == "" then return end
     local now = os.clock()
-    if not to and not force and payload == lastStateSent and now - lastStateAt < 12.0 then return end
+    if not to and not force and payload == lastStateSent and now - lastStateAt < 60.0 then return end
     if not to then lastStateSent, lastStateAt = payload, now end
     -- Chunk cleanly under 28 KB cap
     local CHUNK = 26000

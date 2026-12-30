@@ -1004,19 +1004,25 @@ struct CarSyncUApi
 
     auto readLoc(UObject* actor) -> Vec3d
     {
-        std::vector<uint8_t> b(static_cast<size_t>(szGetLoc), 0);
-        actor->ProcessEvent(fnGetLoc, b.data());
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* p = (static_cast<size_t>(szGetLoc) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szGetLoc)), hb.data());
+        std::memset(p, 0, static_cast<size_t>(szGetLoc));
+        actor->ProcessEvent(fnGetLoc, p);
         Vec3f v{};
-        std::memcpy(&v, b.data() + offGetLocRet, sizeof(v));
+        std::memcpy(&v, p + offGetLocRet, sizeof(v));
         return {v.x, v.y, v.z};
     }
 
     auto readRot(UObject* actor) -> Rot3f
     {
-        std::vector<uint8_t> b(static_cast<size_t>(szGetRot), 0);
-        actor->ProcessEvent(fnGetRot, b.data());
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* p = (static_cast<size_t>(szGetRot) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szGetRot)), hb.data());
+        std::memset(p, 0, static_cast<size_t>(szGetRot));
+        actor->ProcessEvent(fnGetRot, p);
         Rot3f r{};
-        std::memcpy(&r, b.data() + offGetRotRet, sizeof(r));
+        std::memcpy(&r, p + offGetRotRet, sizeof(r));
         return r;
     }
 
@@ -1026,84 +1032,116 @@ struct CarSyncUApi
         ue_quat_to_rotator(rot, p, y, r);
         Vec3f loc{static_cast<float>(pos.x), static_cast<float>(pos.y), static_cast<float>(pos.z)};
         Rot3f rr{static_cast<float>(p), static_cast<float>(y), static_cast<float>(r)};
-        std::vector<uint8_t> b(static_cast<size_t>(szSetActorLR), 0);
-        std::memcpy(b.data() + offSAL_Loc, &loc, sizeof(loc));
-        std::memcpy(b.data() + offSAL_Rot, &rr, sizeof(rr));
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szSetActorLR) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szSetActorLR)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szSetActorLR));
+        std::memcpy(b + offSAL_Loc, &loc, sizeof(loc));
+        std::memcpy(b + offSAL_Rot, &rr, sizeof(rr));
         if (offSAL_Sweep >= 0 && offSAL_Sweep + 1 <= szSetActorLR) b[static_cast<size_t>(offSAL_Sweep)] = 0;
         b[static_cast<size_t>(offSAL_Tp)] = teleport ? 1 : 0;
-        actor->ProcessEvent(fnSetActorLR, b.data());
+        actor->ProcessEvent(fnSetActorLR, b);
     }
 
     auto getLinVel(UObject* chassis) -> Vec3d
     {
-        std::vector<uint8_t> b(static_cast<size_t>(szGetLinVel), 0);
-        chassis->ProcessEvent(fnGetLinVel, b.data());
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szGetLinVel) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szGetLinVel)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szGetLinVel));
+        chassis->ProcessEvent(fnGetLinVel, b);
         Vec3f v{};
-        std::memcpy(&v, b.data() + offGLV_Ret, sizeof(v));
+        std::memcpy(&v, b + offGLV_Ret, sizeof(v));
         return {v.x, v.y, v.z};
     }
 
     auto setLinVel(UObject* chassis, Vec3d v) -> void
     {
         Vec3f vf{static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
-        std::vector<uint8_t> b(static_cast<size_t>(szSetLinVel), 0);
-        std::memcpy(b.data() + offSLV_Vel, &vf, sizeof(vf));
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szSetLinVel) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szSetLinVel)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szSetLinVel));
+        std::memcpy(b + offSLV_Vel, &vf, sizeof(vf));
         if (offSLV_Add >= 0 && offSLV_Add + 1 <= szSetLinVel) b[static_cast<size_t>(offSLV_Add)] = 0;
-        chassis->ProcessEvent(fnSetLinVel, b.data());
+        chassis->ProcessEvent(fnSetLinVel, b);
     }
 
     auto getAngVel(UObject* chassis) -> Vec3d
     {
-        std::vector<uint8_t> b(static_cast<size_t>(szGetAngVel), 0);
-        chassis->ProcessEvent(fnGetAngVel, b.data());
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szGetAngVel) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szGetAngVel)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szGetAngVel));
+        chassis->ProcessEvent(fnGetAngVel, b);
         Vec3f v{};
-        std::memcpy(&v, b.data() + offGAV_Ret, sizeof(v));
+        std::memcpy(&v, b + offGAV_Ret, sizeof(v));
         return {v.x, v.y, v.z};
     }
 
     auto setAngVel(UObject* chassis, Vec3d v) -> void
     {
         Vec3f vf{static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
-        std::vector<uint8_t> b(static_cast<size_t>(szSetAngVel), 0);
-        std::memcpy(b.data() + offSAV_Vel, &vf, sizeof(vf));
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szSetAngVel) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szSetAngVel)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szSetAngVel));
+        std::memcpy(b + offSAV_Vel, &vf, sizeof(vf));
         if (offSAV_Add >= 0 && offSAV_Add + 1 <= szSetAngVel) b[static_cast<size_t>(offSAV_Add)] = 0;
-        chassis->ProcessEvent(fnSetAngVel, b.data());
+        chassis->ProcessEvent(fnSetAngVel, b);
     }
 
     auto isSimulating(UObject* chassis) -> bool
     {
-        std::vector<uint8_t> b(static_cast<size_t>(szIsSim), 0);
-        chassis->ProcessEvent(fnIsSim, b.data());
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szIsSim) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szIsSim)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szIsSim));
+        chassis->ProcessEvent(fnIsSim, b);
         return b[static_cast<size_t>(offIS_Ret)] != 0;
     }
 
     auto setSimulating(UObject* chassis, bool on) -> void
     {
-        std::vector<uint8_t> b(static_cast<size_t>(szSetSim), 0);
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szSetSim) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szSetSim)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szSetSim));
         b[static_cast<size_t>(offSS_Val)] = on ? 1 : 0;
-        chassis->ProcessEvent(fnSetSim, b.data());
+        chassis->ProcessEvent(fnSetSim, b);
     }
 
     auto setTickEnabled(UObject* comp, bool on) -> void
     {
-        std::vector<uint8_t> b(static_cast<size_t>(szSetTick), 0);
+        alignas(16) uint8_t sb[256];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (static_cast<size_t>(szSetTick) <= sizeof(sb)) ? sb : (hb.resize(static_cast<size_t>(szSetTick)), hb.data());
+        std::memset(b, 0, static_cast<size_t>(szSetTick));
         b[static_cast<size_t>(offST_Val)] = on ? 1 : 0;
-        comp->ProcessEvent(fnSetTick, b.data());
+        comp->ProcessEvent(fnSetTick, b);
     }
 
     auto wake(UObject* vc) -> void
     {
         if (!ensureWake(vc)) return;
-        std::vector<uint8_t> b(static_cast<size_t>(std::max(szWake, 8)), 0);
-        vc->ProcessEvent(fnWake, b.data());
+        const size_t n = static_cast<size_t>(std::max(szWake, 8));
+        alignas(16) uint8_t sb[128];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (n <= sizeof(sb)) ? sb : (hb.resize(n), hb.data());
+        std::memset(b, 0, n);
+        vc->ProcessEvent(fnWake, b);
     }
 
     auto setParkBrake(UObject* vc, bool active) -> void
     {
         if (!valid_uobj(vc) || !fnSetPark || !valid_uobj(fnSetPark) || offSP_Val < 0) return;
-        std::vector<uint8_t> b(static_cast<size_t>(std::max(szSetPark, 8)), 0);
+        const size_t n = static_cast<size_t>(std::max(szSetPark, 8));
+        alignas(16) uint8_t sb[128];
+        std::vector<uint8_t> hb;
+        uint8_t* b = (n <= sizeof(sb)) ? sb : (hb.resize(n), hb.data());
+        std::memset(b, 0, n);
         b[static_cast<size_t>(offSP_Val)] = active ? 1 : 0;
-        vc->ProcessEvent(fnSetPark, b.data());
+        vc->ProcessEvent(fnSetPark, b);
     }
 };
 
@@ -1116,6 +1154,7 @@ CarSyncUApi g_cs_uapi{};
 Hook::GlobalCallbackId g_cs_hook = 0;
 
 UObject* g_car_ptr = nullptr;
+std::atomic<UObject*> g_car_ptr_fast{nullptr};
 FWeakObjectPtr g_car_weak{};
 UObject* g_chassis_ptr = nullptr;
 FWeakObjectPtr g_chassis_weak{};
@@ -1125,11 +1164,27 @@ FWeakObjectPtr g_vc_weak{};
 // Up to 4 seated remote passengers whose OnRep_ReplicatedMovement is suppressed in C++.
 static constexpr size_t MAX_SEATED_MUTE = 4;
 UObject* g_muted_pax[MAX_SEATED_MUTE]{};
+std::atomic<UObject*> g_muted_pax_fast[MAX_SEATED_MUTE]{};
+std::atomic<int> g_muted_pax_count{0};
 FWeakObjectPtr g_muted_pax_weak[MAX_SEATED_MUTE]{};
+int32_t g_fn_idx_receive_tick = 0;
+int32_t g_fn_idx_onrep_mov = 0;
+int32_t g_fn_idx_onrep_based = 0;
 
 double g_last_tx = 0.0;
 double g_last_idle_tx = 0.0;
 double g_last_tick = 0.0;
+
+auto sync_muted_pax_fast_locked() -> void
+{
+    int cnt = 0;
+    for (size_t i = 0; i < MAX_SEATED_MUTE; ++i)
+    {
+        g_muted_pax_fast[i].store(g_muted_pax[i], std::memory_order_relaxed);
+        if (g_muted_pax[i]) ++cnt;
+    }
+    g_muted_pax_count.store(cnt, std::memory_order_relaxed);
+}
 
 auto is_muted_passenger_locked(UObject* obj) -> bool
 {
@@ -1140,6 +1195,7 @@ auto is_muted_passenger_locked(UObject* obj) -> bool
             if (g_muted_pax_weak[i].Get() == obj) return true;
             g_muted_pax[i] = nullptr;
             g_muted_pax_weak[i] = FWeakObjectPtr();
+            sync_muted_pax_fast_locked();
         }
     }
     return false;
@@ -1148,6 +1204,30 @@ auto is_muted_passenger_locked(UObject* obj) -> bool
 auto on_car_sync_pre(Hook::TCallbackIterationData<void>& data, UObject* context, UFunction* function, void*) -> void
 {
     if (!g_cs_active.load(std::memory_order_relaxed) || g_cs_reenter || !context || !function) return;
+
+    // Lock-free fast rejection for the 99.99% of engine ProcessEvent calls that are NOT the car or a muted passenger!
+    const bool is_car_fast = (context == g_car_ptr_fast.load(std::memory_order_relaxed));
+    if (!is_car_fast)
+    {
+        if (g_muted_pax_count.load(std::memory_order_relaxed) == 0) return;
+        bool maybe_pax = false;
+        for (size_t i = 0; i < MAX_SEATED_MUTE; ++i)
+        {
+            if (g_muted_pax_fast[i].load(std::memory_order_relaxed) == context) { maybe_pax = true; break; }
+        }
+        if (!maybe_pax) return;
+    }
+
+    // Lock-free FName integer filter before acquiring g_cs_mx: rejects all non-Tick/non-OnRep calls on the car too!
+    const int32_t fn_idx = static_cast<int32_t>(function->GetNamePrivate().GetComparisonIndex().ToUnstableInt());
+    if (is_car_fast)
+    {
+        if (fn_idx != g_fn_idx_receive_tick && fn_idx != g_fn_idx_onrep_mov) return;
+    }
+    else
+    {
+        if (fn_idx != g_fn_idx_onrep_mov && fn_idx != g_fn_idx_onrep_based) return;
+    }
 
     int act_mode = CS_NONE;
     bool act_host = false;
@@ -1161,22 +1241,18 @@ auto on_car_sync_pre(Hook::TCallbackIterationData<void>& data, UObject* context,
         {
             if (is_muted_passenger_locked(context))
             {
-                auto fnName = function->GetName();
-                if (fnName == STR("OnRep_ReplicatedMovement") || fnName == STR("OnRep_ReplicatedBasedMovement"))
-                {
-                    data.PreventOriginalFunctionCall();
-                }
+                data.PreventOriginalFunctionCall();
             }
             return;
         }
         if (g_car_weak.Get() != g_car_ptr)
         {
             g_car_ptr = nullptr;
+            g_car_ptr_fast.store(nullptr, std::memory_order_relaxed);
             g_cs_active.store(false, std::memory_order_relaxed);
             return;
         }
-        auto name = function->GetName();
-        if (name == STR("OnRep_ReplicatedMovement"))
+        if (fn_idx == g_fn_idx_onrep_mov)
         {
             // On the client, CarSync v3 owns Chassis sync exclusively — UE4 20 Hz ReplicatedMovement must NEVER interfere!
             if (!g_cs_engine.is_host() && g_cs_engine.mode() != CS_NONE)
@@ -1186,7 +1262,7 @@ auto on_car_sync_pre(Hook::TCallbackIterationData<void>& data, UObject* context,
             }
             return;
         }
-        if (name != STR("ReceiveTick")) return;
+        if (fn_idx != g_fn_idx_receive_tick) return;
 
         act_mode = g_cs_engine.mode();
         act_host = g_cs_engine.is_host();
@@ -1319,6 +1395,12 @@ auto on_car_sync_pre(Hook::TCallbackIterationData<void>& data, UObject* context,
 
 auto ensure_cs_hook() -> void
 {
+    if (!g_fn_idx_receive_tick)
+    {
+        g_fn_idx_receive_tick = static_cast<int32_t>(FName(STR("ReceiveTick"), FNAME_Add).GetComparisonIndex().ToUnstableInt());
+        g_fn_idx_onrep_mov = static_cast<int32_t>(FName(STR("OnRep_ReplicatedMovement"), FNAME_Add).GetComparisonIndex().ToUnstableInt());
+        g_fn_idx_onrep_based = static_cast<int32_t>(FName(STR("OnRep_ReplicatedBasedMovement"), FNAME_Add).GetComparisonIndex().ToUnstableInt());
+    }
     if (!g_cs_hook)
     {
         g_cs_hook = Hook::RegisterProcessEventPreCallback(
@@ -1347,6 +1429,7 @@ auto pt_car_sync_shutdown() -> void
     g_cs_active.store(false, std::memory_order_relaxed);
     g_cs_engine.reset_all();
     g_car_ptr = g_chassis_ptr = g_vc_ptr = nullptr;
+    g_car_ptr_fast.store(nullptr, std::memory_order_relaxed);
     g_car_weak = FWeakObjectPtr();
     g_chassis_weak = FWeakObjectPtr();
     g_vc_weak = FWeakObjectPtr();
@@ -1355,6 +1438,7 @@ auto pt_car_sync_shutdown() -> void
         g_muted_pax[i] = nullptr;
         g_muted_pax_weak[i] = FWeakObjectPtr();
     }
+    sync_muted_pax_fast_locked();
     g_last_tx = g_last_idle_tx = g_last_tick = 0.0;
 }
 
@@ -1370,6 +1454,7 @@ auto pt_register_car_sync(const LuaMadeSimple::Lua& lua) -> void
         ensure_cs_hook();
         std::lock_guard lock(g_cs_mx);
         g_car_ptr = car;
+        g_car_ptr_fast.store(car, std::memory_order_relaxed);
         g_car_weak = FWeakObjectPtr(car);
         g_chassis_ptr = chassis;
         g_chassis_weak = FWeakObjectPtr(chassis);
@@ -1422,6 +1507,7 @@ auto pt_register_car_sync(const LuaMadeSimple::Lua& lua) -> void
                     g_muted_pax_weak[i] = FWeakObjectPtr();
                 }
             }
+            sync_muted_pax_fast_locked();
             return 0;
         }
         if (!valid_uobj(ch)) return 0;
@@ -1433,6 +1519,7 @@ auto pt_register_car_sync(const LuaMadeSimple::Lua& lua) -> void
             {
                 g_muted_pax[i] = ch;
                 g_muted_pax_weak[i] = FWeakObjectPtr(ch);
+                sync_muted_pax_fast_locked();
                 return 0;
             }
         }

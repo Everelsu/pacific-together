@@ -158,7 +158,10 @@ net.on("g.st.buy", function(pc, data)
     log("PT|st buy %s -> %s", data:match("[^:]+$"), tostring(ok))
     if ok then
         local bench = first("BP_Garage_InventingBench_C")
+        local stfx = package.loaded.stations_fx
+        if stfx then stfx.benchInitiator = pc end
         if bench then pcall(function() bench:OnNodePurchased(node) end) end -- the printed blueprint / upgrade kit
+        if stfx then stfx.benchInitiator = nil end
         ov.post(ov.nameOf(pc) .. " researched " .. data:match("[^:]+$"), "good", "st.buy")
     end
 end)
@@ -173,7 +176,15 @@ local function buyPre(self, node)
     log("PT|st buy intent %s", n:GetFullName():match("[^:]+$"))
     net.toHost("g.st.buy", fullpath(n))
 end
-local function buyPost() buying = false end
+local function recipeFinished()
+    if buying or not safety.active() then return end
+    local storage = package.loaded.storage
+    if storage and storage.afterRecipe then storage.afterRecipe() end
+end
+local function buyPost()
+    buying = false
+    if host() then recipeFinished() end
+end
 
 local function execPre(_, _, _, inputs, outputs)
     if not buying then return end
@@ -498,7 +509,7 @@ end)
 local HOOKS = {
     { SHRED .. ":ShredItem", nil, shredHook },
     { "/Script/PenDriverPro.BaseGenericGraphState:PurchaseNode", buyPre, buyPost },
-    { "/Script/PenDriverInventory.InventoryRecipe:ExecuteRecipe", execPre },
+    { "/Script/PenDriverInventory.InventoryRecipe:ExecuteRecipe", execPre, recipeFinished },
     { "/Game/Systems/Managers/BP_StatusEffectManager.BP_StatusEffectManager_C:CureCarQuirk", nil, cureHook },
     { "/Game/Gameplay/CarGarage/BP_GarageInstallation_Spawner.BP_GarageInstallation_Spawner_C:InstallSpecificUpgrade", nil, upHook },
     { "/Game/Gameplay/CarGarage/BP_GarageInstallation_Spawner.BP_GarageInstallation_Spawner_C:On Status Effect Added to Some Item", nil, upSeHook },

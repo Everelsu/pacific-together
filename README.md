@@ -1,6 +1,6 @@
 # Pacific Together
 
-Pacific Together adds online co-op for 2–4 players to *Pacific Drive*. Share one station wagon, swap drivers, and take the host’s save from the garage into the Zone. You can start with the prologue or load an existing save.
+Pacific Together adds online co-op for two players to *Pacific Drive*. Share one station wagon, swap drivers, and take the host’s save from the garage into the Zone. You can start with the prologue or load an existing save.
 
 **Playtest build 0.9.8.5** · Windows · *Pacific Drive* 1.15.0 on Steam (build 21896301). Everyone in the lobby needs the same mod build.
 
@@ -36,7 +36,7 @@ The release also has a `-nexus.zip` without the launcher: install it with Vortex
 
 ## Play together
 
-**Steam.** Both players launch the game through Steam. The host opens **Multiplayer → Create lobby**, leaves **Steam** enabled, sets the player limit, and picks a save. The limit includes the host. Guests accept an invite or choose **Join game** from Steam Friends.
+**Steam.** Both players launch the game through Steam. The host opens **Multiplayer → Create lobby**, leaves **Steam** enabled, and picks a save. Each lobby has room for the host and one guest. Guests accept an invite or choose **Join game** from Steam Friends.
 
 **LAN or direct IP.** The host creates a lobby. Guests open **Multiplayer** and select it under **Local games**, or enter the host’s IPv4 address. LAN discovery uses UDP `37779`. For direct IP over the internet, forward UDP `7777` to the host PC.
 

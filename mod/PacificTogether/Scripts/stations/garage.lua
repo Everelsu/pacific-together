@@ -220,7 +220,10 @@ local done = {} -- guest: spawner full name .. class -> true once installed here
 -- 2026-10-24). Storage stations take only after a few tries (3 tries in 10 s missed them).
 local tries = {}
 local baselineUpDone, mapLoadedAt = false, os.clock()
+local appliedUpData, appliedUpAt, nextRetryAt = nil, 0, math.huge
 local function applyUpgrades(data)
+    local nowT = os.clock()
+    if data == appliedUpData and nowT < nextRetryAt and (nowT - appliedUpAt) < 15 then return end
     local im, sm = managers()
     if not im then return end
     local list = spawners()
@@ -357,20 +360,31 @@ local function applyUpgrades(data)
             end
         end
     end
-    if budget > 0 then baselineUpDone = true end
+    if budget > 0 then
+        baselineUpDone = true
+        if not anyReset then
+            appliedUpData, appliedUpAt, nextRetryAt = data, os.clock(), math.huge
+            for _, tr in pairs(tries) do
+                if tr and tr.at and tr.at < nextRetryAt then nextRetryAt = tr.at end
+            end
+        end
+    end
 end
 
-local last, lastSent, lastUp, lastUpSent, lastUpCheck = nil, 0, nil, 0, 0
+local last, lastSent, lastUp, lastUpSent, lastUpCheck, lastGuestCount = nil, 0, nil, 0, 0, 0
 local function hostTick()
+    local gn = #net.guests()
+    local newGuest = gn > lastGuestCount
+    lastGuestCount = gn
     local s = readSwitches()
-    if s and (s ~= last or os.clock() - lastSent > 3) then
+    if s and (s ~= last or newGuest or os.clock() - lastSent > 15) then
         last, lastSent, lastPosMsg = s, os.clock(), ""
         net.toGuests("g.garage.sw", s)
     end
-    if os.clock() - lastUpCheck < 6 then return end -- 71 spawners' installs read: every 2 s it was ~1 s a minute on a host
+    if not newGuest and os.clock() - lastUpCheck < 6 then return end -- 71 spawners' installs read: every 2 s it was ~1 s a minute on a host
     lastUpCheck = os.clock()
     local u = upgradeLines()
-    if u and (u ~= lastUp or os.clock() - lastUpSent > 4) then
+    if u and (u ~= lastUp or newGuest or os.clock() - lastUpSent > 45) then
         lastUp, lastUpSent = u, os.clock()
         net.toGuests("g.garage.up", u)
     end
@@ -390,7 +404,10 @@ function M.hostHas(name, cls)
     return false
 end
 net.on("g.garage.sw", function(_, data) want = data end)
-net.on("g.garage.up", function(_, data) wantUp = data end)
+net.on("g.garage.up", function(_, data)
+    if data ~= wantUp then appliedUpData = nil end
+    wantUp = data
+end)
 
 local screenOn
 local function guestTick()
@@ -417,8 +434,8 @@ local function guestTick()
     end
 end
 
-RegisterLoadMapPreHook(function() want, wantUp, last, lastUp, done, tries, screenOn, baselineUpDone = nil, nil, nil, nil, {}, {}, nil, false end)
-RegisterLoadMapPostHook(function() done, tries, screenOn, baselineUpDone, mapLoadedAt = {}, {}, nil, false, os.clock() end)
+RegisterLoadMapPreHook(function() want, wantUp, last, lastUp, done, tries, screenOn, baselineUpDone, appliedUpData, nextRetryAt = nil, nil, nil, nil, {}, {}, nil, false, nil, math.huge end)
+RegisterLoadMapPostHook(function() done, tries, screenOn, baselineUpDone, mapLoadedAt, appliedUpData, nextRetryAt = {}, {}, nil, false, os.clock(), nil, math.huge end)
 
 -- Instant live garage upgrade build animation (Host -> Guests, 0 ms latency):
 -- When Host builds a new station/upgrade in the garage (SuppressBuildVFX == false), push g.garage.live immediately so

@@ -7,7 +7,7 @@ local net = require("net")
 local log = common.log
 local ov = require("overlay")
 
-local M = { cabin = require("car_cabin") }
+local M = {}
 -- PlayerCarState as the HOST's own state: 0 while we hold it at 1 for a guest driver (M.lift, see the junction lift below)
 M.lift = false
 local hostRiding = false
@@ -24,38 +24,7 @@ end
 local NONE = FName("None")
 local PREFIX = "/Game/Gameplay/Inventory/Items/"
 local COMP = "/Game/Gameplay/Inventory/GenericItemProperties/Components/"
-local SPOTS = {
-    D  = { X = 46.2,  Y = -45.8, Z = -12.3 },
-    P  = { X = 46.2,  Y = 45.8,  Z = -12.3 },
-    RL = { X = -45.0, Y = -45.8, Z = -12.3 },
-    RR = { X = -45.0, Y = 45.8,  Z = -12.3 },
-    R  = { X = -45.0, Y = -45.8, Z = -12.3 }, -- legacy alias for RL
-}
-M.SEAT_META = {
-    D  = { code = "D", side = -1, rear = false, door = "SLOT_FrontLeftDoor",  sockX = 26.63,  exitX = -49.29, h1X = 58.0023, h2X = 54.7166, hlX = 0.0 },
-    P  = { code = "P", side =  1, rear = false, door = "SLOT_FrontRightDoor", sockX = 26.63,  exitX = -49.29, h1X = 58.0023, h2X = 54.7166, hlX = 0.0 },
-    RL = { code = "L", side = -1, rear = true,  door = "SLOT_RearLeftDoor",   sockX = -64.50, exitX = -115.0, h1X = -33.20,  h2X = -36.50,  hlX = -91.2 },
-    RR = { code = "R", side =  1, rear = true,  door = "SLOT_RearRightDoor",  sockX = -64.50, exitX = -115.0, h1X = -33.20,  h2X = -36.50,  hlX = -91.2 },
-}
-function M.seatFromLocal(l)
-    if not l then return "D" end
-    if M.cabin.four and l.X < -5 then return (l.Y < 0) and "RL" or "RR" end
-    return (l.Y > 0) and "P" or "D"
-end
-function M.isSeatOcc(occ, seat)
-    local info = M.SEAT_META[seat]
-    return info ~= nil and occ ~= nil and occ:find(info.code, 1, true) ~= nil
-end
-function M.seatEnabled(s)
-    local info = M.SEAT_META[s]
-    return info and (not info.rear or M.cabin.ready)
-end
-function M.pickFreeSeatFromOcc(occ, want)
-    for _, s in ipairs({ want or "P", "P", "RL", "RR", "D" }) do
-        if M.seatEnabled(s) and not M.isSeatOcc(occ, s) then return s end
-    end
-    return nil
-end
+local SPOTS = { D = { X = 46.2, Y = -45.8, Z = -12.3 }, P = { X = 46.2, Y = 45.8, Z = -12.3 }, R = { X = -45, Y = -43, Z = -12.3 } }
 
 -- helpers -------------------------------------------------------------------------------------------------------------
 
@@ -183,11 +152,15 @@ local function propComps(m)
     return c
 end
 local function readPart(c)
-    local h, f, b
+    local h, f, b, bh
     if c.h and valid(c.h) then
         local t = { {}, {}, {}, {}, {}, {}, {}, {} }
         c.h:GetHealth(t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8])
         h = t[1].Health
+        bh = t[6].BreakHealth
+        if bh == nil then
+            for i = 2, #t do if t[i].BreakHealth ~= nil then bh = t[i].BreakHealth; break end end
+        end
     end
     if c.f and valid(c.f) then
         local t = { {}, {}, {}, {}, {}, {}, {} }
@@ -199,13 +172,17 @@ local function readPart(c)
         c.b:GetBatteryStatus(t[1], t[2], t[3], t[4], t[5])
         b = t[1].BATTERY
     end
-    return h, f, b
+    return h, f, b, bh
 end
 local VD_BURN = "Burn_2_859FDB90451C36BA2BE1468D46D216D4"
 local VD_IMP  = "Impact_4_B885BEAA4EC53C0160CA52B674EFDAE2"
 local VD_RAD  = "Radiation_6_C36787CB450DBA31C89F229816150CE4"
 local function readVisDmg(hc)
     if not valid(hc) then return nil end
+    if PTNative_GetVisDmg then
+        local b, i, r = PTNative_GetVisDmg(hc:GetAddress())
+        if b ~= nil then return b, i or 0, r or 0 end
+    end
     local ok, out = pcall(function()
         local t = {}
         hc:GetVisualDamageValues(t)
@@ -215,37 +192,134 @@ local function readVisDmg(hc)
     local b, i, r = tonumber(out[VD_BURN]) or 0, tonumber(out[VD_IMP]) or 0, tonumber(out[VD_RAD]) or 0
     return b, i, r
 end
-local function writeVisDmg(hc, b, i, r)
-    if not valid(hc) then return false end
-    local cb, ci, cr = readVisDmg(hc)
-    if cb and math.abs(cb - b) <= 0.01 and math.abs(ci - i) <= 0.01 and math.abs(cr - r) <= 0.01 then return false end
-    local ok = pcall(function()
-        hc:SetVisualDamageValues({ [VD_BURN] = b, [VD_IMP] = i, [VD_RAD] = r })
-        hc:UpdateDamageVisuals()
+local function applyVisDmgFast(hc, b, i, r)
+    if not valid(hc) then return end
+    if PTNative_SetVisDmg then
+        PTNative_SetVisDmg(hc:GetAddress(), b or 0, i or 0, r or 0)
+        return
+    end
+    pcall(function()
+        hc:BuildMaterialCache()
+        local mats = hc.CachedMaterialList
+        if not mats or #mats == 0 then
+            local owner = hc:GetOwner()
+            if valid(owner) and valid(owner.MainMesh) then
+                pcall(function() owner:SetupPartMaterial(owner.MainMesh) end)
+                hc:BuildMaterialCache()
+                mats = hc.CachedMaterialList
+            end
+        end
+        if mats and #mats > 0 then
+            local bgu = M.bguObj
+            if not valid(bgu) then
+                bgu = StaticFindObject("/Script/PenDriverPro.Default__BlueprintGameUtilities")
+                if valid(bgu) then M.bguObj = bgu end
+            end
+            local mlb = M.mlbDamage
+            if not valid(mlb) then
+                mlb = StaticFindObject("/Game/BaseArt/LayerBlends/Gameplay/MLB_Damage.MLB_Damage")
+                if not valid(mlb) then
+                    pcall(LoadAsset, "/Game/BaseArt/LayerBlends/Gameplay/MLB_Damage.MLB_Damage")
+                    mlb = StaticFindObject("/Game/BaseArt/LayerBlends/Gameplay/MLB_Damage.MLB_Damage")
+                end
+                if valid(mlb) then M.mlbDamage = mlb end
+            end
+            if valid(bgu) and valid(mlb) then
+                local br = math.max(b or 0, r or 0)
+                bgu:FastUpdateMaterialsWithDamage(mats, mlb, br, i or 0, br)
+            end
+        end
     end)
-    return ok
+end
+local function writeVisDmg(hc, b, i, r, forceRefresh, slotNameOpt)
+    if not valid(hc) then return false end
+    b, i, r = b or 0, i or 0, r or 0
+    if slotNameOpt then
+        M.partVisDmg = M.partVisDmg or {}
+        M.partVisDmg[slotNameOpt] = { b, i, r }
+    end
+    local cb, ci, cr = readVisDmg(hc)
+    local sameVals = cb and math.abs(cb - b) <= 0.0001 and math.abs(ci - i) <= 0.0001 and math.abs(cr - r) <= 0.0001
+    if sameVals and not forceRefresh then return false end
+    local matsCount = -1
+    if PTNative_SetVisDmg then
+        matsCount = PTNative_SetVisDmg(hc:GetAddress(), b, i, r) or -1
+    else
+        if not sameVals then
+            pcall(function()
+                local t = {}
+                hc:GetVisualDamageValues(t)
+                if t.VisDamage then
+                    t.VisDamage[VD_BURN] = b
+                    t.VisDamage[VD_IMP]  = i
+                    t.VisDamage[VD_RAD]  = r
+                    hc:SetVisualDamageValues(t.VisDamage)
+                else
+                    hc:SetVisualDamageValues({ [VD_BURN] = b, [VD_IMP] = i, [VD_RAD] = r })
+                end
+            end)
+        end
+        pcall(function() hc:BuildMaterialCache() end)
+        pcall(function() hc:UpdateDamageVisuals() end)
+        applyVisDmgFast(hc, b, i, r)
+        pcall(function() matsCount = hc.CachedMaterialList and #hc.CachedMaterialList or 0 end)
+    end
+    if (b + i + r) > 0.01 and slotNameOpt then
+        M.visDmgLogged = M.visDmgLogged or {}
+        if not M.visDmgLogged[slotNameOpt] then
+            M.visDmgLogged[slotNameOpt] = true
+            local rb, ri, rr = readVisDmg(hc)
+            log("PT|car visdmg %s want=(%.2f,%.2f,%.2f) read=(%.2f,%.2f,%.2f) mats=%d",
+                slotNameOpt, b, i, r, rb or -1, ri or -1, rr or -1, matsCount)
+        end
+    end
+    return not sameVals
+end
+function M.refreshPartDamageVisuals(m, slotNameOpt)
+    if not valid(m) then return end
+    local c = propComps(m)
+    if c and valid(c.h) then
+        local vd = slotNameOpt and M.partVisDmg and M.partVisDmg[slotNameOpt]
+        if not vd and M.lastPartsMap then
+            local name = slotNameOpt
+            if not name then
+                local addr = m:GetAddress()
+                for s, p in pairs(M.lastPartsMap) do
+                    if p.actor == addr and p.vd then vd = p.vd; name = s; break end
+                end
+            elseif M.lastPartsMap[name] and M.lastPartsMap[name].vd then
+                vd = M.lastPartsMap[name].vd
+            end
+        end
+        if vd then
+            writeVisDmg(c.h, vd[1], vd[2], vd[3], true, slotNameOpt)
+        else
+            pcall(function() c.h:BuildMaterialCache() end)
+            pcall(function() c.h:UpdateDamageVisuals() end)
+        end
+    end
 end
 local function parseVisDmg(s)
     if not s or s == "" or s == "-" then return 0, 0, 0 end
     local b, i, r = s:match("^([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)$")
-    if not b then return 0, 0, 0 end
+    if not b then return nil end
     return tonumber(b) or 0, tonumber(i) or 0, tonumber(r) or 0
 end
 local function num(v) return v and string.format("%.1f", v) or "-" end
 
-function M.readInstProps(it)
-    if not valid(it) then return nil, nil, nil end
-    local ok, s = pcall(require("ids").spec, it)
-    if not (ok and type(s) == "string") then return nil, nil, nil end
-    return tonumber(s:match(":h(-?[%d%.e+-]+)")), tonumber(s:match(":f(-?[%d%.e+-]+)")), tonumber(s:match(":b(-?[%d%.e+-]+)"))
+function M.readInstProps(it, h, f, b)
+    if not valid(it) then return end
+    local ok, ih, ifl, ib = pcall(require("ids").carGauges, it, h, f, b)
+    if ok then return ih, ifl, ib end
 end
 
-function M.writeInstProps(it, h, f, b)
-    if not valid(it) or (h == nil and f == nil and b == nil) then return end
+function M.writeInstProps(it, h, f, b, bh)
+    if not valid(it) or (h == nil and f == nil and b == nil and bh == nil) then return end
     pcall(function()
         local ids = require("ids")
         local s = ids.path(it.Archetype)
         if h ~= nil then s = s .. string.format(":h%.5g", h) end
+        if bh ~= nil and bh > 0.01 then s = s .. string.format(":k%.5g", bh) end
         if f ~= nil then s = s .. string.format(":f%.5g", f) end
         if b ~= nil then s = s .. string.format(":b%.5g", b) end
         ids.setProps(it, s)
@@ -310,13 +384,16 @@ local function doorsOf(car)
     return doorCache
 end
 -- host: the parts lines of the last sample (see sample); the list of doors shut or open last time starts the swing watcher
-local partLines, partCount, partsAt, partsCar = {}, 0, -1, nil
+local partLines, partCount, partsAt, partsCar, sampledAt = {}, 0, -1, nil, -1
 local swingUntil, lastDoorBits = 0, nil
 local function swingFor(s) swingUntil = os.clock() + (s or 6) end
 RegisterLoadMapPreHook(function() doorCache, doorCacheCar, partsAt, partsCar = {}, nil, -1, nil end)
 -- a guest's part work (heal, damage, swap, fuel ...) is applied on the host first: a cached line would send the old state back
 -- for up to 1 s and the guest's repair flickered away (guestparts "door stays repaired" broke)
-net.tap = function(kind) if kind:find("^g%.parts%.") or kind:find("^g%.act%.") or kind:find("^g%.swap%.") then partsAt = -1 end end
+net.tap = function(kind, data)
+    if ((kind == "g.parts.dmg" or kind == "g.parts.fin") and data and data:sub(1, 2) == "C\t")
+        or kind:find("^g%.act%.") or kind:find("^g%.swap%.") then partsAt = -1 end
+end
 
 -- the car's per-slot interaction actors (BP_CarPart_Interactive_C), slot scene name -> actor, kept 5 s
 local interCache, interAt, interCar = {}, -10, nil
@@ -333,6 +410,35 @@ local function interactives(car)
     return interCache
 end
 RegisterLoadMapPreHook(function() interCache, interCar = {}, nil end)
+
+-- WillCarProtectPlayer reads these cached totals, not the replicated part meshes.
+-- Keep them in the same snapshot as the door mask. Never copy the host's seat state.
+M.structureKeys = {
+    "Normal_Structural_CurrentHealth", "Normal_Structural_MaxHealth",
+    "Shiny_Structural_CurrentHealth", "Shiny_Structural_MaxHealth",
+    "Evo_Structural_CurrentHealth", "Evo_Structural_MaxHealth",
+}
+function M.protectionRow(cm)
+    local row = { "G" }
+    for i, key in ipairs(M.structureKeys) do row[i+1] = string.format("%.9g", cm[key]) end
+    local rm = FindFirstOf("BP_ResourceManager_C")
+    local shield = valid(rm) and rm.Shield
+    if shield and valid(shield) then row[8] = string.format("%.9g", shield.Current) end
+    return table.concat(row, "\t")
+end
+function M.applyProtection(cm, row)
+    for i, key in ipairs(M.structureKeys) do
+        local v = tonumber(row[i+1])
+        if v and v >= 0 and math.abs(cm[key] - v) > 0.00001 then cm[key] = v end
+    end
+    local amount = tonumber(row[8])
+    if not amount or amount < 0 then return end
+    local rm = FindFirstOf("BP_ResourceManager_C")
+    local shield = valid(rm) and rm.Shield
+    if shield and valid(shield) and math.abs(shield.Current - amount) > 0.00001 then
+        shield.Current = amount
+    end
+end
 
 local function sample(car, cm)
     local cont = equipped()
@@ -351,9 +457,14 @@ local function sample(car, cm)
     local wip = cm.WiperBladesOnOff and 1 or 0
     local lines = { string.format("H\t%d\t%d\t%d\t%d\t%d\t%d\t%d", ign, cm.MyCarGearBox, cm.CarLightsOn and 1 or 0, hb and 1 or 0, doors, tl and 1 or 0, wip) }
     lines[#lines + 1] = "C\t" .. car:GetFName():ToString()
+    local okG, guard = pcall(M.protectionRow, cm)
+    if okG then lines[#lines + 1] = guard end
     -- the part lines (about 30 slots, ~100 UE calls) are rebuilt at 0.5 Hz when idle, or at once after UpdatedCarEquip / health / status effect change;
     -- the H and R lines stay at the tick's rate (fuel/battery drift slowly)
-    if partsAt < 0 or os.clock() - partsAt > 2 or partsCar ~= car:GetAddress() then
+    -- Coalesce damage hooks from the same saw stroke. A new car always gets a full snapshot.
+    if partsCar ~= car:GetAddress() or (partsAt >= 0 and os.clock() - partsAt > 2)
+        or (partsAt < 0 and os.clock() - sampledAt >= 0.15) then
+        sampledAt = os.clock()
         local n = 0
         local pl = {}
         local sm = first("BP_StatusEffectManager_C")
@@ -362,20 +473,22 @@ local function sample(car, cm)
             local it = itemOf(slot)
             if it then
                 local name = slotName(slot)
-                local h, f, b, vdStr
+                local h, f, b, bh, vdStr = nil, nil, nil, nil, "?"
                 local m = manifestation(cm, name)
                 if m then
+                    M.actorToSlot = M.actorToSlot or {}
+                    M.actorToSlot[m:GetAddress()] = name
                     local comps = propComps(m)
-                    h, f, b = readPart(comps)
+                    h, f, b, bh = readPart(comps)
                     if comps and valid(comps.h) then
                         local vb, vi, vr = readVisDmg(comps.h)
-                        if vb and (vb > 0.005 or vi > 0.005 or vr > 0.005) then
-                            vdStr = string.format("%.2f,%.2f,%.2f", vb, vi, vr)
+                        if vb then
+                            vdStr = string.format("%.4f,%.4f,%.4f", vb, vi, vr)
                         end
                     end
                 end
                 if h == nil or f == nil or b == nil then
-                    local ih, ifl, ib = M.readInstProps(it)
+                    local ih, ifl, ib = M.readInstProps(it, h, f, b)
                     if h == nil then h = ih end
                     if f == nil then f = ifl end
                     if b == nil then b = ib end
@@ -399,7 +512,7 @@ local function sample(car, cm)
                     end
                 end
                 n = n + 1
-                pl[#pl + 1] = string.format("P\t%s\t%s\t%s\t%s\t%s\t%s\t%s", name, archPath(it), num(h), num(f), num(b), seStr, vdStr or "-")
+                pl[#pl + 1] = string.format("P\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s", name, archPath(it), num(h), num(f), num(b), seStr, vdStr or "-", num(bh))
             end
         end)
         -- B: the slot boxes the host's game switched on. A rack attachment the host installed in the garage stayed without one
@@ -461,6 +574,7 @@ local function probe(name, fn)
     probeOk[name] = ok
     return ok
 end
+local lastSent, lastAt, lastGuests, lastH = nil, 0, 0, nil
 local function hostHooks()
     if hostHooked then return end
     -- retried until all register: on the first listen tick the Blueprint classes may not be loaded yet
@@ -487,7 +601,6 @@ local function hostHooks()
         all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:" .. fn, function()
             if #net.guests() > 0 then
                 healthDirty = true; lastH = nil
-                common.defer(0, function() lastH = nil; pcall(hostTick) end)
             end
         end) and all
     end
@@ -500,7 +613,6 @@ local function hostHooks()
             M.lastObservedTopLight = want
             healthDirty = true; lastH = nil
             net.toGuests("g.car.anim", "toplight=" .. (want and "1" or "0"))
-            common.defer(0, function() lastH = nil; pcall(hostTick) end)
         end
     end) and all
     all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:StartHornHonk", function()
@@ -509,11 +621,46 @@ local function hostHooks()
     all = probe("/Game/Systems/Managers/BP_CarManager.BP_CarManager_C:EndHornHonk", function()
         if #net.guests() > 0 then net.toGuests("g.car.horn", "0") end
     end) and all
-    for _,fn in ipairs({'SetHealth','ModifyHealth','SetVisualDamageValues','IncrementVisualDamageValues'})do
+    M.fastHpDirty = M.fastHpDirty or {}
+    M.actorToSlot = M.actorToSlot or {}
+    function M.markSlotHpDirty(slot)
+        if slot and slot ~= "" then
+            M.fastHpDirty[slot] = true
+            partsAt = -1; healthDirty = true
+        end
+    end
+    function M.slotOfActor(owner)
+        if not valid(owner) then return nil end
+        local addr = owner:GetAddress()
+        local cached = M.actorToSlot[addr]
+        if cached then return cached end
+        local cm, cont = carManager(), equipped()
+        if not (cm and cont) then return nil end
+        local found
+        cont.Slots:ForEach(function(_, e)
+            if found then return end
+            local slot = e:get()
+            if itemOf(slot) then
+                local sn = slotName(slot)
+                local m = manifestation(cm, sn)
+                if valid(m) then
+                    M.actorToSlot[m:GetAddress()] = sn
+                    if m:GetAddress() == addr then found = sn end
+                end
+            end
+        end)
+        return found
+    end
+    for _,fn in ipairs({'SetHealth','ModifyHealth','SetBreakHealth','TakeDamage','HealDamage','SetVisualDamageValues','IncrementVisualDamageValues'})do
         all=probe(COMP..'BP_HealthComponent.BP_HealthComponent_C:'..fn,function(self)
             if common.netMode()~='listen' then return end
             local owner=self:get():GetOwner()
-            if valid(owner) and same(owner:GetAttachParentActor(),theCar(true))then partsAt=-1;healthDirty=true end
+            local parent = valid(owner) and owner:GetAttachParentActor()
+            if valid(parent) and parent:GetAddress() == partsCar then
+                partsAt = -1; healthDirty = true
+                local slot = M.slotOfActor(owner)
+                if slot then M.fastHpDirty[slot] = true end
+            end
         end) and all
     end
     local CARBP = "/Game/Characters/PlayerCar/BP_PlayerCarNew.BP_PlayerCarNew_C:"
@@ -594,35 +741,23 @@ function M.setTopLight(car, cm, want)
 end
 
 function M.applySeatSideSockets(car, me, seat)
-    local info = M.SEAT_META[seat]
-    if not (valid(car) and info) then return end
-    M.rearSocket = info.rear
-    local sign = info.side
+    if not valid(car) or (seat ~= "D" and seat ~= "P") then return end
+    local sign = seat == "P" and 1 or -1
     pcall(function()
-        if valid(car.TempSocket_Seat) then car.TempSocket_Seat:K2_SetRelativeLocation(vec(info.sockX, sign * 45.81, -15.56), false, {}, true) end
-        if valid(car.TempExitLocation) then car.TempExitLocation:K2_SetRelativeLocation(vec(info.exitX, sign * 168.16, 13.83), false, {}, true) end
-        if valid(car.TempExitLocation_StartTrace) then car.TempExitLocation_StartTrace:K2_SetRelativeLocation(vec(info.exitX, sign * 168.16, 86.22), false, {}, true) end
-        if valid(car.UICollision_ExitHandle) then car.UICollision_ExitHandle:K2_SetRelativeLocation(vec(info.h1X, sign * 90.7942, 12.1959), false, {}, true) end
-        if valid(car.UICollision_ExitHandle2) then car.UICollision_ExitHandle2:K2_SetRelativeLocation(vec(info.h2X, sign * 90.7943, 44.0970), false, {}, true) end
+        if valid(car.TempSocket_Seat) then car.TempSocket_Seat:K2_SetRelativeLocation(vec(26.63, sign * 45.81, -15.56), false, {}, true) end
+        if valid(car.TempExitLocation) then car.TempExitLocation:K2_SetRelativeLocation(vec(-49.29, sign * 168.16, 13.83), false, {}, true) end
+        if valid(car.TempExitLocation_StartTrace) then car.TempExitLocation_StartTrace:K2_SetRelativeLocation(vec(-49.29, sign * 168.16, 86.22), false, {}, true) end
+        if valid(car.UICollision_ExitHandle) then car.UICollision_ExitHandle:K2_SetRelativeLocation(vec(58.0023, sign * 90.7942, 12.1959), false, {}, true) end
+        if valid(car.UICollision_ExitHandle2) then car.UICollision_ExitHandle2:K2_SetRelativeLocation(vec(54.7166, sign * 90.7943, 44.0970), false, {}, true) end
         if valid(car.DoorInteriorHighlightMesh) then
-            car.DoorInteriorHighlightMesh:K2_SetRelativeLocation(vec(info.hlX, sign == 1 and 188.236 or 0.0, -20.0), false, {}, true)
+            car.DoorInteriorHighlightMesh:K2_SetRelativeLocation(vec(0.0, sign == 1 and 188.236 or 0.0, -20.0), false, {}, true)
             car.DoorInteriorHighlightMesh:SetRelativeScale3D(vec(1.0, sign == 1 and -1.0 or 1.0, 1.0))
         end
         if valid(me) then
-            local door = doorParts(car)[info.door]
+            local door = doorParts(car)[seat == "D" and "SLOT_FrontLeftDoor" or "SLOT_FrontRightDoor"]
             if valid(door) then me.OptionalTriggeringDoorRef = door end
         end
     end)
-end
-
--- The pak preserves a negative seat X while CommandEnterCar runs. Release it
--- once back on foot so the next front entry can select either side again.
-function M.releaseRearSocket(car, me, cm)
-    if not M.rearSocket or not valid(me) or not valid(cm) or not valid(car) then return end
-    if now() < (M.enteringRearUntil or 0) or cm.PlayerCarState ~= 0
-        or same(me:GetAttachParentActor(), car) then return end
-    M.enteringRearSeat = nil
-    M.applySeatSideSockets(car, nil, "D")
 end
 
 M.doorLocalUntil = {}
@@ -775,7 +910,7 @@ end
 RegisterLoadMapPreHook(function() limitGuestCameraLag(nil) end)
 
 function M.recoverPassengerLook(pc, me, car, cm)
-    if not (M.isRiding() and riding.seat ~= "D" and cm and cm.PlayerCarState == 1)
+    if not (M.isRiding() and riding.seat == "P" and cm and cm.PlayerCarState == 1)
         or pc.bShowMouseCursor or not same(pc:GetViewTarget(), car)
         or riding.lookReady or not same(me:GetAttachParentActor(), car) then return end
     riding.lookReady = true
@@ -836,18 +971,16 @@ RegisterLoadMapPreHook(function()
         local me = car and hostCharacter(car)
         local attached = valid(me) and same(me:GetAttachParentActor(), car)
         if attached then
-            local s = M.seatFromLocal(toLocal(car, me:K2_GetActorLocation()))
-            returnDriver = (s == "D")
-            M.prevHostSeat = s
+            local locY = toLocal(car, me:K2_GetActorLocation()).Y
+            returnDriver = locY < 0
+            M.prevHostSeat = locY > 0 and "P" or "D"
         end
         M.prevHadGuestDriver = driverGuest ~= nil
     elseif common.netMode() == "client" then
         M.prevGuestSeat = riding and riding.seat or nil
     end
-    M.cabin.reset()
-    M.rearSocket = false
     M.zoneHostSeatApplied, M.pendingReenter, M.carCtrlLease, M.carCtrlScanAt = false, nil, nil, 0
-    M.enterTimelineUntil, M.enteringRearSeat, M.enteringRearUntil, M.hostSeat = 0, nil, 0, nil
+    M.enterTimelineUntil = 0
     M.hostLights, M.hostWipers, M.wiperPendingUntil, M.hostTopLight = nil, nil, nil, nil
     M.gearAnimUntil, M.ignAnimUntil, M.carBaselineDone, M.topLightHold = 0, 0, false, 0
     M.hostGearTarget, M.hostGearAnimUntil, M.animApplying, M.lastObservedGear = nil, 0, false, nil
@@ -859,19 +992,16 @@ RegisterLoadMapPreHook(function()
 end)
 
 -- Block entering an occupied seat by muting CommandEnterCar on our own pawn whenever we stand on the occupied side.
--- When a front seat is occupied, still allow entry if a rear seat (RL/RR) is free (our E-handler redirects cleanly to rear!).
-local function syncOccupiedEntry(car, me, blockD, blockP, blockRL, blockRR)
+-- Unlike muting the door (whose Ubergraph jumps to EnterCar internally), muting CommandEnterCar on PDP_MainCharacter
+-- intercepts 100% of entry paths (closed door, open doorway, and doorless EmptyDoor) while keeping door open/shut/remove working!
+local function syncOccupiedEntry(car, me, blockD, blockP)
     if not (valid(car) and valid(me) and PTNative_Mute) then return end
     local onFoot = not same(me:GetAttachParentActor(), car) and not guestExitingNative
     local wantBlock = false
-    if onFoot and (blockD or blockP or blockRL or blockRR) then
+    if onFoot and (blockD or blockP) then
         local ok, l = pcall(toLocal, car, me:K2_GetActorLocation())
         if ok and l and math.abs(l.X) < 350 and math.abs(l.Y) < 320 then
-            if l.X < -5 then
-                wantBlock = (l.Y < 0 and blockRL) or (l.Y >= 0 and blockRR)
-            else
-                wantBlock = (l.Y > 0 and blockP) or (l.Y <= 0 and blockD)
-            end
+            wantBlock = (l.Y > 0 and blockP) or (l.Y < 0 and blockD)
         end
     end
     local addr = me:GetAddress()
@@ -887,20 +1017,67 @@ local function syncOccupiedEntry(car, me, blockD, blockP, blockRL, blockRR)
 end
 net.on("g.car.occ", function(_, data)
     if common.netMode() ~= "client" then return end
-    remoteOcc = M.cabin.receive(data or "")
+    remoteOcc = data or ""
 end)
 function M.remoteOcc() return remoteOcc end
 
 
-local lastSent, lastAt, lastGuests, lastH = nil, 0, 0, nil
+-- Each update refers only to the last full snapshot. A lost intermediate
+-- update cannot lose a part removal, and an unknown reference is never applied.
+local rows = { serial = 0 }
+RegisterLoadMapPreHook(function() rows.tx, rows.rx = nil, nil end)
+function rows.pack(data, peer, t, force)
+    if not net.peerSupports(peer, "car-rows") then rows.tx = nil; return data end
+    local base = rows.tx
+    if force or not base or t - base.at >= 8 or not same(common.resolve(base.peer), peer) then
+        rows.serial = rows.serial + 1
+        base = { at = t, peer = common.lease(peer), id = tostring(rows.serial), index = {} }
+        rows.tx = base
+        local n = 0
+        for line in data:gmatch("[^\n]+") do
+            if line:sub(1,2) == "P\t" then
+                n = n + 1
+                base.index[line] = n
+            end
+        end
+        return "K\t" .. base.id .. "\n" .. data
+    end
+    local out = { "D\t" .. base.id }
+    for line in data:gmatch("[^\n]+") do
+        local index = base.index[line]
+        out[#out + 1] = index and ("I\t" .. index) or line
+    end
+    return table.concat(out, "\n")
+end
+function rows.unpack(data)
+    local mode, id, body = data:match("^([KD])\t(%d+)\n(.+)$")
+    if not mode then return data end
+    local base = rows.rx
+    if mode == "K" then
+        base = { id = id }
+        for line in body:gmatch("[^\n]+") do
+            if line:sub(1,2) == "P\t" then base[#base+1] = line end
+        end
+        if #base ~= tonumber(body:match("\nE\t(%d+)$")) then return nil end
+        rows.rx = base
+        return body
+    end
+    if not base or base.id ~= id then return nil end
+    local out = {}
+    for line in body:gmatch("[^\n]+") do
+        if line:sub(1,2) == "I\t" then
+            line = base[tonumber(line:sub(3))]
+            if not line then return nil end
+        end
+        out[#out+1] = line
+    end
+    return table.concat(out, "\n")
+end
+
 local function hostTick()
     restoreDriverOnGarageReturn()
     hostHooks()
     local guests = net.guests()
-    M.cabin.host(require("session").lobbySettings(), #guests)
-    local car = theCar(true)
-    M.cabin.apply(car, valid, log)
-    if M.rearSocket and car then M.releaseRearSocket(car, hostCharacter(car), carManager()) end
     if #guests == 0 then
         if entryBlockedAddr then
             local pc = localPC()
@@ -910,7 +1087,7 @@ local function hostTick()
         seated, exits = {}, {}
         return
     end
-    local cm = carManager()
+    local car, cm = theCar(true), carManager()
     if not car or not cm then return end
     protectCarDoors(car)
     local hpc = localPC()
@@ -920,67 +1097,50 @@ local function hostTick()
         hme = mgr and mgr.CharacterActor
     end
     local attached = valid(hme) and same(hme:GetAttachParentActor(), car)
-    -- If host was passenger (P/RL/RR) before transitioning into a zone, the engine spawns the host in the driver's seat.
-    -- Mirror the host back onto their seat natively so the driver's seat stays free for the guest!
-    if (M.prevHostSeat == "P" or M.prevHostSeat == "RL" or M.prevHostSeat == "RR") and not M.zoneHostSeatApplied and attached and valid(hme) and cm.PlayerCarState == 1 then
-        local targetSeat = M.prevHostSeat
-        local curS = M.seatFromLocal(toLocal(car, hme:K2_GetActorLocation()))
-        if curS ~= targetSeat then
+    -- If host was passenger before transitioning into a zone, the engine spawns the host in the driver's seat.
+    -- Mirror the host back onto the passenger seat natively so the driver's seat stays free for the guest!
+    if M.prevHostSeat == "P" and not M.zoneHostSeatApplied and attached and valid(hme) and cm.PlayerCarState == 1 then
+        local where = toLocal(car, hme:K2_GetActorLocation())
+        if where.Y < 0 then
             M.zoneHostSeatApplied = true
             pcall(function()
-                local sp = SPOTS[targetSeat]
-                hme:K2_SetActorRelativeLocation(vec(sp.X, sp.Y, sp.Z), false, {}, true)
-                M.applySeatSideSockets(car, hme, targetSeat)
+                hme:K2_SetActorRelativeLocation(vec(where.X, SPOTS.P.Y, where.Z), false, {}, true)
+                M.applySeatSideSockets(car, hme, "P")
                 local resolved = {}
                 hme:GetCarAttachTransformForCharacter(resolved)
                 if resolved.Transform then hme:K2_HandleSetCharacterLocation(resolved.Transform, false, true) end
-                M.applySeatSideSockets(car, hme, targetSeat)
+                M.applySeatSideSockets(car, hme, "P")
                 hostRiding = true
-                M.hostSeat = targetSeat
-                log("PT|car zone transition: restored host to %s seat", targetSeat)
+                log("PT|car zone transition: restored host to passenger seat")
             end)
         else
             M.zoneHostSeatApplied = true
         end
     end
-    local hSeat = nil
-    if attached then
-        if M.enteringRearSeat and now() < (M.enteringRearUntil or 0) then
-            hSeat = M.enteringRearSeat
-        elseif same(hpc and hpc.Pawn, car) then
-            hSeat = "D"
-        else
-            hSeat = M.seatFromLocal(toLocal(car, hme:K2_GetActorLocation()))
-        end
-    elseif M.hs(cm) ~= 0 then
-        hSeat = "D"
-    end
-    local nativePass = (hSeat == "P" or hSeat == "RL" or hSeat == "RR")
-    M.hostSeat = hSeat
+    local nativePass = not same(hpc and hpc.Pawn, car) and attached and (toLocal(car, hme:K2_GetActorLocation()).Y > 0)
     if nativePass ~= hostRiding then
         hostRiding = nativePass
-        log("PT|car host seat -> %s", hSeat or "none")
+        log("PT|car host seat -> %s", hostRiding and "passenger" or "none/driver")
     end
-    local occBy = { D = hSeat == "D", P = hSeat == "P", RL = hSeat == "RL", RR = hSeat == "RR" }
-    local guestIn = { D = false, P = false, RL = false, RR = false }
+    local hostInD = (attached and not hostRiding) or M.hs(cm) ~= 0
+    local hostInP = hostRiding
+    local guestInD, guestInP = false, false
     for _, gpc in ipairs(guests) do
         local gc = valid(gpc) and gpc.Pawn
         if valid(gc) then
             softenCarInteraction(gc, car)
             local s = seated[gc:GetFullName()]
-            if s and guestIn[s] ~= nil then guestIn[s] = true; occBy[s] = true end
+            if s == "D" then guestInD = true elseif s == "P" then guestInP = true end
         end
     end
-    if not guestIn.D then driverGuest = nil end
-    syncOccupiedEntry(car, hme, guestIn.D, guestIn.P, guestIn.RL, guestIn.RR)
+    if not guestInD then driverGuest = nil end
+    syncOccupiedEntry(car, hme, guestInD, guestInP)
     for _, gpc in ipairs(guests) do
         local gc = valid(gpc) and gpc.Pawn
         local gSeat = valid(gc) and seated[gc:GetFullName()] or nil
-        local occ = M.cabin.ready and "4:" or ""
-        if (hSeat == "D") or (guestIn.D and gSeat ~= "D") then occ = occ .. "D" end
-        if (hSeat == "P") or (guestIn.P and gSeat ~= "P") then occ = occ .. "P" end
-        if (hSeat == "RL") or (guestIn.RL and gSeat ~= "RL") then occ = occ .. "L" end
-        if (hSeat == "RR") or (guestIn.RR and gSeat ~= "RR") then occ = occ .. "R" end
+        local occ = ""
+        if hostInD or (guestInD and gSeat ~= "D") then occ = occ .. "D" end
+        if hostInP or (guestInP and gSeat ~= "P") then occ = occ .. "P" end
         local key = gpc:GetAddress()
         if not lastOccSent[key] or lastOccSent[key].value ~= occ or now() - lastOccSent[key].at > 5 then
             lastOccSent[key] = {value = occ, at = now()}
@@ -1001,7 +1161,8 @@ local function hostTick()
     -- doors (the H line) still go at once; the rest at most twice a second.
     local h = s:match("^[^\n]*")
     if #guests ~= lastGuests or h ~= lastH or (s ~= lastSent and (healthDirty or t - lastAt >= 0.5)) or t - lastAt > 8 then
-        net.toGuests("g.car.s", s)
+        local payload = #guests == 1 and rows.pack(s, guests[1], t, not lastSent or #guests ~= lastGuests) or s
+        net.toGuests("g.car.s", payload)
         lastSent, lastAt, lastGuests, lastH = s, t, #guests, h
         healthDirty=false
     end
@@ -1039,17 +1200,15 @@ local function seat(char, car, spot)
     log("PT|car seated %s at %.1f,%.1f,%.1f", char:GetFullName(), lp.X, lp.Y, lp.Z)
 end
 
--- host: the seat a guest gets: the wanted one when free, else P, RL, RR, D; nil when all 4 seats are full
+-- host: the seat a guest gets: the wanted one when free, else the passenger seat, else the rear one; nil when the car is full
 function SPOTS.free(char, want)
     local here, taken, me = {}, {}, char:GetFullName()
     for _, g in ipairs(net.guests()) do local c = g.Pawn; if valid(c) then here[c:GetFullName()] = true end end
     for name, spot in pairs(seated) do if name ~= me and here[name] then taken[spot] = true end end
-    if M.hostSeat then taken[M.hostSeat] = true end
+    if hostRiding then taken.P = true end
     local cm = carManager()
     if cm and M.hs(cm) ~= 0 then taken.D = true end
-    for _, spot in ipairs({ want or "P", "P", "RL", "RR", "D" }) do
-        if M.seatEnabled(spot) and not taken[spot] then return spot end
-    end
+    for _, spot in ipairs({ want, "P", "R" }) do if spot and not taken[spot] then return spot end end
 end
 
 local function guestChar(pc)
@@ -1224,14 +1383,13 @@ local function beginExit(char, car)
     local id = char:GetFullName()
     local spot = seated[id]
     if not spot then return end
-    local info = M.SEAT_META[spot] or M.SEAT_META.P
-    local state = { side = info.side, rear = info.rear, at = now() }
+    local state = {side = spot == "D" and -1 or 1, at = now()}
     seated[id], exits[id] = nil, state
     if driverGuest == id then driverGuest = nil end
     char:SetActorEnableCollision(false)
     char.CharacterMovement:DisableMovement()
     char:K2_DetachFromActor(1, 1, 1)
-    char:K2_SetActorLocation(toWorld(car, vec(info.rear and -115 or -45, state.side * 185, 15)), false, {}, true)
+    char:K2_SetActorLocation(toWorld(car, vec(-45, state.side*185, 15)), false, {}, true)
     sitPose(char, false)
 end
 
@@ -1240,11 +1398,7 @@ net.on("g.car.nativeSeat", function(pc, data)
     local char, car = guestChar(pc), theCar(true)
     if not (char and car) then return end
     local id = char:GetFullName()
-    if M.SEAT_META[data] then
-        if not M.seatEnabled(data) then
-            net.toGuest(pc, "g.car.seatAck", "!" .. data)
-            return
-        end
+    if data == "D" or data == "P" then
         if seated[id] ~= data then
             local l = toLocal(car, char:K2_GetActorLocation())
             if SPOTS.free(char, data) ~= data or math.abs(l.X)>450 or math.abs(l.Y)>420 or math.abs(l.Z)>300 then
@@ -1409,17 +1563,19 @@ net.on("g.car.ctl", function(pc, what)
     end
 end)
 
-net.on("g.car.hello", function() lastSent = nil end)
+net.on("g.car.hello", function() lastSent, lastH = nil, nil end)
 
 -- A character spawned while the host drives is attached by the game to the DRIVER's seat (stuck there, X dropped it through the
 -- ground, once launched the car; Steam playtest 2026-10-23 #3, #17). Not seated by us: move it to the passenger seat. Checked every
 -- frame: within the old 250 ms a guest respawned into the car body tore off doors, a panel and a wheel (hand play 2026-10-24).
 LoopInGameThreadWithDelay(16, function()
     if not safety.active() or common.netMode() ~= "listen" or os.getenv("PT_MUTATE") == "nozonefix" then return end
+    local guests = net.guests()
+    if #guests == 0 then return end
     pcall(function()
         local car = theCar(true)
         if not car then return end
-        for _, pc in ipairs(net.guests()) do
+        for _, pc in ipairs(guests) do
             local char = guestChar(pc)
             local on = char and same(char:GetAttachParentActor(), car)
             if char and exits[char:GetFullName()] and now() - exits[char:GetFullName()].at > 6 then
@@ -1520,10 +1676,15 @@ RegisterLoadMapPreHook(function() riding = nil end)
 local healthTargets = {}
 RegisterLoadMapPreHook(function() healthTargets = {} end)
 local function retryHealth(name, arch, value, vd)
-    local target = { arch = arch, value = value, vd = vd, tries = 0 }
+    local pending = healthTargets[name]
+    if pending and pending.arch == arch and pending.value == value
+        and (pending.vd == vd or (pending.vd and vd and pending.vd[1] == vd[1] and pending.vd[2] == vd[2] and pending.vd[3] == vd[3])) then return end
+    local target = { arch = arch, value = value, vd = vd, bh = nil, tries = 0 }
+    if type(vd) == "table" and vd.bh ~= nil then target.bh = vd.bh end
     healthTargets[name] = target
     local function retry()
         if healthTargets[name] ~= target or common.netMode() ~= "client" then return end
+        if M.slotHeld(name) then healthTargets[name] = nil; return end
         target.tries = target.tries + 1
         local cm, cont = carManager(), equipped()
         local item
@@ -1532,8 +1693,8 @@ local function retryHealth(name, arch, value, vd)
             if slotName(slot) == name then item = itemOf(slot) end
         end) end
         if item and archPath(item) ~= arch then healthTargets[name] = nil; return end
-        if not M.slotHeld(name) and item and cm then
-            if value ~= nil then M.writeInstProps(item, value, nil, nil) end
+        if not M.slotHeld(name) and not (package.loaded.guestparts and package.loaded.guestparts.isScrapping and package.loaded.guestparts.isScrapping("C", name)) and item and cm then
+            if value ~= nil or target.bh ~= nil then M.writeInstProps(item, value, nil, nil, target.bh) end
             local m = manifestation(cm, name)
             local c = m and propComps(m)
             if m and not (c and valid(c.h)) then
@@ -1541,14 +1702,17 @@ local function retryHealth(name, arch, value, vd)
                 c = propComps(m)
             end
             if c and valid(c.h) then
-                local h = readPart(c)
+                local h, _, _, bhNow = readPart(c)
                 if value ~= nil and (not h or math.abs(h - value) > 0.05) then
                     pcall(function() c.h:SetHealth(value) end)
                 end
+                if target.bh ~= nil and (not bhNow or math.abs(bhNow - target.bh) > 0.05) then
+                    pcall(function() c.h:SetBreakHealth(target.bh) end)
+                end
                 if vd then
-                    writeVisDmg(c.h, vd[1], vd[2], vd[3])
+                    writeVisDmg(c.h, vd[1], vd[2], vd[3], true, name)
                 else
-                    pcall(function() c.h:UpdateDamageVisuals() end)
+                    pcall(function() c.h:BuildMaterialCache(); c.h:UpdateDamageVisuals() end)
                 end
                 pcall(function() cm:UpdateAggregateHealth() end)
                 local hNow = readPart(c)
@@ -1593,7 +1757,7 @@ local function applyState(data)
     if not cm or not cont then return end
     local car = theCar(false)
     local head, parts, count, n, swing, hostKey, boxes = nil, {}, 0, nil, {}, nil, nil
-    local pbLines = {}
+    local pbLines, guard = {}, nil
     for line in data:gmatch("[^\n]+") do
         local tag = line:sub(1, 2)
         if tag == "P\t" then
@@ -1605,6 +1769,7 @@ local function applyState(data)
             local f = {}
             for x in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
             if f[1] == "H" then head = f
+            elseif f[1] == "G" then guard = f
             elseif f[1] == "C" then hostKey = f[2]
             elseif f[1] == "R" then swing[f[2]] = { vec(tonumber(f[3]), tonumber(f[4]), tonumber(f[5])), { Pitch = tonumber(f[6]), Yaw = tonumber(f[7]), Roll = tonumber(f[8]) } }
             elseif f[1] == "E" then n = tonumber(f[2]) end
@@ -1623,7 +1788,9 @@ local function applyState(data)
             for x in (pbLines[i] .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
             if f[1] == "P" then
                 local vb, vi, vr = parseVisDmg(f[8])
-                parts[f[2]] = { arch = f[3], h = tonumber(f[4]), f = tonumber(f[5]), b = tonumber(f[6]), se = f[7] or "", vd = { vb, vi, vr } }
+                local bhVal = tonumber(f[9])
+                local vdTbl = vb and { vb, vi, vr, bh = bhVal } or nil
+                parts[f[2]] = { arch = f[3], h = tonumber(f[4]), f = tonumber(f[5]), b = tonumber(f[6]), bh = bhVal, se = f[7] or "", wire = pbLines[i], vd = vdTbl }
             elseif f[1] == "B" then
                 boxes = {}
                 for slot, c in (f[2] or ""):gmatch("([^,=]+)=(%d+)") do boxes[slot] = tonumber(c) end
@@ -1636,22 +1803,42 @@ local function applyState(data)
             local slot = e:get()
             local name = slotName(slot)
             local want, it = parts[name], itemOf(slot)
-            if M.slotHeld(name) then anyHeld = true; return end -- the guest just swapped or repaired this part itself (guestswap.lua, guestact.lua)
+            if M.slotHeld(name) then healthTargets[name] = nil; anyHeld = true; return end -- the guest just swapped or repaired this part itself (guestswap.lua, guestact.lua)
             if not want then
                 healthTargets[name] = nil
-                if it then slot:RemoveAllItems({}); changed = changed + 1; log("PT|car part removed %s", name); if ov.settled() then ov.post("%d car part{s} changed by the host", "info", "carpart") end end
+                if it then slot:RemoveAllItems({}); doorCacheCar = nil; changed = changed + 1; log("PT|car part removed %s", name); if ov.settled() then ov.post("%d car part{s} changed by the host", "info", "carpart") end end
                 return
             end
+            local prev = M.lastPartsMap and M.lastPartsMap[name]
             local curMan = car and manifestation(cm, name) or nil
-            if not it or archPath(it) ~= want.arch or (car and not (curMan and same(curMan:GetAttachParentActor(), car))) then
+            if prev and prev.wire == want.wire and prev.checked and os.clock() - prev.checked < 5
+                and prev.car == carAddr and it and it:GetAddress() == prev.item
+                and curMan and curMan:GetAddress() == prev.actor and not healthTargets[name] then
+                parts[name] = prev
+                return
+            end
+            local before = changed
+            local matching = it and archPath(it) == want.arch
+            local detached = car and not (curMan and same(curMan:GetAttachParentActor(), car))
+            if matching and detached then
+                -- Entering and swapping can briefly detach a correct part. Let UE finish first.
+                want.missingSince = (prev and prev.arch == want.arch and prev.missingSince) or os.clock()
+                if os.clock() - want.missingSince < 0.6 then anyHeld = true; return end
+                want.missingSince = nil
+            end
+            if not matching or detached then
                 local arch = archObject(want.arch)
                 if not arch then log("PT|error car archetype not found %s", want.arch); return end
-                if it then slot:RemoveAllItems({}) end
                 local inst = arch:CreateInstance(UEHelpers.GetWorldContextObject(), 0)
-                if valid(inst) then M.writeInstProps(inst, want.h, want.f, want.b) end
+                if not valid(inst) then anyHeld = true; return end
+                M.writeInstProps(inst, want.h, want.f, want.b, want.bh)
+                if it then slot:RemoveAllItems({}) end
                 slot:SetItem(inst, {})
                 it = itemOf(slot)
+                doorCacheCar = nil
                 changed = changed + 1
+                local vis = package.loaded.visual
+                if vis and vis.refreshPaint then vis.refreshPaint() end
                 log("PT|car part installed %s %s", name, want.arch)
                 -- the part swap alone leaves the old trunk grid; the game's upgrade call rebuilds it
                 local tier = tonumber(want.arch:match("IA_Trunk_Storage_Tier(%d)"))
@@ -1662,30 +1849,27 @@ local function applyState(data)
                 end
                 if ov.settled() then ov.post("%d car part{s} changed by the host", "info", "carpart") end
             end
-            if want.h or want.f or want.b then
-                local m = manifestation(cm, name)
+            local m = before == changed and curMan or manifestation(cm, name)
+            local damaged = want.vd and (want.vd[1] + want.vd[2] + want.vd[3]) > 0
+            if want.h or want.f or want.b or want.bh or damaged then
                 local c = m and propComps(m) or nil
-                if m and want.h and not (c and valid(c.h)) then
+                if m and (want.h or want.bh) and not (c and valid(c.h)) then
                     compCache[m:GetAddress()] = nil
                     c = propComps(m)
                 end
-                local h, f, b
-                if c then h, f, b = readPart(c) end
-                local ih = valid(it) and M.readInstProps(it) or nil
+                local h, f, b, bhNow
+                if c then h, f, b, bhNow = readPart(c) end
+                local ih = want.h and valid(it) and M.readInstProps(it, nil, false, false) or nil
                 local needH = want.h and (not h or math.abs(h - want.h) > 0.05 or (ih and math.abs(ih - want.h) > 0.05))
-                local needVd = false
-                if want.vd then
-                    if c and valid(c.h) then
-                        if writeVisDmg(c.h, want.vd[1], want.vd[2], want.vd[3]) then changed = changed + 1 end
-                    elseif want.vd[1] > 0.005 or want.vd[2] > 0.005 or want.vd[3] > 0.005 then
-                        needVd = true
-                    end
-                end
-                if needH or needVd then
-                    if want.h and valid(it) then M.writeInstProps(it, want.h, nil, nil) end
-                    if want.h and c and valid(c.h) and os.getenv("PT_MUTATE") ~= "healthretryonly" then
-                        pcall(function() c.h:SetHealth(want.h) end)
-                        pcall(function() c.h:UpdateDamageVisuals() end)
+                local needBh = want.bh and (not bhNow or math.abs(bhNow - want.bh) > 0.05)
+                local needVd = damaged and not (c and valid(c.h))
+                local scraping = package.loaded.guestparts and package.loaded.guestparts.isScrapping and package.loaded.guestparts.isScrapping("C", name) or false
+                if not scraping and (needH or needBh or needVd or (before ~= changed and (want.h or want.bh))) then
+                    if (want.h or want.bh) and valid(it) then M.writeInstProps(it, want.h, nil, nil, want.bh) end
+                    if c and valid(c.h) and os.getenv("PT_MUTATE") ~= "healthretryonly" then
+                        if want.h then pcall(function() c.h:SetHealth(want.h) end) end
+                        if want.bh then pcall(function() c.h:SetBreakHealth(want.bh) end) end
+                        pcall(function() c.h:BuildMaterialCache(); c.h:UpdateDamageVisuals() end)
                         changed = changed + 1
                     end
                     retryHealth(name, want.arch, want.h, want.vd)
@@ -1706,7 +1890,7 @@ local function applyState(data)
                     local haveSet = {}
                     local curList = sm:GetStatusEffects(it)
                     if curList then
-                        for i = 1, #curList do
+                        for i = #curList, 1, -1 do
                             local ef = curList[i]:get()
                             if valid(ef) then
                                 local cp = ef:GetClass():GetFullName():gsub("^%S+ ", "")
@@ -1738,6 +1922,34 @@ local function applyState(data)
                         end
                     end
                 end)
+            end
+            -- SetHealth and status changes may rebuild materials. Apply the visual channels last.
+            if want.vd and valid(it) then
+                if changed ~= before then m = manifestation(cm, name) end
+                local c = valid(m) and propComps(m)
+                if c and valid(c.h) then
+                    local actorChanged = not prev or prev.actor ~= m:GetAddress()
+                    local forceVis = (before ~= changed) or actorChanged
+                    if writeVisDmg(c.h, want.vd[1], want.vd[2], want.vd[3], forceVis, name) then
+                        changed = changed + 1
+                    end
+                    if forceVis and (want.vd[1] + want.vd[2] + want.vd[3]) > 0.001 then
+                        local mLease = common.lease(m)
+                        common.defer(250, function()
+                            if common.netMode() ~= "client" then return end
+                            local m2 = common.resolve(mLease)
+                            if valid(m2) then M.refreshPartDamageVisuals(m2, name) end
+                        end)
+                        common.defer(1000, function()
+                            if common.netMode() ~= "client" then return end
+                            local m2 = common.resolve(mLease)
+                            if valid(m2) then M.refreshPartDamageVisuals(m2, name) end
+                        end)
+                    end
+                end
+            end
+            if car and valid(it) and valid(curMan) and before == changed and not healthTargets[name] then
+                want.checked, want.car, want.item, want.actor = os.clock(), carAddr, it:GetAddress(), curMan:GetAddress()
             end
         end)
         M.lastPartsMap = parts
@@ -1829,13 +2041,14 @@ local function applyState(data)
             applyingState = prevA
         end
     end
+    if guard and car then pcall(M.applyProtection, cm, guard) end
     M.carBaselineDone = true
     if now() < doorHold then doorHeld = data; return end
     doorHeld = nil
     -- CarSync v3: open doors simulate natively on their PhysX hinges; closed doors swing shut smoothly via AttemptShut
     -- and only fall back to hard re-weld (bWeld=true) if PhysX failed to latch after 750 ms (zero mid-close snaps!).
     local SLOT_BY_IDX = { [0] = "SLOT_FrontLeftDoor", [1] = "SLOT_FrontRightDoor", [2] = "SLOT_RearLeftDoor", [3] = "SLOT_RearRightDoor", [4] = "SLOT_Hood", [5] = "SLOT_Trunk" }
-    local dmap = car and doorParts(car) or {}
+    local dmap = car and doorsOf(car) or {}
     for d = 0, 5 do
         local o = {}
         cm:GetDoorState(d, o)
@@ -1888,7 +2101,6 @@ local function applyState(data)
             end)
         end
     end
-    return
     net.baselineComplete("car")
 end
 
@@ -1901,7 +2113,7 @@ net.on("g.car.door", function(pc, data)
     if slot == "SLOT_Hood" and valid(pawn) and same(pawn:GetAttachParentActor(), theCar(true)) then return end
     local shut = verb == "shut"
     local car = theCar(true)
-    local part = car and doorParts(car)[slot]
+    local part = car and doorsOf(car)[slot]
     if not valid(pawn) or not car or dist(pawn:K2_GetActorLocation(), car:K2_GetActorLocation()) > 600 then return end
     if verb ~= "" and verb ~= "shut" then return end
     if not valid(part) then log("PT|car door intent: no door at %s", tostring(slot)); return end
@@ -1912,11 +2124,24 @@ net.on("g.car.door", function(pc, data)
         pcall(function() part:AttemptOpen() end)
     end
     M.localDoorAction = false
+    -- Forward to other guests (3-4P) without echoing back to the sender
+    local senderAddr = pc:GetAddress()
+    for _, g in ipairs(net.guests()) do
+        if g:GetAddress() ~= senderAddr then pcall(net.toGuest, g, "g.door.c", slot .. "|" .. (shut and "shut" or "open")) end
+    end
     log("PT|car door intent %s %s applied", slot, shut and "shut" or "open")
 end)
 
 net.on("g.car.s", function(_, data)
     if common.netMode() ~= "client" then return end
+    data = rows.unpack(data)
+    if not data then
+        if now() >= (rows.requestAt or 0) then
+            rows.requestAt = now() + 1
+            net.toHost("g.car.hello")
+        end
+        return
+    end
     applyingState = true
     local ok, err = pcall(applyState, data)
     applyingState = false
@@ -1969,12 +2194,12 @@ function M.unlockCamera(pc, me)
         pcall(function() pc.bShowMouseCursor = false end)
         pcall(function() StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameOnly(pc) end)
     end
-    if valid(me) and valid(pc) then pcall(function() me:EnableInput(pc) end) end
+    if valid(me) and valid(pc) and pc:IsLocalController() then pcall(function() me:EnableInput(pc) end) end
 end
 
 net.on("g.car.reenter", function(_, seat)
     if common.netMode() ~= "client" then return end
-    if not M.SEAT_META[seat] then return end
+    if seat ~= "D" and seat ~= "P" then return end
     M.pendingReenter = seat
     log("PT|car queued native zone reenter -> %s", seat)
 end)
@@ -2011,7 +2236,7 @@ function M.ensureCarCamera(pc, me, car, cm)
                 pcall(function() c:InitializeController() end)
                 c.PlayerCarReference = car
                 pcall(function() c:SetControllerInput(true) end)
-                pcall(function() c:EnableInput(pc) end)
+                if pc:IsLocalController() then pcall(function() c:EnableInput(pc) end) end
             end
         end
         for _, mc in ipairs(FindAllOf("BP_Controller_MainCharacter_C") or {}) do
@@ -2057,11 +2282,12 @@ net.on("g.car.seatAck", function(_, data)
     if data == riding.seat then
         riding.confirmed = true
     elseif data == "!" .. riding.seat then
-        -- During zone load (or when a front seat fills right as we enter), shift seamlessly inside the cabin to any free seat (P -> RL -> RR -> D)!
-        local alt = M.pickFreeSeatFromOcc(remoteOcc, riding.seat == "D" and "P" or (riding.seat == "P" and "RL" or "RR"))
-        if alt and alt ~= riding.seat and (now() < (M.zoneGraceUntil or 0) or alt == "RL" or alt == "RR") then
+        -- During zone load the engine spawns the guest in D even when the host is in D:
+        -- shift seamlessly inside the cabin to the free front seat instead of playing Exit Car!
+        local alt = riding.seat == "D" and "P" or "D"
+        if now() < (M.zoneGraceUntil or 0) and not remoteOcc:find(alt, 1, true) then
             M.pendingReenter = alt
-            log("PT|car seat %s occupied -> shifting seamlessly to %s", riding.seat, alt)
+            log("PT|car seat %s occupied on zone load -> shifting seamlessly to %s", riding.seat, alt)
             return
         end
         ov.post("Seat occupied", "warn", "car.full")
@@ -2091,8 +2317,6 @@ local function hookAll()
                     M.doorLocalUntil = M.doorLocalUntil or {}
                     M.doorLocalUntil["SLOT_FrontLeftDoor"] = math.max(M.doorLocalUntil["SLOT_FrontLeftDoor"] or 0, now() + 2.5)
                     M.doorLocalUntil["SLOT_FrontRightDoor"] = math.max(M.doorLocalUntil["SLOT_FrontRightDoor"] or 0, now() + 2.5)
-                    M.doorLocalUntil["SLOT_RearLeftDoor"] = math.max(M.doorLocalUntil["SLOT_RearLeftDoor"] or 0, now() + 2.5)
-                    M.doorLocalUntil["SLOT_RearRightDoor"] = math.max(M.doorLocalUntil["SLOT_RearRightDoor"] or 0, now() + 2.5)
                 end
                 if PTNative_Mute then
                     seatMutedAddr = me:GetAddress()
@@ -2116,10 +2340,10 @@ local function hookAll()
                 doorHold = now() + 4.2
                 local car = theCar(false)
                 if car then
-                    -- Guarantee TempSocket_Seat / TempExitLocation / OptionalTriggeringDoorRef match our seat (D/P/RL/RR)
+                    -- Guarantee TempSocket_Seat / TempExitLocation / OptionalTriggeringDoorRef match our seat side
+                    -- (prevents post-transition first exit through passenger seat from clipping the closed passenger door!)
                     M.applySeatSideSockets(car, pc.Pawn, riding.seat)
-                    local info = M.SEAT_META[riding.seat] or M.SEAT_META.P
-                    local slot = info.door
+                    local slot = (riding and riding.seat == "D") and "SLOT_FrontLeftDoor" or "SLOT_FrontRightDoor"
                     M.doorLocalUntil = M.doorLocalUntil or {}
                     M.doorLocalUntil[slot] = math.max(M.doorLocalUntil[slot] or 0, now() + 4.2)
                     if M.dw.markOpen then M.dw.markOpen(slot) end
@@ -2387,7 +2611,6 @@ local function guestTick()
     end
     local car = theCar(false)
     if not car then limitGuestCameraLag(nil); return end
-    if M.cabin.received then M.cabin.apply(car, valid, log) end
     hookAll()
     local c0 = #localCopies()
     if c0 > 0 then dedupe(car) end
@@ -2423,7 +2646,6 @@ local function guestTick()
     local me = pc and pc.Pawn
     local guestCameraArm
     if valid(me) then
-        M.releaseRearSocket(car, me, cm)
         -- Q00 ends on foot. The guest's local garage load can put its pawn
         -- in the wagon before the replicated spawn reaches the crash site.
         local story = package.loaded.cutscene
@@ -2444,12 +2666,14 @@ local function guestTick()
             return
         end
         -- If guest was seated before a map transition (including returning from a run to Garage!) and spawned on foot, re-enter natively
-        if M.prevGuestSeat and M.cabin.received and not M.pendingReenter and not guestExitingNative and not same(me:GetAttachParentActor(), car) then
+        if M.prevGuestSeat and not M.pendingReenter and not guestExitingNative and not same(me:GetAttachParentActor(), car) then
             local w = world()
             local wn = valid(w) and w:GetFName():ToString() or ""
             if wn ~= "" and wn ~= "RB_MainMenu" then
                 local want = M.prevGuestSeat
-                local pick = M.pickFreeSeatFromOcc(remoteOcc, want)
+                local dBusy = remoteOcc:find("D", 1, true) ~= nil
+                local pBusy = remoteOcc:find("P", 1, true) ~= nil
+                local pick = (want == "D" and not dBusy) and "D" or ((want == "P" and not pBusy) and "P" or (not pBusy and "P" or (not dBusy and "D" or nil)))
                 if pick then
                     M.prevGuestSeat = nil
                     M.pendingReenter = pick
@@ -2457,19 +2681,18 @@ local function guestTick()
                 end
             end
         end
-        -- Seamless seat placement after zone transition or rear-seat redirect (no exit/re-enter animation!)
-        if M.pendingReenter and M.seatEnabled(M.pendingReenter) and not guestExitingNative then
+        -- Seamless seat placement after zone transition (no exit/re-enter animation!)
+        if M.pendingReenter and not guestExitingNative then
             local seat = M.pendingReenter
             M.pendingReenter = nil
             M.prevGuestSeat = nil
             pcall(function()
                 M.unlockCamera(pc, me)
-                local info = M.SEAT_META[seat] or M.SEAT_META.P
-                local sp = SPOTS[seat] or SPOTS.P
-                local door = doorParts(car)[info.door]
+                local door = doorParts(car)[seat == "D" and "SLOT_FrontLeftDoor" or "SLOT_FrontRightDoor"]
                 if same(me:GetAttachParentActor(), car) and valid(cm) and cm.PlayerCarState == 1 then
                     -- Already in native car mode (PlayerCarState == 1): shift seat/camera/exit-handle/sockets in-place!
-                    me:K2_SetActorRelativeLocation(vec(sp.X, sp.Y, sp.Z), false, {}, true)
+                    local where = toLocal(car, me:K2_GetActorLocation())
+                    me:K2_SetActorRelativeLocation(vec(where.X, SPOTS[seat].Y, where.Z), false, {}, true)
                     M.applySeatSideSockets(car, me, seat)
                     local resolved = {}
                     me:GetCarAttachTransformForCharacter(resolved)
@@ -2483,12 +2706,13 @@ local function guestTick()
                 else
                     -- Pawn is on foot OR raw-attached by replication with PlayerCarState == 0: run native teleport CommandEnterCar!
                     if same(me:GetAttachParentActor(), car) then me:K2_DetachFromActor(1, 1, 1) end
+                    local side = seat == "D" and -1 or 1
                     if entryBlockedAddr == me:GetAddress() and PTNative_Unmute then
                         entryBlockedAddr = nil
                         pcall(PTNative_Unmute, me:GetAddress())
                     end
                     M.applySeatSideSockets(car, me, seat)
-                    me:K2_SetActorLocation(toWorld(car, vec(info.rear and -90 or 0, info.side * 165, 20)), false, {}, true)
+                    me:K2_SetActorLocation(toWorld(car, vec(0, side * 165, 20)), false, {}, true)
                     me:CommandEnterCar(true, door, false)
                     M.applySeatSideSockets(car, me, seat)
                     M.ensureCarCamera(pc, me, car, cm)
@@ -2505,7 +2729,7 @@ local function guestTick()
         end
         softenCarInteraction(me, car)
         protectCarDoors(car)
-        syncOccupiedEntry(car, me, M.isSeatOcc(remoteOcc, "D"), M.isSeatOcc(remoteOcc, "P"), M.isSeatOcc(remoteOcc, "RL"), M.isSeatOcc(remoteOcc, "RR"))
+        syncOccupiedEntry(car, me, remoteOcc:find("D", 1, true) ~= nil, remoteOcc:find("P", 1, true) ~= nil)
         -- Native PacificTogether.pak seating: never mute CommandEnterCar / Exit Car (unless seat is occupied)!
         -- Mute OnRep_ReplicatedMovement + OnRep_AttachmentReplication while seated & exiting so server pawn replication
         -- cannot jitter the camera or teleport the guest back into the car during ExitCarTimeline.
@@ -2514,13 +2738,9 @@ local function guestTick()
         pcall(function() enteringSmooth = valid(me.EnterCarTimeline) and me.EnterCarTimeline:IsPlaying() end)
         local curSeat = ""
         if attached and not guestExitingNative then
-            if M.enteringRearSeat and now() < (M.enteringRearUntil or 0) then
-                curSeat = M.enteringRearSeat
-            else
-                -- The role stays fixed through bumps and pose corrections until the pawn exits.
-                curSeat = riding and riding.car == car:GetFullName() and riding.seat
-                    or M.seatFromLocal(toLocal(car, me:K2_GetActorLocation()))
-            end
+            -- The role stays fixed through bumps and pose corrections until the pawn exits.
+            curSeat = riding and riding.car == car:GetFullName() and riding.seat
+                or (toLocal(car, me:K2_GetActorLocation()).Y > 0 and "P" or "D")
         end
         if curSeat ~= lastNativeSeat then
             lastNativeSeat = curSeat
@@ -2554,6 +2774,25 @@ local function guestTick()
             end
         end
         if riding and not guestExitingNative and attached and not enteringSmooth and now() > (M.enterTimelineUntil or 0) then
+            -- A late native driver attachment can win after the passenger ack.
+            -- Check in car space so roll and steep roads cannot change the side.
+            if riding.confirmed and curSeat == "P" and not M.pendingReenter and valid(cm) and cm.PlayerCarState == 1 then
+                local pos = toLocal(car, me:K2_GetActorLocation())
+                local socket = car.TempSocket_Seat
+                local wrong = pos.Y < -10 or (valid(socket) and socket.RelativeLocation.Y < 0)
+                riding.wrongSince = wrong and (riding.wrongSince or now()) or nil
+                if riding.wrongSince and now() - riding.wrongSince > 0.2 then
+                    riding.wrongSince = nil
+                    M.applySeatSideSockets(car, me, "P")
+                    if pos.Y < -10 then
+                        me:K2_SetActorRelativeLocation(vec(pos.X, SPOTS.P.Y, pos.Z), false, {}, true)
+                        local resolved = {}
+                        me:GetCarAttachTransformForCharacter(resolved)
+                        if resolved.Transform then me:K2_HandleSetCharacterLocation(resolved.Transform, false, true) end
+                        M.applySeatSideSockets(car, me, "P")
+                    end
+                end
+            end
             -- Self-heal missing/unbound car camera controller in wilderness zones (e.g. Host=D, Guest=P zone travel).
             -- IMPORTANT: only restore ViewTarget if it's invalid or stuck on the on-foot pawn (me) — NEVER yank the camera
             -- away from BP_Carpart_Internal_GobblerScreen (map zoom), Radio, Computer, or Photo Mode!
@@ -2570,7 +2809,7 @@ local function guestTick()
             net.toHost("g.car.nativeSeat", riding.seat)
         end
         M.recoverPassengerLook(pc, me, car, cm)
-        if M.SEAT_META[curSeat] and not enteringSmooth and now() > (M.enterTimelineUntil or 0)
+        if (curSeat == "P" or curSeat == "D") and not enteringSmooth and now() > (M.enterTimelineUntil or 0)
             and same(pc:GetViewTarget(), car) and valid(car.FirstPersonCamera) and car.FirstPersonCamera:IsActive() then
             guestCameraArm = car.SpringArm_CameraCalc
         end
@@ -2605,104 +2844,81 @@ local function guestTick()
     end
 end
 
--- 3rd & 4th player rear seats (RL / RR): native CommandEnterCar with rear sockets, camera, and rear door handles
-function M.enterRearSeat(car, me, seat)
-    if not M.cabin.ready then return false end
-    local info = M.SEAT_META[seat]
-    if not (valid(car) and valid(me) and info and info.rear) then return false end
-    local addr = me:GetAddress()
-    if entryBlockedAddr == addr and PTNative_Unmute then
-        entryBlockedAddr = nil
-        pcall(PTNative_Unmute, addr)
-    end
-    M.rearEnterAt = now()
-    M.enteringRearSeat = seat
-    M.enteringRearUntil = now() + 2.2
-    M.doorLocalUntil = M.doorLocalUntil or {}
-    M.doorLocalUntil[info.door] = math.max(M.doorLocalUntil[info.door] or 0, now() + 2.8)
-    doorHold = math.max(doorHold, now() + 2.8)
-    local door = doorParts(car)[info.door]
-    M.applySeatSideSockets(car, me, seat)
-    pcall(function() me:CommandEnterCar(false, door, false) end)
-    for _, ms in ipairs({ 150, 650, 1250 }) do
-        common.defer(ms, function()
-            local isHost = common.netMode() == "listen"
-            local c2 = theCar(isHost)
-            local pc2 = localPC()
-            local me2 = isHost and (c2 and hostCharacter(c2)) or (pc2 and pc2.Pawn)
-            if valid(c2) and valid(me2) and same(me2:GetAttachParentActor(), c2) then
-                local curS = isHost and M.hostSeat or (riding and riding.seat)
-                if curS == seat or now() < (M.enteringRearUntil or 0) then
-                    M.applySeatSideSockets(c2, me2, seat)
+-- Fast 20 Hz (50 ms) live durability, BreakHealth & VisualDamage stream for car parts (zero overhead when idle).
+RegisterLoadMapPreHook(function()
+    M.fastHpDirty = {}
+    M.actorToSlot = {}
+    M.partVisDmg = {}
+    M.visDmgLogged = {}
+    M.mlbDamage = nil
+    M.bguObj = nil
+end)
+
+net.on("g.car.hp", function(_, data)
+    if common.netMode() ~= "client" or type(data) ~= "string" then return end
+    local cm = carManager()
+    if not valid(cm) then return end
+    local gp = package.loaded.guestparts
+    local any = false
+    for line in data:gmatch("[^\n]+") do
+        local slot, hS, bhS, bS, iS, rS = line:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)$")
+        if slot and not M.slotHeld(slot) then
+            local m = manifestation(cm, slot)
+            local c = valid(m) and propComps(m) or nil
+            if c and valid(c.h) then
+                local h, bh = tonumber(hS), tonumber(bhS)
+                local vb, vi, vr = tonumber(bS), tonumber(iS), tonumber(rS)
+                local ch, _, _, cbh = readPart(c)
+                local scraping = gp and gp.isScrapping and gp.isScrapping("C", slot) or false
+                local didHp = false
+                -- While Guest is actively scrapping this part locally, never pull its 60 FPS bar backward by RTT;
+                -- only snap forward if Host is ahead (e.g. both players scrapping together) or once Guest stops.
+                local hostAhead = (h and ch and h < ch - 0.5) or (bh and cbh and bh > cbh + 0.5)
+                if not scraping or hostAhead then
+                    if h and (not ch or math.abs(ch - h) > 0.05) then
+                        pcall(function() c.h:SetHealth(h) end)
+                        didHp = true
+                    end
+                    if bh and (not cbh or math.abs(cbh - bh) > 0.05) then
+                        pcall(function() c.h:SetBreakHealth(bh) end)
+                        didHp = true
+                    end
+                end
+                if vb and vi and vr then
+                    if writeVisDmg(c.h, vb, vi, vr, false, slot) or didHp then
+                        if didHp then pcall(function() c.h:UpdateDamageVisuals() end) end
+                        any = true
+                    end
+                elseif didHp then
+                    pcall(function() c.h:UpdateDamageVisuals() end)
+                    any = true
                 end
             end
-        end)
-    end
-    ov.post(seat == "RL" and "Rear left seat" or "Rear right seat", "info", "car.rear")
-    log("PT|car entering rear seat %s", seat)
-    return true
-end
-
-common.onKey("E", function()
-    if not M.cabin.ready then return end
-    if not safety.active() or now() - (M.rearEnterAt or 0) < 0.8 then return end
-    local mode = common.netMode()
-    if mode ~= "client" and mode ~= "listen" then return end
-    if mode == "listen" and #net.guests() == 0 then return end
-    local pc = localPC()
-    if not valid(pc) or pc.bShowMouseCursor then return end
-    local isHost = mode == "listen"
-    local car, cm = theCar(isHost), carManager()
-    local me = isHost and (car and hostCharacter(car)) or pc.Pawn
-    if not (valid(car) and valid(me) and valid(cm)) then return end
-    if same(me:GetAttachParentActor(), car) or guestExitingNative then return end
-    local okL, l = pcall(toLocal, car, me:K2_GetActorLocation())
-    if not (okL and l) or math.abs(l.Y) > 235 or math.abs(l.Z) > 160 then return end
-
-    local function seatBusy(s)
-        if not isHost then return M.isSeatOcc(remoteOcc, s) end
-        for _, gpc in ipairs(net.guests()) do
-            local gc = valid(gpc) and gpc.Pawn
-            if valid(gc) and seated[gc:GetFullName()] == s then return true end
         end
-        return false
     end
+    if any then pcall(function() cm:UpdateAggregateHealth() end) end
+end)
 
-    local hm = first("BP_HighlightManager_C")
-    local curHl = valid(hm) and hm.CurrentHighlight or nil
-    local hlOwner = valid(curHl) and curHl:GetOwner() or nil
-
-    -- Case 1: Standing by rear left or rear right door -> enter RL / RR when rear door is open or absent
-    if l.X < -5 and l.X > -195 then
-        local want = (l.Y < 0) and "RL" or "RR"
-        if seatBusy(want) then return end
-        local info = M.SEAT_META[want]
-        local door = doorParts(car)[info.door]
-        local doorOpen = not valid(door)
-        if valid(door) then
-            local o = {}
-            pcall(function() cm:GetDoorState(want == "RL" and 2 or 3, o) end)
-            doorOpen = (o.Open == true)
+LoopInGameThreadWithDelay(33, function()
+    if common.netMode() ~= "listen" or not (M.fastHpDirty and next(M.fastHpDirty)) then return end
+    if #net.guests() == 0 then M.fastHpDirty = {}; return end
+    local cm = carManager()
+    if not valid(cm) then M.fastHpDirty = {}; return end
+    local batch = M.fastHpDirty
+    M.fastHpDirty = {}
+    local out = {}
+    for slot in pairs(batch) do
+        local m = manifestation(cm, slot)
+        local c = valid(m) and propComps(m) or nil
+        if c and valid(c.h) then
+            local h, _, _, bh = readPart(c)
+            local vb, vi, vr = readVisDmg(c.h)
+            if h then
+                out[#out + 1] = string.format("%s|%.1f|%.1f|%.4f|%.4f|%.4f", slot, h, bh or 0, vb or 0, vi or 0, vr or 0)
+            end
         end
-        -- If rear door is closed and player is looking at it, let vanilla E open the door first!
-        if not doorOpen then return end
-        if valid(hlOwner) and not same(hlOwner, car) and not (valid(door) and same(hlOwner, door)) then return end
-        M.enterRearSeat(car, me, want)
-        return
     end
-
-    -- Case 2: Standing by an occupied front seat -> automatically redirect 3rd/4th player to a free rear seat!
-    if l.X >= -5 and l.X < 185 then
-        local front = (l.Y > 0) and "P" or "D"
-        if not seatBusy(front) then return end
-        local pref = (l.Y < 0) and "RL" or "RR"
-        local alt = (pref == "RL") and "RR" or "RL"
-        local pick = (not seatBusy(pref)) and pref or ((not seatBusy(alt)) and alt or nil)
-        if not pick then return end
-        local fDoor = doorParts(car)[M.SEAT_META[front].door]
-        if valid(hlOwner) and not same(hlOwner, car) and not (valid(fDoor) and same(hlOwner, fDoor)) then return end
-        M.enterRearSeat(car, me, pick)
-    end
+    if #out > 0 then net.toGuests("g.car.hp", table.concat(out, "\n")) end
 end)
 
 LoopInGameThreadWithDelay(250, function()

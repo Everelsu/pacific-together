@@ -57,7 +57,16 @@ static auto wait_while(int state, std::chrono::seconds limit) -> bool
 namespace pt_guard // guard.cpp
 {
     auto install() -> void;
+    auto shutdown() -> void;
     auto register_lua(const LuaMadeSimple::Lua& l) -> void;
+}
+
+static std::atomic<bool> g_shutting_down{false};
+static UEngine* g_patched_engine = nullptr;
+
+auto pt_is_shutting_down() -> bool
+{
+    return g_shutting_down.load(std::memory_order_acquire);
 }
 
 // X1b: native travel (Browse -> LoadMap) drops ?listen, so the host would come back standalone.
@@ -80,6 +89,7 @@ static int g_rejoin_failed_retries{};
 
 static auto keep_listen_load_map(UEngine* engine, FWorldContext* context, FURL* url, UObject* pending, FString* error) -> bool
 {
+    if (pt_is_shutting_down()) return g_load_map(engine, context, url, pending, error);
     bool menu = wcsstr(*url->Map, STR("MainMenu")) != nullptr;
     if (!menu) g_rejoin_failed_retries = 0;
     if ((g_keep_listen || g_auto_listen) && !pending)
@@ -115,6 +125,7 @@ static auto in_gameplay_world(FWorldContext* context) -> bool
 
 static auto rejoin_browse(UEngine* engine, FWorldContext* context, FURL* url, FString* error) -> int
 {
+    if (pt_is_shutting_down()) return g_browse(engine, context, url, error);
     bool closed = false, failed = false;
     for (auto& op : url->Op)
     {
@@ -164,9 +175,26 @@ static auto patch_slot(UEngine* engine, const wchar_t* name, void* mine) -> void
 
 static auto patch_load_map(UEngine* engine) -> void
 {
+    g_patched_engine = engine;
     g_load_map = reinterpret_cast<LoadMapFn>(patch_slot(engine, STR("LoadMap"), reinterpret_cast<void*>(&keep_listen_load_map)));
     // patch_load_map runs again while LoadMap is unpatched: never wrap Browse twice
     if (!g_browse) g_browse = reinterpret_cast<BrowseFn>(patch_slot(engine, STR("Browse"), reinterpret_cast<void*>(&rejoin_browse)));
+}
+
+auto pt_begin_shutdown() -> void
+{
+    if (g_shutting_down.exchange(true, std::memory_order_acq_rel)) return;
+    // Unregister FUObjectArray create/delete listeners FIRST — UE4 fatals on ShutdownUObjectArray if any listener remains!
+    pt_objindex_shutdown();
+    pt_car_sync_shutdown();
+    pt_visdmg_reset();
+    pt_blocklist_set_side_off();
+    pt_mute_shutdown();
+    pt_damage_shutdown();
+    pt_msg_shutdown();
+    transport_shutdown();
+    steam_shutdown();
+    pt_background_shutdown();
 }
 
 // S4: the Steam build id of the running game, through the game's own steam_api64.dll; 0 when Steam is not up
@@ -196,10 +224,8 @@ class PacificTogetherNative : public CppUserModBase
 
     ~PacificTogetherNative() override
     {
-        pt_car_sync_shutdown();
-        transport_shutdown();
-        steam_shutdown();
-        pt_objindex_shutdown();
+        pt_begin_shutdown();
+        pt_guard::shutdown();
     }
 
     auto on_unreal_init() -> void override
@@ -207,12 +233,15 @@ class PacificTogetherNative : public CppUserModBase
         pt_blackbox_install();
         // the first LoadMap (boot -> menu) hands us the live engine; patch its vtable then
         Hook::RegisterLoadMapPreCallback([](auto&, UEngine* engine, FWorldContext&, FURL, UPendingNetGame*, FString&) {
+            if (pt_is_shutting_down()) return;
             pt_car_sync_shutdown();
+            pt_visdmg_reset();
             pt_blackbox_set_game_thread();
             if (!g_load_map) patch_load_map(engine);
         }, {true, true, STR("PacificTogether"), STR("PatchLoadMap")});
         // outside UE4SS's own Lua game-thread work (a separate tick callback), so its Lua lock is free for the uninstall
         Hook::RegisterEngineTickPreCallback([](auto&, UEngine*, float, bool) {
+            if (pt_is_shutting_down()) return;
             int armed = 1;
             if (!g_reload.compare_exchange_strong(armed, 2)) return;
             bool started = wait_while(2, std::chrono::seconds(10));
@@ -242,11 +271,16 @@ class PacificTogetherNative : public CppUserModBase
             pt_register_blocklist(*l);
             pt_register_objindex(*l);
             pt_register_car_sync(*l);
+            pt_register_visdmg(*l);
             motion_bin_register(*l);
             pt_register_wwise(*l);
             pt_guard::register_lua(*l);
             l->register_function("PTNative_Version", [](const LuaMadeSimple::Lua& l) -> int {
                 l.set_string(NATIVE_VERSION);
+                return 1;
+            });
+            l->register_function("PTNative_IsShuttingDown", [](const LuaMadeSimple::Lua& l) -> int {
+                l.set_bool(pt_is_shutting_down());
                 return 1;
             });
             // PTNative_SetKeepListen(bool): while on, native travel from a listening host keeps listening. Returns whether LoadMap is patched.

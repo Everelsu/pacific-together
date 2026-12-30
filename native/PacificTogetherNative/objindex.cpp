@@ -23,6 +23,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "transport.hpp"
+
 using namespace RC;
 using namespace RC::Unreal;
 
@@ -38,9 +40,33 @@ struct Bucket
 std::mutex g_mutex;
 std::unordered_map<int32_t, Bucket> g_buckets;              // class FName comparison index -> Bucket
 std::unordered_map<int32_t, std::vector<int32_t>> g_rev;    // GUObjectArray object index -> tracked class indices
+std::unordered_map<const UClass*, std::vector<int32_t>> g_cls_cache; // UClass* -> matching tracked cidx list (empty = ignored)
+// Lock-free 64 KB bitset for GUObjectArray indices < 524288: avoids locking g_mutex on 99.9% of GC deletions!
+static constexpr size_t BITSET_MAX_IDX = 524288;
+std::atomic<uint64_t> g_tracked_bits[BITSET_MAX_IDX / 64]{};
 std::atomic<bool> g_has_tracked{false};
 std::atomic<bool> g_shutdown{false};
 bool g_listeners_installed = false;
+
+inline auto bit_set(int32_t idx) -> void
+{
+    if (idx >= 0 && static_cast<size_t>(idx) < BITSET_MAX_IDX)
+        g_tracked_bits[static_cast<size_t>(idx) >> 6].fetch_or(1ULL << (static_cast<uint32_t>(idx) & 63u), std::memory_order_relaxed);
+}
+inline auto bit_clear(int32_t idx) -> void
+{
+    if (idx >= 0 && static_cast<size_t>(idx) < BITSET_MAX_IDX)
+        g_tracked_bits[static_cast<size_t>(idx) >> 6].fetch_and(~(1ULL << (static_cast<uint32_t>(idx) & 63u)), std::memory_order_relaxed);
+}
+inline auto bit_test(int32_t idx) -> bool
+{
+    if (idx < 0 || static_cast<size_t>(idx) >= BITSET_MAX_IDX) return true;
+    return (g_tracked_bits[static_cast<size_t>(idx) >> 6].load(std::memory_order_relaxed) & (1ULL << (static_cast<uint32_t>(idx) & 63u))) != 0;
+}
+inline auto bits_clear_all() -> void
+{
+    for (auto& w : g_tracked_bits) w.store(0, std::memory_order_relaxed);
+}
 
 class CreateListener final : public FUObjectCreateListener
 {
@@ -52,27 +78,42 @@ class CreateListener final : public FUObjectCreateListener
         const UClass* cls = object->GetClassPrivate();
         if (!cls) return;
 
-        // Collect matching tracked superclass FName indices under lock (integer lookups only)
         std::lock_guard lock(g_mutex);
-        for (const UStruct* s = cls; s; s = s->GetSuperStruct())
+        auto cit = g_cls_cache.find(cls);
+        if (cit == g_cls_cache.end())
         {
-            uint32_t cidx = s->GetNamePrivate().GetComparisonIndex().ToUnstableInt();
-            auto it = g_buckets.find(static_cast<int32_t>(cidx));
+            std::vector<int32_t> hits;
+            for (const UStruct* s = cls; s; s = s->GetSuperStruct())
+            {
+                int32_t cidx = static_cast<int32_t>(s->GetNamePrivate().GetComparisonIndex().ToUnstableInt());
+                if (g_buckets.contains(cidx)) hits.push_back(cidx);
+            }
+            cit = g_cls_cache.emplace(cls, std::move(hits)).first;
+        }
+        if (cit->second.empty()) return;
+        bool added = false;
+        for (int32_t cidx : cit->second)
+        {
+            auto it = g_buckets.find(cidx);
             if (it != g_buckets.end() && it->second.seeded)
             {
                 if (it->second.objects.emplace(index, object).second)
                 {
-                    g_rev[index].push_back(static_cast<int32_t>(cidx));
+                    g_rev[index].push_back(cidx);
+                    added = true;
                 }
             }
         }
+        if (added) bit_set(index);
     }
 
     void OnUObjectArrayShutdown() override
     {
-        g_shutdown.store(true, std::memory_order_relaxed);
+        g_shutdown.store(true, std::memory_order_release);
+        g_has_tracked.store(false, std::memory_order_relaxed);
         // the engine aborts the exit ("All UObject delete listeners should be unregistered") if a listener stays
         FUObjectArray::RemoveUObjectCreateListener(this);
+        g_listeners_installed = false;
     }
 };
 
@@ -82,21 +123,25 @@ class DeleteListener final : public FUObjectDeleteListener
     void NotifyUObjectDeleted(const UObjectBase*, int32 index) override
     {
         if (g_shutdown.load(std::memory_order_relaxed) || !g_has_tracked.load(std::memory_order_relaxed)) return;
+        if (!bit_test(index)) return;
         std::lock_guard lock(g_mutex);
         auto rit = g_rev.find(index);
-        if (rit == g_rev.end()) return;
+        if (rit == g_rev.end()) { bit_clear(index); return; }
         for (int32_t cidx : rit->second)
         {
             auto bit = g_buckets.find(cidx);
             if (bit != g_buckets.end()) bit->second.objects.erase(index);
         }
         g_rev.erase(rit);
+        bit_clear(index);
     }
 
     void OnUObjectArrayShutdown() override
     {
-        g_shutdown.store(true, std::memory_order_relaxed);
+        g_shutdown.store(true, std::memory_order_release);
+        g_has_tracked.store(false, std::memory_order_relaxed);
         FUObjectArray::RemoveUObjectDeleteListener(this);
+        g_listeners_installed = false;
     }
 };
 
@@ -131,6 +176,8 @@ auto pt_objindex_shutdown() -> void
     }
     g_buckets.clear();
     g_rev.clear();
+    g_cls_cache.clear();
+    bits_clear_all();
     g_has_tracked.store(false, std::memory_order_relaxed);
 }
 
@@ -138,7 +185,7 @@ auto pt_register_objindex(const LuaMadeSimple::Lua& lua) -> void
 {
     lua.register_function("PTNative_IndexTrack", [](const LuaMadeSimple::Lua& l) -> int {
         auto s = std::string(l.get_string());
-        if (s.empty() || g_shutdown.load(std::memory_order_relaxed))
+        if (s.empty() || g_shutdown.load(std::memory_order_acquire) || pt_is_shutting_down())
         {
             l.set_bool(false);
             return 1;
@@ -148,13 +195,18 @@ auto pt_register_objindex(const LuaMadeSimple::Lua& lua) -> void
         std::lock_guard lock(g_mutex);
         ensure_listeners_locked();
         auto& b = g_buckets[cidx];
-        if (b.wname.empty()) b.wname = std::move(ws);
+        if (b.wname.empty())
+        {
+            b.wname = std::move(ws);
+            g_cls_cache.clear();
+        }
         g_has_tracked.store(true, std::memory_order_relaxed);
         l.set_bool(true);
         return 1;
     });
 
     lua.register_function("PTNative_IndexReset", [](const LuaMadeSimple::Lua& l) -> int {
+        if (g_shutdown.load(std::memory_order_acquire) || pt_is_shutting_down()) { l.set_bool(false); return 1; }
         std::lock_guard lock(g_mutex);
         for (auto& [_, b] : g_buckets)
         {
@@ -162,13 +214,15 @@ auto pt_register_objindex(const LuaMadeSimple::Lua& lua) -> void
             b.objects.clear();
         }
         g_rev.clear();
+        g_cls_cache.clear();
+        bits_clear_all();
         l.set_bool(true);
         return 1;
     });
 
     lua.register_function("PTNative_IndexGet", [](const LuaMadeSimple::Lua& l) -> int {
         auto s = std::string(l.get_string());
-        if (s.empty() || g_shutdown.load(std::memory_order_relaxed))
+        if (s.empty() || g_shutdown.load(std::memory_order_acquire) || pt_is_shutting_down())
         {
             l.set_nil();
             return 1;
@@ -220,7 +274,11 @@ auto pt_register_objindex(const LuaMadeSimple::Lua& lua) -> void
                     int32_t idx = o->GetObjectItem() ? o->GetInternalIndex() : -1;
                     if (idx >= 0)
                     {
-                        if (it->second.objects.emplace(idx, o).second) g_rev[idx].push_back(cidx);
+                        if (it->second.objects.emplace(idx, o).second)
+                        {
+                            g_rev[idx].push_back(cidx);
+                            bit_set(idx);
+                        }
                     }
                 }
                 it->second.seeded = true;

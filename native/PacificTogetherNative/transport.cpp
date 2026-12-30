@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <map>
 #include <string>
 #include <string_view>
@@ -48,20 +49,37 @@ static constexpr uint64_t DIRECT_VERIFY_PROBE_MS = 250;
 struct Packet
 {
     uint64_t key;
+    uint32_t fake_ip;
     uint16_t src, dst;
     std::vector<uint8_t> data;
     uint64_t at; // inbox: arrival, outbox: due time (ms)
 };
 
+struct RawTxFrame
+{
+    uint64_t skip_key;
+    uint8_t frame_type;
+    uint16_t size;
+    uint8_t payload[1100];
+};
+
 static constexpr uint32_t FAKE_NET = 0x0A4D0000, FAKE_MASK = 0xFFFF0000; // 10.77.0.0/16
 static constexpr size_t INBOX_MAX = 4096;
+static constexpr size_t RAW_TX_MAX = 128;
 static constexpr uint64_t INBOX_TTL_MS = 2000;
 
+// Lock hierarchy (never invert): g_mx -> (g_map_mx | g_inbox_mx | g_tx_mx | g_motion_mx).
+// Game-thread hot paths (hook_sendto, hook_recvfrom, CarSync/MotionBin TX, TunnelMotionPoll, RTT)
+// NEVER acquire g_mx while g_pump_run is true, so Steam Relay / WAN send stalls NEVER hitch FPS!
 static std::mutex g_mx;
+static std::shared_mutex g_map_mx;
 static std::mutex g_inbox_mx;
 static std::mutex g_tx_mx;
+static std::mutex g_motion_mx;
 static std::condition_variable g_tx_cv;
-static std::deque<Packet> g_tx_pending; // double-buffered immediate sends offloaded from game thread
+static std::deque<Packet> g_tx_pending; // double-buffered UE4 sends offloaded from game thread
+static std::deque<RawTxFrame> g_raw_tx_pending; // double-buffered unreliable binary motion frames (CarSync, wheels, doors, entities)
+static std::atomic<bool> g_motion_out_dirty{false};
 static std::atomic<Link> g_link{Link::None};
 static std::atomic<bool> g_direct_enabled{false}; // orthogonal to g_link so a Steam host can also serve direct-IP guests
 static SOCKET g_udp = INVALID_SOCKET;
@@ -76,6 +94,8 @@ static uint32_t g_lag_ms{};
 static double g_loss_pct{};
 static std::mt19937 g_rng{std::random_device{}()};
 static struct { uint64_t out, out_bytes, in, in_bytes, dropped, unmapped, expired, link_errors, probes, pongs, rtt, rtt_avg, rtt_max, rtt_min, rtt_prev, rtt_jitter; } g_stats{};
+static std::atomic<uint64_t> g_rtt_atomic{0}, g_rtt_avg_atomic{0}, g_rtt_jitter_atomic{0};
+static std::atomic<uint64_t> g_stat_in_atomic{0}, g_stat_in_bytes_atomic{0}, g_stat_unmapped_atomic{0}, g_stat_raw_dropped_atomic{0};
 struct Motion { uint64_t key, sequence; std::string data; };
 static std::map<std::string, Motion> g_motion_out, g_motion_in;
 static uint64_t g_motion_sequence{}, g_motion_sent{}, g_motion_received{}, g_motion_replaced{};
@@ -125,7 +145,7 @@ static auto ensure_pump_thread() -> void
             }
             std::unique_lock tx_lk(g_tx_mx);
             g_tx_cv.wait_for(tx_lk, std::chrono::milliseconds(1), [] {
-                return !g_tx_pending.empty() || !g_pump_run.load(std::memory_order_relaxed);
+                return !g_tx_pending.empty() || !g_raw_tx_pending.empty() || g_motion_out_dirty.load(std::memory_order_relaxed) || !g_pump_run.load(std::memory_order_relaxed);
             });
         }
     });
@@ -147,9 +167,17 @@ static auto local_port(SOCKET s) -> uint16_t
 
 static auto link_send(const Packet& p) -> void
 {
-    std::vector<uint8_t> f(4 + p.data.size());
+    uint8_t stack_buf[1536];
+    std::vector<uint8_t> heap_buf;
+    const size_t total = 4 + p.data.size();
+    uint8_t* f = stack_buf;
+    if (total > sizeof(stack_buf))
+    {
+        heap_buf.resize(total);
+        f = heap_buf.data();
+    }
     f[0] = uint8_t(p.src >> 8), f[1] = uint8_t(p.src), f[2] = uint8_t(p.dst >> 8), f[3] = uint8_t(p.dst);
-    std::copy(p.data.begin(), p.data.end(), f.begin() + 4);
+    if (!p.data.empty()) memcpy(f + 4, p.data.data(), p.data.size());
     bool ok;
     if (g_link == Link::Udp)
     {
@@ -157,12 +185,14 @@ static auto link_send(const Packet& p) -> void
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = htonl(uint32_t(p.key >> 16));
         to.sin_port = htons(uint16_t(p.key));
-        ok = sendto(g_udp, reinterpret_cast<const char*>(f.data()), int(f.size()), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) >= 0;
+        ok = sendto(g_udp, reinterpret_cast<const char*>(f), int(total), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) >= 0;
     }
     else
     {
-        // k_nSteamNetworkingSend_Unreliable | NoNagle | AutoRestartBrokenSession
-        ok = steam_send(p.key, g_channel, f.data(), uint32_t(f.size()), 1 | 32) == 1;
+        // Motion/tunnel frames (dst == 0) add k_nSteamNetworkingSend_NoDelay (4) so momentary WAN stalls drop stale
+        // 60 Hz car/wheel poses instead of queuing them into Steam's send buffer (eliminates bufferbloat rubberbanding).
+        const int flags = (p.dst == 0) ? (1 | 4 | 32) : (1 | 32);
+        ok = steam_send(p.key, g_channel, f, uint32_t(total), flags) == 1;
     }
     if (!ok) ++g_stats.link_errors;
     else if (p.dst) ++g_stats.out, g_stats.out_bytes += p.data.size();
@@ -172,7 +202,7 @@ static auto link_send(const Packet& p) -> void
 static auto queue_send(uint64_t key, uint16_t src, uint16_t dst, const uint8_t* data, size_t size) -> void
 {
     if (g_loss_pct > 0 && std::uniform_real_distribution<double>(0, 100)(g_rng) < g_loss_pct) return void(++g_stats.dropped);
-    Packet p{key, src, dst, {data, data + size}, GetTickCount64() + g_lag_ms};
+    Packet p{key, 0, src, dst, {data, data + size}, GetTickCount64() + g_lag_ms};
     if (g_lag_ms) g_outbox.push_back(std::move(p));
     else link_send(p);
 }
@@ -199,6 +229,9 @@ static auto record_pong_rtt(uint64_t t) -> void
     g_stats.rtt_max = std::max(g_stats.rtt_max, rtt);
     g_stats.rtt_min = g_stats.pongs ? std::min(g_stats.rtt_min, rtt) : rtt;
     g_stats.rtt_avg = g_stats.pongs++ ? (g_stats.rtt_avg * 7 + rtt) / 8 : rtt;
+    g_rtt_atomic.store(g_stats.rtt, std::memory_order_relaxed);
+    g_rtt_avg_atomic.store(g_stats.rtt_avg, std::memory_order_relaxed);
+    g_rtt_jitter_atomic.store(g_stats.rtt_jitter, std::memory_order_relaxed);
 }
 
 static auto send_direct_raw(SOCKET sock, uint64_t key, uint8_t frame_type, const uint8_t* payload, size_t size) -> bool
@@ -285,10 +318,11 @@ static auto handle_direct_rx(SOCKET sock, uint64_t key, uint8_t frame_type, cons
         if (length == 0 || length > 32 || size < 9 + length || size > 1150) return;
         std::string kind(reinterpret_cast<const char*>(payload + 9), length);
         if (!kind.starts_with("g.motion.") && !kind.starts_with("t.motion.")) return;
-        if (!g_motion_in.contains(kind) && g_motion_in.size() >= 64) return;
         uint64_t sequence{};
         memcpy(&sequence, payload, sizeof(sequence));
         std::string text(reinterpret_cast<const char*>(payload + 9 + length), size - 9 - length);
+        std::lock_guard mlk(g_motion_mx);
+        if (!g_motion_in.contains(kind) && g_motion_in.size() >= 64) return;
         auto previous = g_motion_in.find(kind);
         if (previous != g_motion_in.end())
         {
@@ -315,12 +349,27 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
     if (size < 4) return;
     const bool zero_ports = data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0;
     const bool motion = zero_ports && size >= 5 && data[4] >= FRAME_MOTION_TEXT && data[4] <= FRAME_CAR_SYNC_V3;
-    if (motion && !g_key_to_fake.contains(key)) return;
-    if (!g_key_to_fake.contains(key))
+    uint32_t fake_ip = 0;
     {
-        uint32_t fake = g_next_fake++;
-        g_key_to_fake[key] = fake, g_fake_to_key[fake] = key;
-        pt_log("PT|native tunnel new peer key=%llu fake=%s", key, ip_str(fake).c_str());
+        std::shared_lock map_lk(g_map_mx);
+        auto it = g_key_to_fake.find(key);
+        if (it != g_key_to_fake.end()) fake_ip = it->second;
+    }
+    if (motion && !fake_ip) return;
+    if (!fake_ip)
+    {
+        std::unique_lock map_lk(g_map_mx);
+        auto it = g_key_to_fake.find(key);
+        if (it != g_key_to_fake.end())
+        {
+            fake_ip = it->second;
+        }
+        else
+        {
+            fake_ip = g_next_fake++;
+            g_key_to_fake[key] = fake_ip, g_fake_to_key[fake_ip] = key;
+            pt_log("PT|native tunnel new peer key=%llu fake=%s", key, ip_str(fake_ip).c_str());
+        }
     }
     if (zero_ports && size >= 5 && data[4] == FRAME_CAR_SYNC_V3)
     {
@@ -336,12 +385,13 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
     if (zero_ports && size >= 14 && data[4] == FRAME_MOTION_TEXT)
     {
         const size_t length = data[13];
-        if (g_key_to_fake.empty() || length == 0 || length > 32 || size < 14 + length || size > 1150) return;
+        if (!fake_ip || length == 0 || length > 32 || size < 14 + length || size > 1150) return;
         std::string kind(reinterpret_cast<const char*>(data + 14), length);
         if (!kind.starts_with("g.motion.") && !kind.starts_with("t.motion.")) return;
-        if (!g_motion_in.contains(kind) && g_motion_in.size() >= 64) return;
         uint64_t sequence{}; memcpy(&sequence, data + 5, sizeof(sequence));
         std::string payload(reinterpret_cast<const char*>(data + 14 + length), size - 14 - length);
+        std::lock_guard mlk(g_motion_mx);
+        if (!g_motion_in.contains(kind) && g_motion_in.size() >= 64) return;
         auto previous = g_motion_in.find(kind);
         if (previous != g_motion_in.end())
         {
@@ -366,7 +416,7 @@ static auto deliver(uint64_t key, const uint8_t* data, uint32_t size) -> void
     {
         std::lock_guard in_lk(g_inbox_mx);
         if (g_inbox.size() >= INBOX_MAX) g_inbox.pop_front(), ++g_stats.expired;
-        g_inbox.push_back({key, uint16_t(data[0] << 8 | data[1]), uint16_t(data[2] << 8 | data[3]), {data + 4, data + size}, GetTickCount64()});
+        g_inbox.push_back({key, fake_ip, uint16_t(data[0] << 8 | data[1]), uint16_t(data[2] << 8 | data[3]), {data + 4, data + size}, GetTickCount64()});
     }
 }
 
@@ -376,15 +426,27 @@ static auto pump() -> void
     uint64_t now = GetTickCount64();
     // Flush game-thread double-buffered sends under an ultra-short swap lock
     std::deque<Packet> pending;
+    std::deque<RawTxFrame> raw_pending;
     {
         std::lock_guard tx_lk(g_tx_mx);
         if (!g_tx_pending.empty()) pending.swap(g_tx_pending);
+        if (!g_raw_tx_pending.empty()) raw_pending.swap(g_raw_tx_pending);
     }
     for (auto& p : pending)
     {
         if (g_loss_pct > 0 && std::uniform_real_distribution<double>(0, 100)(g_rng) < g_loss_pct) { ++g_stats.dropped; continue; }
         if (g_lag_ms) { p.at = now + g_lag_ms; g_outbox.push_back(std::move(p)); }
         else link_send(p);
+    }
+    for (auto& r : raw_pending)
+    {
+        send_raw_unreliable_except_locked(r.skip_key, r.frame_type, r.payload, r.size);
+    }
+    std::map<std::string, Motion> motion_out;
+    if (g_motion_out_dirty.exchange(false, std::memory_order_relaxed))
+    {
+        std::lock_guard mlk(g_motion_mx);
+        motion_out.swap(g_motion_out);
     }
     if (g_direct_enabled.load(std::memory_order_relaxed))
     {
@@ -414,9 +476,9 @@ static auto pump() -> void
             }
             ++it;
         }
-        if (!g_motion_out.empty() && direct_verified_count() > 0)
+        if (!motion_out.empty() && direct_verified_count() > 0)
         {
-            for (auto& [kind, motion] : g_motion_out)
+            for (auto& [kind, motion] : motion_out)
             {
                 std::vector<uint8_t> payload(9 + kind.size() + motion.data.size());
                 memcpy(payload.data(), &motion.sequence, sizeof(motion.sequence));
@@ -426,7 +488,10 @@ static auto pump() -> void
                 for (auto& [peer_key, peer] : g_direct_peers)
                 {
                     if (peer.verified && send_direct_raw(peer.sock, peer_key, FRAME_MOTION_TEXT, payload.data(), payload.size()))
+                    {
+                        std::lock_guard mlk(g_motion_mx);
                         ++g_motion_sent;
+                    }
                 }
             }
         }
@@ -434,23 +499,31 @@ static auto pump() -> void
     const Link link = g_link.load(std::memory_order_relaxed);
     if (link == Link::None)
     {
-        g_motion_out.clear();
         return;
     }
-    for (auto& [kind, motion] : g_motion_out)
+    if (!motion_out.empty())
     {
-        std::vector<uint8_t> data(10 + kind.size() + motion.data.size());
-        data[0] = FRAME_MOTION_TEXT; memcpy(data.data() + 1, &motion.sequence, sizeof(motion.sequence));
-        data[9] = static_cast<uint8_t>(kind.size());
-        memcpy(data.data() + 10, kind.data(), kind.size());
-        memcpy(data.data() + 10 + kind.size(), motion.data.data(), motion.data.size());
-        for (auto& [peer_key, fake] : g_key_to_fake)
+        std::vector<uint64_t> peer_keys;
         {
-            queue_send(peer_key, 0, 0, data.data(), data.size());
-            ++g_motion_sent;
+            std::shared_lock map_lk(g_map_mx);
+            peer_keys.reserve(g_key_to_fake.size());
+            for (const auto& [peer_key, _] : g_key_to_fake) peer_keys.push_back(peer_key);
+        }
+        for (auto& [kind, motion] : motion_out)
+        {
+            std::vector<uint8_t> data(10 + kind.size() + motion.data.size());
+            data[0] = FRAME_MOTION_TEXT; memcpy(data.data() + 1, &motion.sequence, sizeof(motion.sequence));
+            data[9] = static_cast<uint8_t>(kind.size());
+            memcpy(data.data() + 10, kind.data(), kind.size());
+            memcpy(data.data() + 10 + kind.size(), motion.data.data(), motion.data.size());
+            for (uint64_t peer_key : peer_keys)
+            {
+                queue_send(peer_key, 0, 0, data.data(), data.size());
+                std::lock_guard mlk(g_motion_mx);
+                ++g_motion_sent;
+            }
         }
     }
-    g_motion_out.clear();
     while (!g_outbox.empty() && g_outbox.front().at <= now) link_send(g_outbox.front()), g_outbox.pop_front();
     {
         std::lock_guard in_lk(g_inbox_mx);
@@ -460,7 +533,13 @@ static auto pump() -> void
     if (now - g_last_probe >= PROBE_MS)
     {
         g_last_probe = now;
-        for (auto& [key, fake] : g_key_to_fake) send_probe(key, PROBE_PING, now), ++g_stats.probes;
+        std::vector<uint64_t> peer_keys;
+        {
+            std::shared_lock map_lk(g_map_mx);
+            peer_keys.reserve(g_key_to_fake.size());
+            for (const auto& [key, _] : g_key_to_fake) peer_keys.push_back(key);
+        }
+        for (uint64_t key : peer_keys) send_probe(key, PROBE_PING, now), ++g_stats.probes;
     }
     if (link == Link::Udp)
     {
@@ -491,17 +570,17 @@ static auto WSAAPI hook_sendto(SOCKET s, const char* buf, int len, int flags, co
     {
         uint64_t peer_key = 0;
         {
-            std::lock_guard lock(g_mx);
+            std::shared_lock map_lk(g_map_mx);
             auto it = g_fake_to_key.find(ip);
             // like UDP: an unknown or dropped destination still "sends"
-            if (it == g_fake_to_key.end()) return ++g_stats.unmapped, len;
+            if (it == g_fake_to_key.end()) { g_stat_unmapped_atomic.fetch_add(1, std::memory_order_relaxed); return len; }
             peer_key = it->second;
         }
         if (g_pump_run.load(std::memory_order_relaxed))
         {
             {
                 std::lock_guard tx_lk(g_tx_mx);
-                g_tx_pending.push_back({peer_key, local_port(s), port, {reinterpret_cast<const uint8_t*>(buf), reinterpret_cast<const uint8_t*>(buf) + size_t(len)}, 0});
+                g_tx_pending.push_back({peer_key, ip, local_port(s), port, {reinterpret_cast<const uint8_t*>(buf), reinterpret_cast<const uint8_t*>(buf) + size_t(len)}, 0});
             }
             g_tx_cv.notify_one();
         }
@@ -551,25 +630,16 @@ static auto WSAAPI hook_recvfrom(SOCKET s, char* buf, int len, int flags, sockad
         {
             int n = int(std::min<size_t>(pkt.data.size(), size_t(std::max(len, 0))));
             memcpy(buf, pkt.data.data(), n);
+            g_stat_in_atomic.fetch_add(1, std::memory_order_relaxed);
+            g_stat_in_bytes_atomic.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
             if (from && fromlen && *fromlen >= int(sizeof(sockaddr_in)))
             {
-                uint32_t fake_ip = 0;
-                {
-                    std::lock_guard lock(g_mx);
-                    fake_ip = g_key_to_fake[pkt.key];
-                    ++g_stats.in, g_stats.in_bytes += n;
-                }
                 sockaddr_in a{};
                 a.sin_family = AF_INET;
                 a.sin_port = htons(pkt.src);
-                a.sin_addr.s_addr = htonl(fake_ip);
+                a.sin_addr.s_addr = htonl(pkt.fake_ip);
                 memcpy(from, &a, sizeof(a));
                 *fromlen = sizeof(a);
-            }
-            else
-            {
-                std::lock_guard lock(g_mx);
-                ++g_stats.in, g_stats.in_bytes += n;
             }
             return n;
         }
@@ -692,19 +762,28 @@ static auto stats() -> std::string
     const Link link = g_link.load(std::memory_order_relaxed);
     const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
     const size_t direct_n = direct_on ? direct_verified_count() : 0;
+    size_t fake_n = 0;
+    {
+        std::shared_lock map_lk(g_map_mx);
+        fake_n = g_key_to_fake.size();
+    }
     const char* link_s = link == Link::Udp ? "udp"
-        : link == Link::Steam ? (direct_n > 0 && g_key_to_fake.empty() ? "direct" : "steam")
+        : link == Link::Steam ? (direct_n > 0 && fake_n == 0 ? "direct" : "steam")
         : direct_on ? "direct" : "none";
-    const size_t peer_n = g_key_to_fake.size() + direct_n;
+    const size_t peer_n = fake_n + direct_n;
     size_t inbox_sz = 0;
     {
         std::lock_guard in_lk(g_inbox_mx);
         inbox_sz = g_inbox.size();
     }
+    const uint64_t total_in = g_stats.in + g_stat_in_atomic.load(std::memory_order_relaxed);
+    const uint64_t total_in_bytes = g_stats.in_bytes + g_stat_in_bytes_atomic.load(std::memory_order_relaxed);
+    const uint64_t total_unmapped = g_stats.unmapped + g_stat_unmapped_atomic.load(std::memory_order_relaxed);
+    const uint64_t total_dropped = g_stats.dropped + g_stat_raw_dropped_atomic.load(std::memory_order_relaxed);
     char b[640];
     snprintf(b, sizeof(b), "link=%s out=%llu outBytes=%llu in=%llu inBytes=%llu dropped=%llu unmapped=%llu expired=%llu linkErrors=%llu probes=%llu pongs=%llu rtt=%llu rttAvg=%llu rttMax=%llu rttMin=%llu rttJitter=%llu peers=%zu inbox=%zu delayed=%zu lag=%u loss=%.1f",
-             link_s, g_stats.out, g_stats.out_bytes, g_stats.in, g_stats.in_bytes,
-             g_stats.dropped, g_stats.unmapped, g_stats.expired, g_stats.link_errors, g_stats.probes,
+             link_s, g_stats.out, g_stats.out_bytes, total_in, total_in_bytes,
+             total_dropped, total_unmapped, g_stats.expired, g_stats.link_errors, g_stats.probes,
              g_stats.pongs, g_stats.rtt, g_stats.rtt_avg, g_stats.rtt_max, g_stats.rtt_min, g_stats.rtt_jitter, peer_n, inbox_sz, g_outbox.size(), g_lag_ms, g_loss_pct);
     return b;
 }
@@ -732,16 +811,28 @@ static auto send_raw_unreliable_except_locked(uint64_t skip_key, uint8_t frame_t
             ++it;
         }
     }
-    if (g_link.load(std::memory_order_relaxed) != Link::None && !g_key_to_fake.empty())
+    if (g_link.load(std::memory_order_relaxed) != Link::None)
     {
-        uint8_t frame[1104];
-        frame[0] = frame_type;
-        memcpy(frame + 1, payload, size);
-        for (auto& [peer_key, fake] : g_key_to_fake)
+        std::vector<uint64_t> peer_keys;
         {
-            if (peer_key == skip_key) continue;
-            queue_send(peer_key, 0, 0, frame, size + 1);
-            any = true;
+            std::shared_lock map_lk(g_map_mx);
+            if (!g_key_to_fake.empty())
+            {
+                peer_keys.reserve(g_key_to_fake.size());
+                for (const auto& [peer_key, _] : g_key_to_fake) peer_keys.push_back(peer_key);
+            }
+        }
+        if (!peer_keys.empty())
+        {
+            uint8_t frame[1104];
+            frame[0] = frame_type;
+            memcpy(frame + 1, payload, size);
+            for (uint64_t peer_key : peer_keys)
+            {
+                if (peer_key == skip_key) continue;
+                queue_send(peer_key, 0, 0, frame, size + 1);
+                any = true;
+            }
         }
     }
     return any;
@@ -749,6 +840,27 @@ static auto send_raw_unreliable_except_locked(uint64_t skip_key, uint8_t frame_t
 
 auto transport_send_raw_unreliable_except(uint64_t skip_key, uint8_t frame_type, const uint8_t* payload, size_t size) -> bool
 {
+    if (!payload || size == 0 || size > 1100) return false;
+    if (g_link.load(std::memory_order_relaxed) == Link::None && !g_direct_enabled.load(std::memory_order_relaxed)) return false;
+    if (g_pump_run.load(std::memory_order_relaxed))
+    {
+        {
+            std::lock_guard tx_lk(g_tx_mx);
+            if (g_raw_tx_pending.size() >= RAW_TX_MAX)
+            {
+                g_raw_tx_pending.pop_front();
+                g_stat_raw_dropped_atomic.fetch_add(1, std::memory_order_relaxed);
+            }
+            RawTxFrame f{};
+            f.skip_key = skip_key;
+            f.frame_type = frame_type;
+            f.size = static_cast<uint16_t>(size);
+            memcpy(f.payload, payload, size);
+            g_raw_tx_pending.push_back(f);
+        }
+        g_tx_cv.notify_one();
+        return true;
+    }
     std::lock_guard lock(g_mx);
     return send_raw_unreliable_except_locked(skip_key, frame_type, payload, size);
 }
@@ -760,6 +872,7 @@ auto transport_send_raw_unreliable_all(uint8_t frame_type, const uint8_t* payloa
 
 auto transport_pump_now() -> void
 {
+    if (g_pump_run.load(std::memory_order_relaxed)) return; // background pump thread already drains every 1 ms
     if (g_link.load(std::memory_order_relaxed) == Link::None && !g_direct_enabled.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(g_mx);
     if (g_link.load(std::memory_order_relaxed) != Link::None || g_direct_enabled.load(std::memory_order_relaxed)) pump();
@@ -774,10 +887,9 @@ auto transport_direct_reset() -> void
 
 auto transport_rtt_info(uint64_t& rtt_ms, uint64_t& rtt_avg_ms, uint64_t& jitter_ms) -> void
 {
-    std::lock_guard lock(g_mx);
-    rtt_ms = g_stats.rtt;
-    rtt_avg_ms = g_stats.rtt_avg;
-    jitter_ms = g_stats.rtt_jitter;
+    rtt_ms = g_rtt_atomic.load(std::memory_order_relaxed);
+    rtt_avg_ms = g_rtt_avg_atomic.load(std::memory_order_relaxed);
+    jitter_ms = g_rtt_jitter_atomic.load(std::memory_order_relaxed);
 }
 
 // LAN discovery uses a separate socket. Direct IP and Steam still carry gameplay.
@@ -918,28 +1030,40 @@ auto transport_register(const Lua& lua) -> void
     // Optional datagrams on the existing tunnel link (1..N peers); no extra socket, port or PT1/PT1A change.
     lua.register_function("PTNative_TunnelMotionSend", [](const Lua& l) -> int {
         auto kind = lua_str_arg(l), data = lua_str_arg(l);
-        std::lock_guard lock(g_mx);
         const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
         const bool link_on = g_link.load(std::memory_order_relaxed) != Link::None;
-        const bool has_peers = (direct_on && direct_verified_count() > 0) || (link_on && !g_key_to_fake.empty());
+        bool has_peers = direct_on;
+        if (!has_peers && link_on)
+        {
+            std::shared_lock map_lk(g_map_mx);
+            has_peers = !g_key_to_fake.empty();
+        }
         const bool ok = (link_on || direct_on) && has_peers && data.size() <= 1050 && kind.size() <= 32 &&
             (kind.starts_with("g.motion.") || kind.starts_with("t.motion."));
         if (ok)
         {
-            if (!g_motion_out.contains(kind) && g_motion_out.size() >= 64) { l.set_bool(false); return 1; }
-            if (g_motion_out.contains(kind)) ++g_motion_replaced;
-            g_motion_out[kind] = {0, ++g_motion_sequence, std::move(data)};
+            {
+                std::lock_guard mlk(g_motion_mx);
+                if (!g_motion_out.contains(kind) && g_motion_out.size() >= 64) { l.set_bool(false); return 1; }
+                if (g_motion_out.contains(kind)) ++g_motion_replaced;
+                g_motion_out[kind] = {0, ++g_motion_sequence, std::move(data)};
+            }
+            g_motion_out_dirty.store(true, std::memory_order_relaxed);
+            g_tx_cv.notify_one();
         }
         l.set_bool(ok); return 1;
     });
     lua.register_function("PTNative_TunnelMotionPoll", [](const Lua& l) -> int {
         auto prefix = lua_str_arg(l);
-        std::lock_guard lock(g_mx);
         const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
         const bool link_on = g_link.load(std::memory_order_relaxed) != Link::None;
-        const bool has_peers = (direct_on && direct_verified_count() > 0) || (link_on && !g_key_to_fake.empty());
-        if ((!link_on && !direct_on) || !has_peers) return 0;
-        pump();
+        if (!link_on && !direct_on) return 0;
+        if (!g_pump_run.load(std::memory_order_relaxed))
+        {
+            std::lock_guard lock(g_mx);
+            pump();
+        }
+        std::lock_guard mlk(g_motion_mx);
         for (auto it = g_motion_in.begin(); it != g_motion_in.end(); ++it)
         {
             if (!it->first.starts_with(prefix)) continue;
@@ -958,8 +1082,12 @@ auto transport_register(const Lua& lua) -> void
     });
     lua.register_function("PTNative_TunnelMotionReset", [](const Lua&) -> int {
         std::lock_guard lock(g_mx);
-        g_motion_in.clear();
-        g_motion_out.clear();
+        {
+            std::lock_guard mlk(g_motion_mx);
+            g_motion_in.clear();
+            g_motion_out.clear();
+        }
+        g_motion_out_dirty.store(false, std::memory_order_relaxed);
         g_direct_peers.clear();
         return 0;
     });
@@ -1013,8 +1141,13 @@ auto transport_register(const Lua& lua) -> void
         std::lock_guard lock(g_mx);
         const Link link = g_link.load(std::memory_order_relaxed);
         const bool direct_on = g_direct_enabled.load(std::memory_order_relaxed);
+        bool fake_empty = true;
+        {
+            std::shared_lock map_lk(g_map_mx);
+            fake_empty = g_key_to_fake.empty();
+        }
         const char* s = link == Link::Udp ? "udp"
-            : link == Link::Steam ? (direct_on && direct_verified_count() > 0 && g_key_to_fake.empty() ? "direct" : "steam")
+            : link == Link::Steam ? (direct_on && direct_verified_count() > 0 && fake_empty ? "direct" : "steam")
             : direct_on ? "direct" : "none";
         l.set_string(s);
         return 1;
@@ -1025,7 +1158,7 @@ auto transport_register(const Lua& lua) -> void
         return 1;
     });
     lua.register_function("PTNative_TunnelMotionStats", [](const Lua& l) -> int {
-        std::lock_guard lock(g_mx);
+        std::lock_guard mlk(g_motion_mx);
         l.set_string("sent=" + std::to_string(g_motion_sent) + " received=" + std::to_string(g_motion_received) + " replaced=" + std::to_string(g_motion_replaced));
         return 1;
     });
@@ -1061,7 +1194,7 @@ auto transport_register(const Lua& lua) -> void
         bool ok = key && inet_pton(AF_INET, fake_s.c_str(), &fa) == 1 && (ntohl(fa.s_addr) & FAKE_MASK) == FAKE_NET;
         if (ok)
         {
-            std::lock_guard lock(g_mx);
+            std::unique_lock map_lk(g_map_mx);
             uint32_t fake = ntohl(fa.s_addr);
             if (auto old = g_fake_to_key.find(fake); old != g_fake_to_key.end()) g_key_to_fake.erase(old->second);
             g_fake_to_key[fake] = key, g_key_to_fake[key] = fake;

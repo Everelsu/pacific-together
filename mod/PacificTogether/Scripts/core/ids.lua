@@ -39,7 +39,36 @@ local PROPS = { -- key, property asset, member name, reader, float?
     { "f", "IP_Fuelable", "Fuel", function(b, it, w) local o = { {}, {}, {}, {}, {}, {} }; b:GetFuelableInfo(it, w, o[1], o[2], o[3], o[4], o[5], o[6]); return o[1].Fuel end, true },
     { "b", "IP_Battery", "Battery", function(b, it, w) local o = { {}, {}, {}, {}, {} }; b:GetBattery(it, w, o[1], o[2], o[3], o[4], o[5]); return o[3].BATTERY end, true },
     { "h", "IP_Health", "Health", function(b, it, w) local o = { {}, {}, {}, {}, {}, {}, {}, {}, {}, {} }; b:GetHealth(it, w, o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10]); return o[3].Health end, true },
+    { "k", "IP_Health", "BreakHealth", function(b, it, w) local o = { {}, {}, {}, {}, {}, {}, {}, {}, {}, {} }; b:GetHealth(it, w, o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10]); local v = o[8].BreakHealth; if v == nil then for i = 1, #o do if o[i].BreakHealth ~= nil then v = o[i].BreakHealth; break end end end; return (v and v > 0.01) and v or nil end, true },
 }
+local VD_BURN = "Burn_2_859FDB90451C36BA2BE1468D46D216D4"
+local VD_IMP  = "Impact_4_B885BEAA4EC53C0160CA52B674EFDAE2"
+local VD_RAD  = "Radiation_6_C36787CB450DBA31C89F229816150CE4"
+local HC_PATH = "/Game/Gameplay/Inventory/GenericItemProperties/Components/BP_HealthComponent.BP_HealthComponent_C"
+local hcReaderLease
+local function healthReader(it)
+    local actor = it:GetActorManifestation()
+    local cls = StaticFindObject(HC_PATH)
+    if not cls:IsValid() then pcall(LoadAsset, HC_PATH); cls = StaticFindObject(HC_PATH) end
+    if not cls:IsValid() then return nil, false end
+    if M.alive(actor) then
+        for _, w in ipairs(actor:K2_GetComponentsByClass(cls) or {}) do
+            local c = w:get()
+            if M.alive(c) and M.alive(c.Instance) and c.Instance:GetAddress() == it:GetAddress() then return c, false end
+        end
+    end
+    local common = require("common")
+    local c = hcReaderLease and common.resolve(hcReaderLease) or nil
+    if not M.alive(c) then
+        local pc = UEHelpers.GetPlayerController()
+        if not M.alive(pc) then return nil, false end
+        c = pc:AddComponentByClass(cls, false, { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } }, false)
+        if M.alive(c) then hcReaderLease = common.lease(c) else return nil, false end
+    end
+    c:SetItemInstance(it, false)
+    return c, true
+end
+RegisterLoadMapPreHook(function() hcReaderLease = nil end)
 -- tests only (a mutation without item state); players never set PT_MUTATE
 if os.getenv("PT_MUTATE") == "nolootsync2" then PROPS = {} end
 local propAssets = {} -- archetype path -> { property name -> IP_ struct asset }
@@ -99,18 +128,12 @@ local function ensureNodeHooks()
     if ok1 or ok2 then upgradeHooksDone = true end
 end
 
-local function scanPurchasedNodesForItems()
-    local now = os.clock()
-    if now - lastBpScanAt < 2.0 then return end
-    lastBpScanAt = now
-    local im = FindFirstOf("BP_InventoryManager_C")
-    local g = M.alive(im) and im.UnlockState
-    if not M.alive(g) then return end
-    local bench = FindFirstOf("BP_Garage_InventingBench_C")
-    local b = bfl()
-    local w = UEHelpers.GetWorld()
+local function scanNodesListForBlueprints(nodesList, bench, b, w, targetAddr)
+    if not nodesList then return end
+    local foundTarget = false
     pcall(function()
-        g.PurchasedNodes:ForEach(function(np)
+        nodesList:ForEach(function(np)
+            if foundTarget then return end
             local n = np:get()
             if not M.alive(n) then return end
             local full = n:GetFullName():match("^%S+ (.+)$")
@@ -122,24 +145,71 @@ local function scanPurchasedNodesForItems()
                         local it = out.Items[i]
                         if it and it.get then it = it:get() end
                         if M.alive(it) then
+                            local a = it:GetAddress()
                             if full:find("UPN_", 1, true) then
-                                upgradeNodeByInst[it:GetAddress()] = full
+                                upgradeNodeByInst[a] = full
                             else
-                                recipeNodeByInst[it:GetAddress()] = full
+                                recipeNodeByInst[a] = full
+                                if targetAddr and a == targetAddr then foundTarget = true end
                             end
                         end
                     end
                 end
             end
-            if M.alive(b) and M.alive(w) and not full:find("UPN_", 1, true) then
+            if not foundTarget and M.alive(b) and M.alive(w) and not full:find("UPN_", 1, true) then
                 local out = {}
                 if pcall(function() b["Find Blueprint Item"](b, n, w, out) end) then
                     local it = out["Found Instance"]
-                    if M.alive(it) then recipeNodeByInst[it:GetAddress()] = full end
+                    if M.alive(it) then
+                        local a = it:GetAddress()
+                        recipeNodeByInst[a] = full
+                        if targetAddr and a == targetAddr then foundTarget = true end
+                    end
                 end
             end
         end)
     end)
+    return foundTarget
+end
+
+local function scanPurchasedNodesForItems(targetAddr, includeAll)
+    local now = os.clock()
+    if not targetAddr and now - lastBpScanAt < 2.0 then return end
+    if targetAddr and now - lastBpScanAt < 0.5 then return end
+    lastBpScanAt = now
+    local im = FindFirstOf("BP_InventoryManager_C")
+    local g = M.alive(im) and im.UnlockState
+    if not M.alive(g) then return end
+    local bench = FindFirstOf("BP_Garage_InventingBench_C")
+    local b = bfl()
+    local w = UEHelpers.GetWorld()
+    if scanNodesListForBlueprints(g.PurchasedNodes, bench, b, w, targetAddr) then return end
+    if includeAll then
+        if scanNodesListForBlueprints(g.AllNodes, bench, b, w, targetAddr) then return end
+        -- Fallback for world/unpurchased blueprints if UnlockState exposes Nodes instead of AllNodes
+        pcall(function()
+            local nodes = g.Nodes
+            if nodes then scanNodesListForBlueprints(nodes, bench, b, w, targetAddr) end
+        end)
+        if targetAddr and not recipeNodeByInst[targetAddr] and M.alive(b) and M.alive(w) then
+            for _, n in ipairs(FindAllOf("GenericGraphNode") or {}) do
+                if M.alive(n) then
+                    local full = n:GetFullName():match("^%S+ (.+)$")
+                    if full and not full:find("UPN_", 1, true) and not full:find("/Engine/", 1, true) then
+                        local out = {}
+                        if pcall(function() b["Find Blueprint Item"](b, n, w, out) end) then
+                            local it = out["Found Instance"]
+                            if M.alive(it) then
+                                local a = it:GetAddress()
+                                recipeNodeByInst[a] = full
+                                if a == targetAddr then break end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
 end
 
 local function readUpgradeNode(it)
@@ -181,8 +251,40 @@ local function readRecipeNode(it)
     if not M.alive(it) then return nil end
     local addr = it:GetAddress()
     if recipeNodeByInst[addr] then return recipeNodeByInst[addr] end
-    scanPurchasedNodesForItems()
+    -- Fast direct read of IP_Blueprint.RecipeNode if accessible on this ItemInstance
+    pcall(function()
+        local arch = it.Archetype
+        local t = M.alive(arch) and assets(arch, path(arch))
+        local ipBp = t and t.IP_Blueprint
+        if M.alive(ipBp) then
+            local out = {}
+            local ok = lib():GetItemProperties(ipBp, it, out)
+            local prop = ok and (out.OutProperty or out.Property)
+            local rn = prop and (prop.RecipeNode_7_6E4FD30A4FC38E77172561A8343C1290 or prop.RecipeNode)
+            if M.alive(rn) then
+                local full = rn:GetFullName():match("^%S+ (.+)$")
+                if full and full:find("^/Game/") then recipeNodeByInst[addr] = full end
+            end
+        end
+    end)
+    if recipeNodeByInst[addr] then return recipeNodeByInst[addr] end
+    -- Fallback: native BFL_ItemPropertyUtilityFns:Find Blueprint Item across ALL recipe nodes (covers unpurchased world blueprints!)
+    scanPurchasedNodesForItems(addr, true)
     return recipeNodeByInst[addr]
+end
+
+-- A car snapshot only needs missing gauges. Avoid serializing upgrades, paints and meshes.
+function M.carGauges(it, h, f, b)
+    local t = assets(it.Archetype, path(it.Archetype))
+    local values = { h = h, f = f, b = b }
+    for _, pr in ipairs(PROPS) do
+        local key = pr[1]
+        if key ~= "d" and values[key] == nil and t[pr[2]] then
+            local ok, value = pcall(pr[4], bfl(), it, UEHelpers.GetWorld())
+            if ok and type(value) == "number" then values[key] = value end
+        end
+    end
+    return values.h, values.f, values.b
 end
 
 -- "path:d12:f7.5" for one item
@@ -194,6 +296,29 @@ local function spec(it, p)
             local ok, v = pcall(pr[4], b, it, w)
             if ok and type(v) == "number" then s = s .. ":" .. pr[1] .. string.format(pr[5] and "%.5g" or "%d", v) end
         end
+    end
+    if t.IP_Health then
+        pcall(function()
+            local hc, tmp = healthReader(it)
+            if M.alive(hc) then
+                local vb, vi, vr = 0, 0, 0
+                if PTNative_GetVisDmg then
+                    local nb, ni, nr = PTNative_GetVisDmg(hc:GetAddress())
+                    if nb ~= nil then vb, vi, vr = nb, ni or 0, nr or 0 end
+                else
+                    local o = {}
+                    hc:GetVisualDamageValues(o)
+                    local vd = o.VisDamage
+                    if vd then
+                        vb, vi, vr = tonumber(vd[VD_BURN]) or 0, tonumber(vd[VD_IMP]) or 0, tonumber(vd[VD_RAD]) or 0
+                    end
+                end
+                if vb + vi + vr > 0.001 then
+                    s = s .. string.format(":v%.3f~%.3f~%.3f", vb, vi, vr)
+                end
+                if tmp then hc:SetItemInstance(nil, false) end
+            end
+        end)
     end
     if t.IP_Tintable then s=s..require("itemtint").spec(it) end
     if t.IP_ToggleableLight then s=s..require("itemlight").spec(it) end
@@ -215,6 +340,34 @@ local function setProps(it, p, s)
         local v = tonumber(s:match(":" .. pr[1] .. "(-?[%d%.e+-]+)"))
         if v and t[pr[2]] then
             lib():SetItemProperty(t[pr[2]], it, FName(pr[3]), pr[5] and (string.unpack("<i4", string.pack("<f", v))) or math.floor(v))
+        end
+    end
+    if t.IP_Health then
+        local vbS, viS, vrS = s:match(":v([%d%.%-]+)~([%d%.%-]+)~([%d%.%-]+)")
+        if vbS then
+            pcall(function()
+                local hc, tmp = healthReader(it)
+                if M.alive(hc) then
+                    local vb, vi, vr = tonumber(vbS) or 0, tonumber(viS) or 0, tonumber(vrS) or 0
+                    if PTNative_SetVisDmg then
+                        PTNative_SetVisDmg(hc:GetAddress(), vb, vi, vr)
+                    else
+                        local tOut = {}
+                        hc:GetVisualDamageValues(tOut)
+                        if tOut.VisDamage then
+                            tOut.VisDamage[VD_BURN], tOut.VisDamage[VD_IMP], tOut.VisDamage[VD_RAD] = vb, vi, vr
+                            hc:SetVisualDamageValues(tOut.VisDamage)
+                        else
+                            hc:SetVisualDamageValues({ [VD_BURN] = vb, [VD_IMP] = vi, [VD_RAD] = vr })
+                        end
+                        if not tmp then
+                            pcall(function() hc:BuildMaterialCache() end)
+                            pcall(function() hc:UpdateDamageVisuals() end)
+                        end
+                    end
+                    if tmp then hc:SetItemInstance(nil, false) end
+                end
+            end)
         end
     end
     if t.IP_Tintable then require("itemtint").set(it,s) end
@@ -410,10 +563,10 @@ function M.layout(container, strict)
 end
 
 -- Health changes preserve slot/item objects, including the ones an open inventory is displaying.
-function M.applyLayoutState(container, body)
+function M.applyLayoutState(container, body, current)
     if named(container)or not tiles(container)or body:sub(1,1)~='@'then return false end
     local function shape(s)return(s:gsub(':[dfbh][%d%.%+%-eE]+',''))end
-    if shape(M.layout(container))~=shape(body)then return false end
+    if shape(current or M.layout(container))~=shape(body)then return false end
     local slots,jobs={},{}
     for i=0,container:GetNumSlots()-1 do
         local slot=container:GetSlot(i)
@@ -442,10 +595,11 @@ end
 -- make the container hold the other side's stacks at the same cells. When anything differs it is laid out again: the items are taken
 -- out and put back with the layout's own EmplaceSlot (instances of the same archetype are used again, their state set; new ones are
 -- created). A stack that does not fit its cell goes anywhere, as before.
-function M.applyLayout(container, body, steps)
+function M.applyLayout(container, body, steps, current)
     if named(container)then if body:sub(1,1)=="!" then applyNamed(container,body)end;return end
     if not tiles(container) then return M.apply(container, M.decode(body:sub(2)), steps) end
-    if M.layout(container) == body or M.applyLayoutState(container,body) then return end
+    current = current or M.layout(container)
+    if current == body or M.applyLayoutState(container,body,current) then return end
     local pool, keep, wanted = {}, {}, {}
     for row in body:sub(2):gmatch('[^,]+')do wanted[row]=true end
     step(steps, function()

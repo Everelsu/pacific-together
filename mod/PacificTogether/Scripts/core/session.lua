@@ -245,7 +245,7 @@ function M.cancelHosting()
 end
 function M.prepareLobby(limit, lan, steam)
     if mapOf(world()) ~= MENU or not PTNative_SetAutoListen then return false end
-    lobby.limit = math.max(2, math.min(4, math.floor(tonumber(limit) or 2)))
+    lobby.limit = 2
     lobby.lan, lobby.steam, lobby.armed = lan == true, steam == true, true
     if not PTNative_SetAutoListen(true) then lobby.armed = false; return false end
     M.setClosed(false)
@@ -437,7 +437,7 @@ local function onHello(pc, s)
     end
     local admitted = 0
     for _, peer in pairs(guests) do if common.resolve(peer.lease) then admitted = admitted + 1 end end
-    if lobby.armed and admitted >= lobby.limit - 1 then
+    if admitted >= lobby.limit - 1 then
         refuse(pc, "lobby is full.")
         return
     end

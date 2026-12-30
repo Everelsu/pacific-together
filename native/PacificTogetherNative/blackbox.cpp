@@ -5,6 +5,7 @@
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UObject.hpp>
+#include <Unreal/NameTypes.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 
 #include <atomic>
@@ -14,6 +15,8 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+
+#include "transport.hpp"
 
 using namespace RC;
 using namespace RC::Unreal;
@@ -31,16 +34,35 @@ int g_depth = 0; // may exceed STACK; deeper calls are counted, not stored
 Call g_ring[RING]{};
 std::atomic<unsigned> g_ring_next{0};
 DWORD g_game_thread = 0;
+std::atomic<int32_t> g_fn_receive_shutdown{0};
 
 auto on_pre(Hook::TCallbackIterationData<void>&, UObject* context, UFunction* function, void*) -> void
 {
+    if (pt_is_shutting_down()) return;
     if (GetCurrentThreadId() != g_game_thread) return;
+    if (function)
+    {
+        int32_t shut_idx = g_fn_receive_shutdown.load(std::memory_order_relaxed);
+        if (shut_idx == 0)
+        {
+            shut_idx = static_cast<int32_t>(FName(STR("ReceiveShutdown"), FNAME_Find).GetComparisonIndex().ToUnstableInt());
+            if (shut_idx != 0) g_fn_receive_shutdown.store(shut_idx, std::memory_order_relaxed);
+        }
+        if (shut_idx != 0 && static_cast<int32_t>(function->GetNamePrivate().GetComparisonIndex().ToUnstableInt()) == shut_idx)
+        {
+            // Engine exit started (GameInstance::ReceiveShutdown): tear down listeners, threads, and hooks cleanly NOW,
+            // BEFORE FUObjectArray::ShutdownUObjectArray() and SteamAPI_Shutdown()!
+            pt_begin_shutdown();
+            return;
+        }
+    }
     if (g_depth < STACK) g_stack[g_depth] = {context, function};
     ++g_depth;
 }
 
 auto on_post(Hook::TCallbackIterationData<void>&, UObject* context, UFunction* function, void*) -> void
 {
+    if (pt_is_shutting_down()) return;
     if (GetCurrentThreadId() != g_game_thread || g_depth == 0) return;
     --g_depth;
     g_ring[g_ring_next++ % RING] = {context, function};

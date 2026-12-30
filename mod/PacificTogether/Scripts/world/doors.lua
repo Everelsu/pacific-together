@@ -762,9 +762,11 @@ local function hookCarDoors()
             local part = self:get()
             if not live(part) then return end
             local cm = carMod()
+            if cm and cm.localDoorAction then return end
             local isHost = common.netMode() == "listen"
             local car = cm and cm.theCar and cm.theCar(isHost)
-            if not (live(car) and part:GetAttachParentActor():GetFullName() == car:GetFullName()) then return end
+            local par = live(car) and part:GetAttachParentActor() or nil
+            if not (live(par) and par:GetAddress() == car:GetAddress()) then return end
             local slot = partSlot(part)
             if not slot then return end
             if spec.hoodOnly and slot ~= "SLOT_Hood" then return end

@@ -27,6 +27,17 @@ function M.log(fmt, ...)
     if runLog then runLog:write(os.date("[%H:%M:%S] "), s, "\n"); runLog:flush() end
 end
 
+M.shuttingDown = false
+function M.isShuttingDown()
+    return M.shuttingDown or (PTNative_IsShuttingDown ~= nil and PTNative_IsShuttingDown())
+end
+function M.closeLog()
+    if runLog then
+        pcall(function() runLog:flush(); runLog:close() end)
+        runLog = nil
+    end
+end
+
 -- the crash marker names the last Lua loop or net message started: a Lua read of a freed object leaves only UE4SS frames in the
 -- dump (guest crash on the garage return, friend session 2026-11-08)
 M.crashBase = ""
@@ -114,48 +125,73 @@ FindAllOf, FindFirstOf = counted("FindAllOf", FindAllOf), counted("FindFirstOf",
 
 -- Singletons (managers, the game instance) were looked up hundreds of times a minute each (PT|perf lookup, 2026-10-22): the
 -- one found is kept while it is live, and every map load drops them all (the old world's go with it).
-local SINGLE = { DrivingGameInstance = true, BP_ResourceManager_C = true, BP_InventoryManager_C = true, BP_MainCharacterManager_C = true,
-    BP_CarManager_C = true, BP_StatusEffectManager_C = true, BP_ProgressionManager_C = true, BP_QuestManager_C = true,
-    BP_DialogueManager_C = true, MessageSystem = true, InventorySystem = true, BP_SaveGameManager_C = true, BP_MusicManager_C = true,
-    BP_ToDManager_C = true, BP_StormManager_C = true, BP_AmbienceManager_C = true, BP_Garage_LuckyJunkHeap_C = true,
+local SINGLE = { DrivingGameInstance = true, DrivingGameUserSettings = true, BP_ResourceManager_C = true, BP_InventoryManager_C = true,
+    BP_MainCharacterManager_C = true, BP_CarManager_C = true, BP_StatusEffectManager_C = true, BP_ProgressionManager_C = true,
+    BP_QuestManager_C = true, BP_DialogueManager_C = true, MessageSystem = true, InventorySystem = true, BP_SaveGameManager_C = true,
+    BP_MusicManager_C = true, BP_ToDManager_C = true, BP_StormManager_C = true, BP_AmbienceManager_C = true,
+    BP_Garage_LuckyJunkHeap_C = true, BP_Garage_InventingBench_C = true, BP_Garage_LightSwitch_C = true,
+    BP_Garage_Faxmachine_C = true, BP_Garage_RouteTuner_C = true, BP_RunPlanner_MapTable_2_C = true, BP_Garage_Stereo_01_C = true,
     BP_FeedbackManager_C = true, BP_HighlightManager_C = true, SpatialTickController = true,
-    BP_Carpart_Internal_GobblerScreen_C = true, UMG_GobblerScreen_C = true, BP_FoliageManager_C = true } -- carfeel.lua: ~500 lookups a minute on a rendered host (PT|perf 2026-11-12)
+    BP_Carpart_Internal_GobblerScreen_C = true, UMG_GobblerScreen_C = true, BP_FoliageManager_C = true }
 local singles, singleMiss = {}, {}
-local rawFirst = FindFirstOf
-function FindFirstOf(class)
-    if not SINGLE[class] then return rawFirst(class) end
-    local o = M.resolve(singles[class])
-    if o then return o end
-    local t = os.clock()
-    if singleMiss[class] and t - singleMiss[class] < 0.25 then return CreateInvalidObject() end
-    o = rawFirst(class)
-    if live(o) then
-        singles[class], singleMiss[class] = M.lease(o), nil
-    else
-        singleMiss[class] = t
-    end
-    return o
-end
+local allCache, indexed = {}, {}
 
--- Short-TTL FindAllOf cache for hot polled classes (PT|perf showed 3,000+ ms/min spent scanning GUObjectArray for
--- zero-instance hazards/boons in the garage, MusicTrack, PlayerController, characters, car, screens, and singletons).
--- Cleared on every map load; live() filters out any PendingKill objects on every cache hit.
+-- Short-TTL / O(1) objindex.cpp FindAllOf & FindFirstOf list for every hot polled class (eliminates 110+ s/hr of full
+-- GUObjectArray scans measured in real-world friend sessions). Cleared on every map load.
 local ALL_TTL = {
     MusicTrack = 30.0,
+    DrivingGameUserSettings = 10.0,
+    UMG_SaveLoad_Menu_C = 0.5,
+    LevelScriptActor = 2.0,
+    SceneCaptureComponent2D = 2.0,
+    ManagedTickComponent = 0.5,
     BP_GarageInstallation_Spawner_C = 2.0,
     BP_Garage_InventingBench_C = 2.0,
     BP_Garage_LuckyJunkHeap_C = 2.0,
     BP_GarageTransferTube_C = 2.0,
+    BP_Garage_RouteTuner_C = 2.0,
+    BP_RunPlanner_MapTable_2_C = 2.0,
+    BP_Garage_LightSwitch_C = 2.0,
+    BP_Garage_Faxmachine_C = 2.0,
+    BP_Garage_PartIncubator_01_C = 2.0,
+    BP_Garage_Cosmetic_FramedMount_C = 2.0,
+    BP_Garage_Stereo_01_C = 2.0,
+    BP_BackDoorButton_01_C = 2.0,
+    BP_Attach_GoldenGobbler_C = 1.0,
     BP_Carpart_Internal_GobblerScreen_C = 1.0,
+    BP_CarPart_Internal_Radio_C = 1.0,
+    BP_RadioComponent_C = 1.0,
     BP_CarPart_Cosmetic_Bobble_Base_C = 1.0,
     BP_CarPart_Cosmetic_Antenna_Base_C = 1.0,
     BP_Boon_Healer_C = 1.0,
     BP_Boon_Charging_C = 1.0,
     BP_Boon_Frame_Shelter_Health_C = 1.0,
+    BP_Boon_Frame_Shelter_T2_C = 1.0,
+    BP_Boon_Frame_Shelter_Battery_C = 1.0,
     BP_ZoneStorm_Base_C = 1.0,
+    BP_VolCascade_Radiation_C = 0.5,
+    BP_WorldManifestation_Anchor_C = 0.5,
+    BP_Carpart_Internal_Gobbler_C = 1.0,
+    BP_WorldManifestation_Blueprint_C = 0.5,
+    BP_Anomaly_StatusEffect_C = 1.0,
+    BP_ScriptKit_GobblerMap_GenericObjective_C = 2.0,
     BP_Resource_Narrative_Q01_RadioBitsGrabbable_C = 1.0,
     BP_LevelTransition_ExitPortal_C = 0.5,
     BP_PlayerCarNew_C = 0.25,
+    BP_PlayerCar_Intro_C = 0.25,
+    BP_HandManifestation_Anchor_C = 0.25,
+    BP_AnchorPull_IASpawn_Base_C = 0.5,
+    AP_Tether_Basic_C = 0.5,
+    BP_InventoryContainerComponent_C = 0.5,
+    BP_Lootable_Base_C = 0.5,
+    BP_Lootable_Tombstone_C = 1.0,
+    BP_ZoneTrader_C = 1.0,
+    BP_Door_Single_C = 1.0,
+    BP_Door_Double_C = 1.0,
+    BP_Door_Sliding_Single_C = 1.0,
+    BP_Prop_FacilityDoor_C = 1.0,
+    BP_ExternalDoorLock_HandDryer_C = 1.0,
+    BP_ExternalDoorLock_Keypad_C = 1.0,
     PlayerController = 0.15,
     PDP_MainCharacter_C = 0.15,
     BaseCharacter = 0.15,
@@ -179,30 +215,74 @@ local ALL_TTL = {
     BP_LevelTransition_EnterExit_C = 1.0,
     BP_CarTeleportDestination_C = 0.25,
     BP_CarTeleportOrigin_C = 0.25,
+    BP_BuildingFrame_Closed_Stabilizer_C = 1.0,
 }
-local allCache, indexed = {}, {}
+
+local function indexedAll(class)
+    if PTNative_IndexGet and PTNative_IndexTrack and os.getenv("PT_MUTATE") ~= "noobjindex" then
+        if not indexed[class] then
+            if PTNative_IndexTrack(class) then indexed[class] = true end
+        end
+        if indexed[class] then return true, PTNative_IndexGet(class) end
+    end
+    return false, nil
+end
+
+local rawFirst = FindFirstOf
+function FindFirstOf(class)
+    if SINGLE[class] then
+        local o = M.resolve(singles[class])
+        if o then return o end
+        local t = os.clock()
+        if singleMiss[class] and t - singleMiss[class] < 0.25 then return CreateInvalidObject() end
+        local okIdx, list = indexedAll(class)
+        if okIdx then
+            if list then
+                for i = 1, #list do
+                    if live(list[i]) then singles[class], singleMiss[class] = M.lease(list[i]), nil; return list[i] end
+                end
+            end
+            singleMiss[class] = t
+            return CreateInvalidObject()
+        end
+        o = rawFirst(class)
+        if live(o) then
+            singles[class], singleMiss[class] = M.lease(o), nil
+        else
+            singleMiss[class] = t
+        end
+        return o
+    end
+    if ALL_TTL[class] then
+        local okIdx, list = indexedAll(class)
+        if okIdx then
+            if list then
+                for i = 1, #list do
+                    if live(list[i]) then return list[i] end
+                end
+            end
+            return CreateInvalidObject()
+        end
+    end
+    return rawFirst(class)
+end
+
 local rawAll = FindAllOf
 function FindAllOf(class, ...)
     local ttl = select("#", ...) == 0 and (ALL_TTL[class] or (SINGLE[class] and 0.5))
     if not ttl then return rawAll(class, ...) end
     -- Prefer the native O(1) FUObjectArray create/delete listener index (objindex.cpp) when available:
     -- zero full GUObjectArray scans and zero TTL staleness!
-    if PTNative_IndexGet and PTNative_IndexTrack and os.getenv("PT_MUTATE") ~= "noobjindex" then
-        if not indexed[class] then
-            if PTNative_IndexTrack(class) then indexed[class] = true end
-        end
-        if indexed[class] then
-            return PTNative_IndexGet(class)
-        end
-    end
+    local okIdx, list = indexedAll(class)
+    if okIdx then return list end
     local t = os.clock()
     local e = allCache[class]
     if e and t - e.at < ttl then
-        local list = e.list
-        if #list == 0 then return nil end
+        local cached = e.list
+        if #cached == 0 then return nil end
         local out = {}
-        for i = 1, #list do
-            local o = list[i]
+        for i = 1, #cached do
+            local o = cached[i]
             if live(o) then out[#out + 1] = o end
         end
         return #out > 0 and out or nil
@@ -218,7 +298,7 @@ end
 local keys, keyDown = {}, {}
 function M.onKey(name, fn) keys[#keys + 1] = { name, fn } end
 LoopInGameThreadWithDelay(30, function()
-    if #keys == 0 then return end
+    if M.isShuttingDown() or #keys == 0 then return end
     local pc = UEHelpers.GetPlayerController()
     if not (pc and pc:IsValid()) then return end
     -- read each key once, edge per key: a second handler of the same key never saw the edge (car.lua's E after cutscene.lua's,
@@ -258,6 +338,7 @@ RegisterLoadMapPreHook(function() worldGeneration = worldGeneration + 1 end)
 function M.defer(ms, fn)
     local generation = worldGeneration
     return ExecuteInGameThreadWithDelay(ms, function()
+        if M.isShuttingDown() then return end
         if generation == worldGeneration or os.getenv("PT_MUTATE") == "nostaleactions" then fn() end
     end)
 end

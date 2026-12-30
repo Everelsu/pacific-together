@@ -66,7 +66,7 @@ end
 local function buildLayout(mode, map)
     local rows = {}
     for k, v in pairs(map) do
-        if v and v ~= "" then rows[#rows + 1] = k .. "=" .. v end
+        if v and (v ~= "" or mode == "!") then rows[#rows + 1] = k .. "=" .. v end
     end
     table.sort(rows)
     return mode .. table.concat(rows, ",")
@@ -132,7 +132,7 @@ local function parseOps(deltaStr, mode)
         local sign = token:sub(1, 1)
         if sign == "+" then
             local k, v = token:sub(2):match("^([^=]+)=(.*)$")
-            if k and (not mode or (validSlotKey(mode, k) and validSlotEntry(v))) then
+            if k and (not mode or (validSlotKey(mode, k) and ((mode == "!" and v == "") or validSlotEntry(v)))) then
                 ops[#ops + 1] = { sign = "+", k = k, v = v }
             end
         elseif sign == "-" then
@@ -219,10 +219,10 @@ local byAddr = {}
 local dirtyCids = {}
 local applying = false
 local chunkBuf = {}
-local hooked = {}
+local hooked, earlyTrunk = {}, {}
 local mapLoadedAt = os.clock()
 local nextDiscoverAt = 0
-local lastMenuScanAt = 0
+local lastMenuScanAt, nextMenuDiscovery = 0, 0
 
 local SKIP_OWNER = {
     PDP_MainCharacter_C = true,
@@ -254,15 +254,35 @@ local function registerEntry(cid, getter, lootKind)
     return e
 end
 
+local function evictStaleUniversal(addr, keepCid)
+    local prev = byAddr[addr]
+    if prev and prev ~= keepCid and prev:sub(1, 2) == "U:" then
+        entries[prev] = nil
+        dirtyCids[prev] = nil
+        byAddr[addr] = nil
+    end
+end
+
+local function bindContainer(e, c)
+    local addr = c:GetAddress()
+    if e.addr and e.addr ~= addr and byAddr[e.addr] == e.id then byAddr[e.addr] = nil end
+    if e.lootKind then evictStaleUniversal(addr, e.id) end
+    e.addr, byAddr[addr] = addr, e.id
+end
+
 local function syncEntryFromLive(e)
     local c = e.get()
     if not (alive(c) and ids.settled(c)) then return nil end
-    local addr = c:GetAddress()
-    if e.addr and e.addr ~= addr and byAddr[e.addr] == e.id then byAddr[e.addr] = nil end
-    e.addr = addr
-    byAddr[addr] = e.id
+    if e.addr and e.addr ~= c:GetAddress() and e.lootKind and safety.guest() then
+        -- A freshly created empty trunk is not a request to discard the host's cargo.
+        bindContainer(e, c)
+        e.needsSnap, dirtyCids[e.id] = true, true
+        return nil
+    end
+    bindContainer(e, c)
     local ok, lay = pcall(ids.layout, c, true)
     if not (ok and lay) then return nil end
+    if e.map and lay == e.layout then return c, lay, e.mode, e.map end
     local mode, map = parseLayout(lay)
     if not mode then return nil end
     return c, lay, mode, map
@@ -278,22 +298,61 @@ function M.setApplying(flag)
     applying = flag and true or false
 end
 
-function M.setContainerBusy(cid, busy)
+function M.isApplying()
+    return applying
+end
+
+function M.setContainerBusy(cid, busy, getter, kind)
     local e = entries[cid]
+    if busy and getter then e = registerEntry(cid, getter, kind) end
     if e then e.busy = busy and true or false end
 end
 
-function M.onLootApplied(cid, body, getter, lootKind)
+function M.onLootApplied(cid, body, getter, lootKind, c)
     if type(body) ~= "string" then return end
     local e = entries[cid]
-    if not e and getter then e = registerEntry(cid, getter, lootKind or "I") end
+    if getter then e = registerEntry(cid, getter, lootKind or "I") end
+    if e and alive(c) then bindContainer(e, c) end
     if not e then return end
     local mode, map = parseLayout(body)
-    if not mode then return end
+    if not mode then e.busy = false; return end
     e.mode, e.map, e.layout = mode, map, buildLayout(mode, map)
     e.synced = true
     e.busy = false
-    dirtyCids[cid] = nil
+    if earlyTrunk[cid] then e.needsSnap, earlyTrunk[cid] = true, nil end
+    dirtyCids[cid] = e.needsSnap or nil
+end
+
+-- Slot notifications also fire when native recipes bypass ItemContainer:RemoveItem.
+-- Never enumerate world actors from inside an inventory mutation.
+function M.markSlotChange(addr)
+    local cid = byAddr[addr]
+    if cid and not applying then dirtyCids[cid] = true end
+end
+
+local function trunk(cid)
+    return cid == "I:Inventory_Trunk" or cid == "I:Inventory_LargeTrunk"
+end
+
+function M.observeContainer(cid, c, count)
+    local e = entries[cid]
+    if not e or e.busy or applying or not ids.settled(c) then return end
+    if e.addr ~= c:GetAddress() then
+        bindContainer(e, c)
+        if safety.guest() then e.needsSnap = true end
+        dirtyCids[cid] = true
+    elseif trunk(cid) and count and ids.numItems(c) ~= count then
+        dirtyCids[cid] = true
+    end
+end
+
+-- Force a fresh read of both trunk grids after crafting. Let the native recipe
+-- decide which container paid, including partial stacks and failed purchases.
+function M.afterRecipe()
+    if applying then return end
+    for _, cid in ipairs({ "I:Inventory_Trunk", "I:Inventory_LargeTrunk" }) do
+        if entries[cid] then dirtyCids[cid] = true end
+    end
 end
 
 local function isCarAttachedOrManaged(owner, ocls)
@@ -306,15 +365,6 @@ local function isCarAttachedOrManaged(owner, ocls)
         if pcls == "BP_PlayerCarNew_C" or pcls:find("Lootable", 1, true) then return true end
     end
     return false
-end
-
-local function evictStaleUniversal(addr, keepCid)
-    local prev = byAddr[addr]
-    if prev and prev ~= keepCid and prev:sub(1, 2) == "U:" then
-        entries[prev] = nil
-        dirtyCids[prev] = nil
-        byAddr[addr] = nil
-    end
 end
 
 -- Discover ALL loot.lua containers (BOTH I: and L:!) AND any universal static U: containers in the world
@@ -533,23 +583,27 @@ end
 -- Apply layout LIVE to UItemContainer (even while BOTH players have the container open!).
 -- For @ (tile) and ! (named) layouts, ids.applyLayout removes ONLY changed slots per-item via RemoveItem()
 -- (firing clean UE4 UI notifications without Empty()), so live updates appear immediately on both screens!
-local function applyMerged(e, c, mode, map, rev)
+local function applyMerged(e, c, mode, map, rev, current)
     local lay = buildLayout(mode, map)
     applying = true
-    pcall(ids.applyLayout, c, lay)
+    local ok, err = pcall(ids.applyLayout, c, lay, nil, current)
     applying = false
+    if not ok then log("PT|error storage apply %s %s", e.id, tostring(err)) end
 
     -- Read back REAL physical layout from UItemContainer (catches 2x2/3x2 tile shifts or full-container overflow!)
     local okR, actualLay = pcall(ids.layout, c, true)
-    local actualMode, actualMap = mode, copyMap(map)
-    if okR and actualLay then
-        local pm, pmap = parseLayout(actualLay)
-        if pm then actualMode, actualMap, lay = pm, pmap, actualLay end
+    local actualMode, actualMap = parseLayout(okR and actualLay)
+    if not actualMode then
+        dirtyCids[e.id] = true
+        if safety.guest() then e.needsSnap = true end
+        log("PT|storage readback unavailable %s", e.id)
+        return false
     end
-
+    lay = actualLay
     e.mode, e.map, e.layout, e.rev = actualMode, actualMap, lay, rev
     e.synced = true
-    dirtyCids[e.id] = nil
+    if not ok and safety.guest() then e.needsSnap = true end
+    dirtyCids[e.id] = e.needsSnap or nil
     if e.lootKind then
         local loot = package.loaded.loot
         if loot and loot.syncFromStorage then
@@ -578,10 +632,14 @@ local function acceptSnap(rev, cid, lay)
     if not e then discoverAll(); e = entries[cid] end
     if not e or rev < e.rev then return end
     local c = e.get()
-    if not (alive(c) and ids.settled(c)) then return end
+    if e.busy or not (alive(c) and ids.settled(c)) then
+        e.needsSnap, dirtyCids[cid] = true, true
+        return
+    end
+    bindContainer(e, c)
     local mode, map = parseLayout(lay)
     if not mode then return end
-    e.inFlight = {}
+    e.inFlight, e.needsSnap, e.askAt = {}, nil, nil
     applyMerged(e, c, mode, map, rev)
 end
 
@@ -595,6 +653,8 @@ net.on("g.stor.chunk", function(_, data)
     if not rStr then return end
     local rev, i, n = tonumber(rStr), tonumber(iStr), tonumber(nStr)
     local b = chunkBuf[cid]
+    if not safety.guest() or n < 1 or n > 1024 or i < 1 or i > n then return end
+    if b and (rev < b.rev or (rev == b.rev and (mode ~= b.mode or n ~= b.n))) then return end
     if not b or b.rev ~= rev then b = { rev = rev, mode = mode, n = n, parts = {}, got = 0 }; chunkBuf[cid] = b end
     if not b.parts[i] then b.parts[i] = body; b.got = b.got + 1 end
     if b.got >= b.n then
@@ -659,16 +719,27 @@ local function handleGuestDelta(data, isFix)
     local rev = tonumber(rStr)
     local e = entries[cid]
     if not e then discoverAll(); e = entries[cid] end
-    if not e then return end
+    if not e then
+        if trunk(cid) then earlyTrunk[cid] = true end
+        return
+    end
     if isFix then
         if rev < e.rev then return end
     else
         if rev <= e.rev then return end
     end
+    if e.busy then
+        e.needsSnap, dirtyCids[cid] = true, true
+        return
+    end
     local c, curLay, curMode, curMap = syncEntryFromLive(e)
-    if not c then return end
+    if not c then
+        e.needsSnap = true
+        dirtyCids[cid] = true
+        return
+    end
     if curMode ~= mode then
-        net.toHost("g.stor.ask", cid)
+        e.needsSnap, dirtyCids[cid] = true, true
         return
     end
     local ops = parseOps(delta, mode)
@@ -677,7 +748,7 @@ local function handleGuestDelta(data, isFix)
     for _, op in ipairs(ops) do
         if op.sign == "+" then targetMap[op.k] = op.v else targetMap[op.k] = nil end
     end
-    applyMerged(e, c, mode, targetMap, rev)
+    applyMerged(e, c, mode, targetMap, rev, curLay)
 end
 
 net.on("g.stor.op", function(_, data) handleGuestDelta(data, false) end)
@@ -693,15 +764,16 @@ net.on("g.stor.grid", function(_, data)
     local e = entries[cid]
     if not e then discoverAll(); e = entries[cid] end
     if not e or rev < e.rev then return end
+    if e.busy then e.needsSnap, dirtyCids[cid] = true, true; return end
     local c, curLay, curMode, curMap = syncEntryFromLive(e)
-    if not c or curMode ~= mode then return end
+    if not c or curMode ~= mode then e.needsSnap, dirtyCids[cid] = true, true; return end
     local ops = parseOps(delta, mode)
     for _, op in ipairs(ops) do e.inFlight[op.k] = nil end
     local targetMap = copyMap(curMap)
     for _, op in ipairs(ops) do
         if op.sign == "+" then targetMap[op.k] = op.v else targetMap[op.k] = nil end
     end
-    applyMerged(e, c, mode, targetMap, rev)
+    applyMerged(e, c, mode, targetMap, rev, curLay)
 end)
 
 -- Lightweight revision ACK for the requesting guest: clears ONLY acknowledged inFlight records (seq <= ackSeq)
@@ -744,10 +816,23 @@ net.on("g.stor.ask", function(pc, cid)
     if not safety.active() or common.netMode() ~= "listen" then return end
     local e = entries[cid]
     if not e then discoverAll(); e = entries[cid] end
-    if not e then return end
+    if not e or e.busy then return end
     local c, lay, mode, map = syncEntryFromLive(e)
     if c then
+        -- A recovery request can race the host's next dirty flush. Keep the
+        -- revision barrier so a stale guest edit cannot put spent items back.
+        if e.map and e.layout ~= lay then
+            local changes = diffSlots(e.map, map)
+            if #changes > 0 then
+                e.rev = e.rev + 1
+                for _, op in ipairs(parseOps(table.concat(changes, ";"), mode)) do
+                    e.slotRev[op.k] = { rev = e.rev, by = "host" }
+                end
+            end
+        end
         e.layout, e.mode, e.map = lay, mode, map
+        local loot = package.loaded.loot
+        if e.lootKind and loot and loot.syncFromStorage then loot.syncFromStorage(cid, lay, ids.numItems(c)) end
         sendSnap(pc, e)
     end
 end)
@@ -837,11 +922,16 @@ net.on("g.stor.req", function(pc, data)
         for _, op in ipairs(parseOps(table.concat(appliedOps, ";"), curMode)) do
             e.slotRev[op.k] = { rev = e.rev, by = senderKey }
         end
-        local appliedNow, actualLay, actualMap = applyMerged(e, c, curMode, wantedMap, e.rev)
+        local appliedNow, _, actualMap = applyMerged(e, c, curMode, wantedMap, e.rev, curLay)
+        if not appliedNow then
+            -- Do not acknowledge an unverified mutation. Send the actual grid once readable.
+            e.resync = common.lease(pc)
+            return
+        end
 
         -- Step 3: Post-apply physical 2x2 / 3x2 tile-grid verification!
         -- If UE4 shifted a tile or dropped an item because container was physically full, reconcile immediately!
-        local physDiff = (appliedNow and actualMap) and diffSlots(wantedMap, actualMap) or {}
+        local physDiff = diffSlots(wantedMap, actualMap)
         if #physDiff > 0 then
             -- Check if any newly added item from Guest physically failed to fit (overflow!)
             local wantedTotals = mapSpecs(wantedMap)
@@ -881,10 +971,6 @@ end)
 local function markAddrDirty(c)
     if applying or not alive(c) then return end
     local cid = byAddr[c:GetAddress()]
-    if not cid then
-        pcall(discoverAll)
-        cid = byAddr[c:GetAddress()]
-    end
     if cid and M.owns(cid) then
         dirtyCids[cid] = true
     else
@@ -902,8 +988,7 @@ local function ensureHooks()
         "/Script/PenDriverInventory.NamedItemContainer:RemoveItem",
     }) do
         if not hooked[path] and StaticFindObject(path):IsValid() then
-            hooked[path] = true
-            pcall(RegisterHook, path, function(self)
+            hooked[path] = pcall(RegisterHook, path, function(self)
                 if safety.active() and not applying then markAddrDirty(self:get()) end
             end)
         end
@@ -915,8 +1000,7 @@ local function ensureHooks()
         "/Script/PenDriverInventory.ItemSlot:RemoveAllItems",
     }) do
         if not hooked[path] and StaticFindObject(path):IsValid() then
-            hooked[path] = true
-            pcall(RegisterHook, path, function(self)
+            hooked[path] = pcall(RegisterHook, path, function(self)
                 if not (safety.active() and not applying) then return end
                 pcall(function()
                     local s = self:get()
@@ -932,8 +1016,7 @@ local function ensureHooks()
     for _, fn in ipairs({ "OnItemDismounted", "OnItemMounted" }) do
         local mpath = "/Game/Gameplay/Inventory/Items/Garage/Cosmetic/BP_Garage_Cosmetic_FramedMount.BP_Garage_Cosmetic_FramedMount_C:" .. fn
         if not hooked[mpath] and StaticFindObject(mpath):IsValid() then
-            hooked[mpath] = true
-            pcall(RegisterHook, mpath, function(self)
+            hooked[mpath] = pcall(RegisterHook, mpath, function(self)
                 if not (safety.active() and not applying) then return end
                 local m = self:get()
                 local lease = alive(m) and common.lease(m) or nil
@@ -953,12 +1036,16 @@ local function ensureHooks()
     end
     local closePath = "/Game/Systems/Managers/BP_InventoryManager.BP_InventoryManager_C:RequestPlayerMenuClose"
     if not hooked[closePath] and StaticFindObject(closePath):IsValid() then
-        hooked[closePath] = true
-        pcall(RegisterHook, closePath, function()
+        hooked[closePath] = pcall(RegisterHook, closePath, function()
             if not safety.active() then return end
+            local loot = package.loaded.loot
+            local addr = loot and loot.openMenuAddr and loot.openMenuAddr()
+            local cid = addr and byAddr[addr]
+            if not cid then return end
             common.defer(30, function()
                 if not safety.active() then return end
-                for cid in pairs(entries) do dirtyCids[cid] = true end
+                -- Slot hooks cover transfers. Recheck only the container that was open.
+                if cid and entries[cid] then dirtyCids[cid] = true end
             end)
         end)
     end
@@ -967,27 +1054,28 @@ end
 -- Fast 50 ms event-driven delta pump (zero idle work when no containers are dirty and no menu is open!)
 LoopInGameThreadWithDelay(50, function()
     if not safety.active() or applying then return end
+    local loot = package.loaded.loot
+    local openAddr = loot and loot.openMenuAddr and loot.openMenuAddr()
+    if not openAddr and not next(dirtyCids) then return end
     local mode = common.netMode()
     if mode ~= "listen" and mode ~= "client" then dirtyCids = {}; return end
     if mode == "listen" and #net.guests() == 0 then dirtyCids = {}; return end
-    local loot = package.loaded.loot
     if mode == "client" and (net.lifecycle() ~= "active" or (loot and loot.isBaselineReady and not loot.isBaselineReady())) then return end
 
     -- Catch intra-container tile moves/rotations/takes while a container menu is open (every 100 ms, 1 container = ~0.2 ms!)
     local now = os.clock()
     if now - lastMenuScanAt >= 0.10 then
         lastMenuScanAt = now
-        local openAddr = loot and loot.openMenuAddr and loot.openMenuAddr() or nil
         if openAddr then
             local cid = byAddr[openAddr]
-            if not cid then discoverAll(); cid = byAddr[openAddr] end
+            if not cid and now >= nextMenuDiscovery then
+                nextMenuDiscovery = now + 2
+                discoverAll()
+                cid = byAddr[openAddr]
+            end
             if cid then
                 local e = entries[cid]
-                if e and not e.synced and mode == "client" then
-                    net.toHost("g.stor.ask", cid)
-                else
-                    dirtyCids[cid] = true
-                end
+                if e and now >= (e.pollAt or 0) then dirtyCids[cid] = true end
             end
         end
     end
@@ -995,14 +1083,28 @@ LoopInGameThreadWithDelay(50, function()
     if not next(dirtyCids) then return end
     local batch = dirtyCids
     dirtyCids = {}
+    local deadline = os.clock() + 0.003
     for cid in pairs(batch) do
         local e = entries[cid]
-        if e and not e.busy then
-            if mode == "client" and not e.synced then
-                net.toHost("g.stor.ask", cid)
+        if e and (e.busy or os.clock() >= deadline) then
+            dirtyCids[cid] = true
+        elseif e then
+            if mode == "client" and (not e.synced or e.needsSnap) then
+                if now >= (e.askAt or 0) then
+                    e.askAt = now + 1
+                    net.toHost("g.stor.ask", cid)
+                end
+                dirtyCids[cid] = true
             else
+                local start = os.clock()
                 local c, lay, lmode, map = syncEntryFromLive(e)
-                if c then
+                -- Slow lockers poll less often. Actual slot events bypass this timer.
+                e.pollAt = os.clock() + math.min(2, math.max(0.1, (os.clock() - start) * 25))
+                if not c then
+                    e.retry = (e.retry or 0) + 1
+                    if e.retry < 6 or e.needsSnap then dirtyCids[cid] = true end
+                else
+                    e.retry = nil
                     if not e.map then
                         e.mode, e.map, e.layout = lmode, copyMap(map), lay
                     elseif lay ~= e.layout then
@@ -1052,18 +1154,25 @@ LoopInGameThreadWithDelay(50, function()
                             end
                         end
                     end
+                    if e.resync and mode == "listen" then
+                        local peer = common.resolve(e.resync)
+                        e.resync = nil
+                        if peer then sendSnap(peer, e) end
+                    end
                 end
             end
         end
     end
 end)
 
--- Lightweight background discovery (spread over ticks, < 2 ms per run!) & late-join sync for U: containers
+-- Discover shared storage periodically. Remember which live containers each guest received.
 local syncedUniversalTo = {}
 LoopInGameThreadWithDelay(2000, function()
     if not safety.active() then return end
     local mode = common.netMode()
     if mode ~= "listen" and mode ~= "client" then return end
+    local guests = mode == "listen" and net.guests()
+    if guests and #guests == 0 then syncedUniversalTo = {}; return end
     pcall(ensureHooks)
     local now = os.clock()
     if now >= nextDiscoverAt then
@@ -1071,24 +1180,32 @@ LoopInGameThreadWithDelay(2000, function()
         pcall(discoverAll)
     end
     if mode == "listen" then
-        local guests = net.guests()
-        if #guests == 0 then syncedUniversalTo = {}; return end
-        -- Seed at most 4 uninitialized containers per 2 s tick so the loop NEVER causes a 50+ ms hitch!
         local seeded = 0
-        for cid, e in pairs(entries) do
-            if not e.map and not e.busy then
+        for _, e in pairs(entries) do
+            if not e.map and not e.busy and now >= (e.seedAt or 0) then
                 local c, lay, lmode, map = syncEntryFromLive(e)
-                if c then e.mode, e.map, e.layout = lmode, copyMap(map), lay end
+                if c then e.mode, e.map, e.layout = lmode, map, lay
+                else e.seedAt = now + 10 end
                 seeded = seeded + 1
                 if seeded >= 4 then break end
             end
         end
         for _, g in ipairs(guests) do
             local ga = g:GetAddress()
-            if not syncedUniversalTo[ga] and net.lifecycle(g) == "active" then
-                syncedUniversalTo[ga] = true
+            if net.lifecycle(g) == "active" then
+                local sent = syncedUniversalTo[ga]
+                if not sent or not common.resolve(sent.peer) then
+                    sent = { peer = common.lease(g), boxes = {} }
+                    syncedUniversalTo[ga] = sent
+                end
+                local count = 0
                 for cid, e in pairs(entries) do
-                    if not e.lootKind and e.layout then sendSnap(g, e) end
+                    if not e.lootKind and e.layout and not e.busy and sent.boxes[cid] ~= e.addr then
+                        sendSnap(g, e)
+                        sent.boxes[cid] = e.addr
+                        count = count + 1
+                        if count >= 4 then break end
+                    end
                 end
             end
         end
@@ -1097,7 +1214,8 @@ end)
 
 RegisterLoadMapPreHook(function()
     entries, byAddr, dirtyCids, chunkBuf, syncedUniversalTo = {}, {}, {}, {}, {}
-    mapLoadedAt, nextDiscoverAt = os.clock(), 0
+    earlyTrunk = {}
+    mapLoadedAt, nextDiscoverAt, nextMenuDiscovery, applying = os.clock(), 0, 0, false
 end)
 
 -- Test harness hooks (zero runtime overhead in normal play)

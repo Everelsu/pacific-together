@@ -132,7 +132,7 @@ local function unstick()
         if not valid(me) then return T("rescue.msg_no_char") end
         pcall(function() pc:ResetIgnoreInputFlags() end)
         if not parent(me) then pcall(function() pc:SetViewTargetWithBlend(me, 0, 0, 0, false) end) end
-        pcall(function() me:EnableInput(pc) end)
+        if valid(pc) and pc:IsLocalController() then pcall(function() me:EnableInput(pc) end) end
         pcall(function() StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameOnly(pc) end)
     end
     log("PT|rescue unstick")
@@ -181,7 +181,7 @@ local function advanceWoken()
         if valid(s.Objective) and woken[path(s.Objective)] and valid(ms) and valid(ms.Data) and ms:IsCompleted() then
             woken[path(s.Objective)] = nil -- once: the game's own director may still move it on later
             local was = path(ms.Data)
-            q:AdvanceObjective(s.Objective, nil)
+            q:AdvanceObjective(s.Objective, {})
             log("PT|rescue host moves %s on from the woken %s", path(s.Objective), was)
             return -- the array changed
         end

@@ -185,18 +185,50 @@ end)
 -- 2. BP_Lootable_Base OPEN / EMPTY VISUALS & INITIAL SNAPSHOT
 -- ====================================================================================================================
 
-local function applyLootableOpen(a, isEmpty, silent)
+local function isExternalApplying()
+    local loot = package.loaded.loot
+    if loot and loot.isApplying and loot.isApplying() then return true end
+    local stor = package.loaded.storage
+    if stor and stor.isApplying and stor.isApplying() then return true end
+    return false
+end
+
+local function restoreLootableClosed(a)
+    if not live(a) then return end
+    a.DataBlock_WasOpened = false
+    if live(a.BaseMesh) then
+        a.BaseMesh:SetVisibility(true, false)
+        a.BaseMesh:SetCollisionEnabled(3)
+    end
+    if live(a.OpenMesh) then
+        a.OpenMesh:SetVisibility(false, false)
+        a.OpenMesh:SetCollisionEnabled(0)
+    end
+    if live(a.BaseMesh) then
+        pcall(function() a:SetupVisibilityOverlay(a.BaseMesh) end)
+    end
+end
+
+local function applyLootableState(a, isOpened, isEmpty, silent)
     if not live(a) then return end
     applying = true
     pcall(function()
-        if not a.DataBlock_WasOpened then
-            a:SwitchToOpenedVisuals()
-            a:UpdateInteractionOpened()
-            if not silent then pcall(function() a:VFX_dustBurst() end) end
+        if isOpened then
+            if not a.DataBlock_WasOpened then
+                a:SwitchToOpenedVisuals()
+                a:UpdateInteractionOpened()
+                if not silent then pcall(function() a:VFX_dustBurst() end) end
+            end
+        elseif a.DataBlock_WasOpened then
+            restoreLootableClosed(a)
         end
-        if isEmpty and not a.Empty then
-            a.Empty = true
-            a:UpdateVisualsForEmpty()
+        if isEmpty ~= (a.Empty and true or false) then
+            a.Empty = isEmpty
+            if isEmpty then
+                a:UpdateVisualsForEmpty()
+            elseif live(a.VisibilityOverlay) then
+                a.VisibilityOverlay:SetVisibility(true, false)
+            end
         end
     end)
     applying = false
@@ -204,8 +236,14 @@ end
 
 net.on("g.cont.open", function(pc, data)
     if not safety.active() then return end
-    local empStr, silStr, key = data:match("^([01])|([01])|(.+)$")
+    local opStr, empStr, silStr, key = data:match("^([01])|([01])|([01])|(.+)$")
+    if not key then
+        -- Legacy 3-field fallback (empty|silent|key)
+        empStr, silStr, key = data:match("^([01])|([01])|(.+)$")
+        opStr = "1"
+    end
     if not key then return end
+    local isOpened, isEmpty, isSilent = opStr == "1", empStr == "1", silStr == "1"
     local a = findActorByKey(key, "BP_Lootable_Base_C")
     if common.netMode()=="listen" then
         if not live(a) then return end
@@ -216,7 +254,7 @@ net.on("g.cont.open", function(pc, data)
             if (tonumber(o.Strength) or 1)>0 then return end
         end
     end
-    if a then applyLootableOpen(a, empStr == "1", silStr == "1") end
+    if a then applyLootableState(a, isOpened, isEmpty, isSilent) end
     if common.netMode() == "listen" then
         for _, g in ipairs(net.guests()) do
             if not pc or g:GetAddress() ~= pc:GetAddress() then pcall(net.toGuest, g, "g.cont.open", data) end
@@ -227,10 +265,14 @@ end)
 net.on("g.cont.snap", function(_, data)
     if not safety.guest() then return end
     for line in data:gmatch("[^\n]+") do
-        local empStr, key = line:match("^([01])\t(.+)$")
+        local opStr, empStr, key = line:match("^([01])|([01])\t(.+)$")
+        if not key then
+            empStr, key = line:match("^([01])\t(.+)$")
+            opStr = "1"
+        end
         if key then
             local a = findActorByKey(key, "BP_Lootable_Base_C")
-            if a then applyLootableOpen(a, empStr == "1", true) end
+            if a then applyLootableState(a, opStr == "1", empStr == "1", true) end
         end
     end
 end)
@@ -245,7 +287,7 @@ local function buildMapContainerSnap()
                 empty = a.Empty and true or false
             end)
             if opened or empty then
-                lines[#lines + 1] = string.format("%d\tM|%s", empty and 1 or 0, fpath(a))
+                lines[#lines + 1] = string.format("%d|%d\tM|%s", opened and 1 or 0, empty and 1 or 0, fpath(a))
             end
         end
     end
@@ -254,16 +296,21 @@ local function buildMapContainerSnap()
 end
 
 local function broadcastLootable(a)
-    if not safety.active() or applying or not live(a) or isTransient(a) then return end
+    if not safety.active() or applying or isExternalApplying() or not live(a) or isTransient(a) then return end
+    local isOpened, isEmpty = false, false
+    pcall(function()
+        isOpened = a.DataBlock_WasOpened and true or false
+        isEmpty = a.Empty and true or false
+    end)
+    -- Never pop open a closed container from a transient empty-count callback!
+    if not isOpened then return end
     local key = actorKey(a)
     if not key then return end
-    local isEmpty = false
-    pcall(function() isEmpty = a.Empty and true or false end)
-    local tag = isEmpty and "empty" or "open"
+    local tag = (isOpened and "1" or "0") .. "|" .. (isEmpty and "1" or "0")
     local addr = a:GetAddress()
     if openedSent[addr] == tag then return end
     openedSent[addr] = tag
-    local payload = string.format("%d|0|%s", isEmpty and 1 or 0, key)
+    local payload = string.format("%d|%d|0|%s", isOpened and 1 or 0, isEmpty and 1 or 0, key)
     if common.netMode() == "listen" then
         if #net.guests() > 0 then net.toGuests("g.cont.open", payload) end
     elseif safety.guest() then
@@ -324,7 +371,7 @@ local function ensureHooks()
     if not hooked[openFn] and StaticFindObject(openFn):IsValid() then
         hooked[openFn] = true
         pcall(RegisterHook, openFn, function(self)
-            if not safety.active() or applying then return end
+            if not safety.active() or applying or isExternalApplying() then return end
             local a = self:get()
             if live(a) then broadcastLootable(a) end
         end)
@@ -334,9 +381,9 @@ local function ensureHooks()
     if not hooked[empFn] and StaticFindObject(empFn):IsValid() then
         hooked[empFn] = true
         pcall(RegisterHook, empFn, function(self)
-            if not safety.active() or applying then return end
+            if not safety.active() or applying or isExternalApplying() then return end
             local a = self:get()
-            if live(a) and a.Empty then broadcastLootable(a) end
+            if live(a) and a.Empty and a.DataBlock_WasOpened then broadcastLootable(a) end
         end)
     end
 end

@@ -285,12 +285,23 @@ LoopInGameThreadWithDelay(16,function()
         work=nil
     end
 end)
--- A saved host world can already lack foliage before any break observer runs.
+-- A saved host world can already lack foliage before any break observer runs (especially in RB_Garage!).
 local presence,readyAt=nil,0
-local lastPresence -- see g.foliage.presence below
-RegisterLoadMapPreHook(function()presence=nil;lastPresence=nil;readyAt=os.clock()+5 end)
+local lastPresence,lastPresenceAt,presenceWarmUntil=nil,0,0 -- see g.foliage.presence below
+local hostPresData,hostPresCenter,hostPresAt,hostPresSentTo=nil,nil,0,{}
+RegisterLoadMapPreHook(function()presence=nil;lastPresence=nil;lastPresenceAt=0;hostPresData=nil;hostPresCenter=nil;hostPresAt=0;hostPresSentTo={};readyAt=os.clock()+1.2;presenceWarmUntil=os.clock()+12 end)
+-- Accept ALL /Game/ colliding foliage meshes (FoliageInstancedStaticMeshComponent with collision enabled, or BP_Crash_Complex_Foliage_Base_C).
+-- Non-colliding grass/ground cover is skipped so the 120 m garage radius never overflows the 30 KB presence packet.
 local function vegetation(mesh)
-    return mesh and mesh:find('^/Game/') and (mesh:find('/Trees/',1,true)or mesh:find('/Shrubs/',1,true))
+    return type(mesh)=='string' and mesh:find('^/Game/')~=nil and not mesh:find('..',1,true)
+end
+local function hasCollision(c)
+    local ok, col = pcall(function() return c:GetCollisionEnabled() end)
+    return not ok or (col ~= nil and col ~= 0)
+end
+local function inGarageMap()
+    local w=UEHelpers.GetWorld()
+    return live(w) and w:GetFName():ToString()=='RB_Garage'
 end
 local function inside(p,c,r)return(p.X-c.X)^2+(p.Y-c.Y)^2+(p.Z-c.Z)^2<r*r end
 local function finite(v)return v and v==v and math.abs(v)<1e8 end
@@ -298,12 +309,14 @@ local function finite(v)return v and v==v and math.abs(v)<1e8 end
 -- (FindAllOf + GetWorld) was the guest's crash site in two soaks (AV in prepare_to_handle, 20261117-122320, -161732)
 net.on('g.foliage.presence',function(_,data)
     if common.netMode()~='client' or not net.hostSupports('foliage-state')or #data>30000 then return end
-    if data==lastPresence and os.getenv('PT_MUTATE')~='presenceeach' then return end
-    lastPresence=data
+    local now = os.clock()
+    local warmRetry = now < presenceWarmUntil and (now - lastPresenceAt) >= 3.0
+    if data==lastPresence and not warmRetry and os.getenv('PT_MUTATE')~='presenceeach' then return end
+    lastPresence, lastPresenceAt = data, now
     local header,body=data:match('^([^\n]+)\n(.*)$');if not header then return end
     local epoch,x,y,z,r=header:match('^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)$')
     x,y,z,r=tonumber(x),tonumber(y),tonumber(z),tonumber(r)
-    if epoch~=net.worldToken()or not finite(x)or not finite(y)or not finite(z)or not r or r~=r or r<100 or r>2500 then return end
+    if epoch~=net.worldToken()or not finite(x)or not finite(y)or not finite(z)or not r or r~=r or r<100 or r>15000 then return end
     local groups,n,total={},0,0
     for row in body:gmatch('[^\n]+')do
         local mesh,points=row:match('^([^|]+)|(.*)$')
@@ -313,7 +326,7 @@ net.on('g.foliage.presence',function(_,data)
         for point in points:gmatch('[^;]+')do
             local a,b,c=point:match('^([^,]+),([^,]+),([^,]+)$');a,b,c=tonumber(a),tonumber(b),tonumber(c)
             if not finite(a)or not finite(b)or not finite(c)then return end
-            total=total+1;if total>2048 then return end
+            total=total+1;if total>4096 then return end
             list[#list+1]={X=a,Y=b,Z=c}
         end
     end
@@ -326,33 +339,76 @@ LoopInGameThreadWithDelay(1000,function()
     if #guests==0 then return end
     local cm=FindFirstOf('BP_CarManager_C');local car=live(cm)and cm.NewCarActor
     if not live(car)then return end
-    local center,radius=car:K2_GetActorLocation(),2000
-    local groups={}
-    local function include(mesh,p)
-        if not vegetation(mesh)then return end
-        groups[mesh]=groups[mesh]or{}
-        if p and inside(p,center,radius)then groups[mesh][#groups[mesh]+1]=string.format('%.1f,%.1f,%.1f',p.X,p.Y,p.Z)end
+    -- In RB_Garage cover the whole garage + driveway (120 m) immediately so ghost bushes NEVER break as the car approaches!
+    local center=car:K2_GetActorLocation()
+    local now=os.clock()
+    local moved=not hostPresCenter or not inside(center,hostPresCenter,150)
+    local needAnyGuest=false
+    for _,pc in ipairs(guests)do
+        if hostPresSentTo[pc:GetAddress()]~=hostPresData then needAnyGuest=true;break end
     end
-    for _,c in ipairs(FindAllOf('FoliageInstancedStaticMeshComponent')or{})do
-        if inWorld(c)and live(c.StaticMesh)then
-            local mesh=path(c.StaticMesh);include(mesh)
-            if vegetation(mesh)then for _,i in ipairs(c:GetInstancesOverlappingSphere(center,radius,true))do
-                local xf={};if c:GetInstanceTransform(i:get(),xf,true)then include(mesh,xf.Translation)end
-            end end
+    -- Skip expensive FoliageInstancedStaticMeshComponent scan & redundant resends when car is parked!
+    if hostPresData and not moved and not needAnyGuest and (now - hostPresAt) < 30.0 then return end
+    local radii=inGarageMap() and {12000,7000,4500,2500,1500} or {4500,2500,1500}
+    local function buildData(rad)
+        local groups={}
+        local function include(mesh,p)
+            if not vegetation(mesh)then return end
+            groups[mesh]=groups[mesh]or{}
+            if p and inside(p,center,rad)then groups[mesh][#groups[mesh]+1]=string.format('%.1f,%.1f,%.1f',p.X,p.Y,p.Z)end
+        end
+        for _,c in ipairs(FindAllOf('FoliageInstancedStaticMeshComponent')or{})do
+            if inWorld(c)and live(c.StaticMesh)and hasCollision(c)then
+                local mesh=path(c.StaticMesh);include(mesh)
+                if vegetation(mesh)then for _,i in ipairs(c:GetInstancesOverlappingSphere(center,rad,true))do
+                    local xf={};if c:GetInstanceTransform(i:get(),xf,true)then include(mesh,xf.Translation)end
+                end end
+            end
+        end
+        for _,a in ipairs(FindAllOf('BP_Crash_Complex_Foliage_Base_C')or{})do
+            if live(a)and live(a.BaseMesh)and live(a.BaseMesh.StaticMesh)then
+                -- Preview actors supply mesh names only, never world instances at the origin.
+                include(path(a.BaseMesh.StaticMesh))
+                if inWorld(a)and not a.IsBroken then local s=source(a);include(s.mesh,s.p)end
+            end
+        end
+        local rows={string.format('%s|%.1f|%.1f|%.1f|%d',net.worldToken(),center.X,center.Y,center.Z,rad)}
+        for mesh,points in pairs(groups)do rows[#rows+1]=mesh..'|'..table.concat(points,';')end
+        return table.concat(rows,'\n'),#rows
+    end
+    local data,nrows
+    for _,rad in ipairs(radii)do
+        data,nrows=buildData(rad)
+        if #data<=29000 and nrows<=257 then break end
+    end
+    if not data or #data>30000 or nrows>257 then return end
+    hostPresAt=now
+    if moved or not hostPresCenter then hostPresCenter={X=center.X,Y=center.Y,Z=center.Z} end
+    -- Strip the car coordinates from header when comparing body so slight suspension drift does not force a resend.
+    local bodyNew=data:match('^[^\n]+\n(.*)$') or ''
+    local bodyOld=hostPresData and (hostPresData:match('^[^\n]+\n(.*)$') or '') or nil
+    if moved or bodyNew~=bodyOld then hostPresData=data end
+    for _,pc in ipairs(guests)do
+        local addr=pc:GetAddress()
+        if hostPresSentTo[addr]~=hostPresData then
+            hostPresSentTo[addr]=hostPresData
+            net.toGuest(pc,'g.foliage.presence',hostPresData)
         end
     end
-    for _,a in ipairs(FindAllOf('BP_Crash_Complex_Foliage_Base_C')or{})do
-        if live(a)and live(a.BaseMesh)and live(a.BaseMesh.StaticMesh)then
-            -- Preview actors supply mesh names only, never world instances at the origin.
-            include(path(a.BaseMesh.StaticMesh))
-            if inWorld(a)and not a.IsBroken then local s=source(a);include(s.mesh,s.p)end
-        end
-    end
-    local rows={string.format('%s|%.1f|%.1f|%.1f|%d',net.worldToken(),center.X,center.Y,center.Z,radius)}
-    for mesh,points in pairs(groups)do rows[#rows+1]=mesh..'|'..table.concat(points,';')end
-    local data=table.concat(rows,'\n');if #data>30000 or #rows>257 then return end
-    for _,pc in ipairs(guests)do net.toGuest(pc,'g.foliage.presence',data)end
 end)
+-- Silently vanish already-broken/non-existent host foliage on Guest (NEVER play ComplexBreak snap/crumble FX on approach!)
+local function silentRemoveFoliageActor(a)
+    pcall(function()
+        a.IsBroken=true
+        a:SetActorHiddenInGame(true)
+        a:SetActorEnableCollision(false)
+        if live(a.BaseMesh) then
+            a.BaseMesh:SetVisibility(false,true)
+            a.BaseMesh:SetCollisionEnabled(0)
+        end
+        a:K2_DestroyActor()
+    end)
+end
 LoopInGameThreadWithDelay(16,function()
     local w=presence
     if common.netMode()~='client' or not w then return end
@@ -365,13 +421,13 @@ LoopInGameThreadWithDelay(16,function()
     if not w.components then
         w.components={}
         for _,c in ipairs(FindAllOf('FoliageInstancedStaticMeshComponent')or{})do
-            if inWorld(c)and live(c.StaticMesh)and w.groups[path(c.StaticMesh)]then w.components[#w.components+1]=common.lease(c)end
+            if inWorld(c)and live(c.StaticMesh)and hasCollision(c)and w.groups[path(c.StaticMesh)]then w.components[#w.components+1]=common.lease(c)end
         end
         for _,a in ipairs(FindAllOf('BP_Crash_Complex_Foliage_Base_C')or{})do
             if inWorld(a)and not a.IsBroken and live(a.BaseMesh)and live(a.BaseMesh.StaticMesh)then
                 local s=source(a);if missing(s.mesh,s.p)then
-                    a:ComplexBreak({X=0,Y=0,Z=0},a.BaseMesh)
-                    common.log('PT|foliage saved actor removed %.1f %.1f %.1f',s.p.X,s.p.Y,s.p.Z)
+                    silentRemoveFoliageActor(a)
+                    common.log('PT|foliage saved actor silently removed %.1f %.1f %.1f',s.p.X,s.p.Y,s.p.Z)
                 end
             end
         end
@@ -388,7 +444,7 @@ LoopInGameThreadWithDelay(16,function()
                 if c:GetInstanceTransform(i,xf,true)and missing(mesh,xf.Translation)and c:RemoveInstance(i)then
                     removed=removed+1
                     common.log('PT|foliage saved instance removed %.1f %.1f %.1f',xf.Translation.X,xf.Translation.Y,xf.Translation.Z)
-                    if removed>=8 then done=false;break end
+                    if removed>=16 then done=false;break end
                 end
             end
         end

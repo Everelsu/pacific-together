@@ -40,6 +40,7 @@ import kdis
 import uinfo
 import patch_door_solo as door_patch
 import patch_doors as building_door_patch
+import patch_coop_gameplay as gameplay_patch
 import cabin
 
 SRC_DIR = ROOT / "local/extracted_car_entry/PenDriverPro/Content"
@@ -378,14 +379,7 @@ def patch_player_car(src_uasset: Path, dst_uasset: Path) -> None:
     check_side_mem = cave_mem_start + mem_size_of(in_car_prefix, names, imps, exps) + jif_in_car_mem
 
     # Uses player's actual side of the car (Dot(PlayerLoc - CarLoc, CarRight) > 0.0) when on foot (PlayerCarState != 1).
-    # Lua selects the rear socket before CommandEnterCar. Keep it through the
-    # on-foot part of the entry timeline, before PlayerCarState changes.
-    break_seat = fn_break_vec + seat_rel_loc_expr + tmp_fx + tmp_fy + tmp_fz + b"\x16"
-    rear = b"\x14" + tmp_gt + fn_gt_float + b"\x1e" + struct.pack("<f", -50.0) + tmp_fx + b"\x16"
-    rear_check = break_seat + rear
-    front_mem = check_side_mem + mem_size_of(rear_check, names, imps, exps) + mem_size_of(jump_if_not(0, tmp_gt), names, imps, exps) + 1
-    prefix = (in_car_prefix + jump_if_not(check_side_mem, in_car_bool) + b"\x4d"
-              + rear_check + jump_if_not(front_mem, tmp_gt) + b"\x4d" + check_player_on_right)
+    prefix = in_car_prefix + jump_if_not(check_side_mem, in_car_bool) + b"\x4d" + check_player_on_right
     right_branch = (
         set_rel_loc(self_seat, 26.63, 45.81, -15.56)
         + set_rel_loc(self_exit, -49.29, 168.16, 13.83)
@@ -428,12 +422,11 @@ def patch_player_car(src_uasset: Path, dst_uasset: Path) -> None:
         + seat_epilogue
     )
 
-    # Only the front left seat may steer, accelerate or activate abilities.
-    def make_passenger_guard(orig_entry_mem: int, start_mem: int) -> bytes:
+    # Passenger-seat input guards: if TempSocket_Seat.RelativeLocation.Y > 0.0 -> pop (ignore); else jump to original!
+    def make_passenger_guard(orig_entry_mem: int) -> bytes:
+        break_seat = fn_break_vec + seat_rel_loc_expr + tmp_fx + tmp_fy + tmp_fz + b"\x16"
         gt_zero = b"\x14" + tmp_gt + fn_gt_float + tmp_fy + b"\x1e" + struct.pack("<f", 0.0) + b"\x16"
-        side_mem = start_mem + mem_size_of(rear_check, names, imps, exps) + jif_gt_mem + 1
-        return (rear_check + jump_if_not(side_mem, tmp_gt) + b"\x4d"
-                + gt_zero + jump_if_not(orig_entry_mem, tmp_gt) + b"\x4d")
+        return break_seat + gt_zero + jump_if_not(orig_entry_mem, tmp_gt) + b"\x4d"
 
     guards_spec = [
         (43, "AccelerateBrake", 40040),
@@ -447,27 +440,21 @@ def patch_player_car(src_uasset: Path, dst_uasset: Path) -> None:
     for exp_k, fn_nm, orig_ep in guards_spec:
         assert exps[exp_k][3] == fn_nm
         guard_offsets[exp_k] = (orig_ep, cur_mem)
-        g = make_passenger_guard(orig_ep, cur_mem)
+        g = make_passenger_guard(orig_ep)
         guards_bytes += g
         cur_mem += mem_size_of(g, names, imps, exps)
 
     # Hold-open / hold-close door from inside (mem=36830 Delay -> skipconst 2043):
     # If seated on passenger side (TempSocket_Seat.Y > 0.0), toggle door 1 (FrontRightDoor) instead of door 0!
     toggle_door_mem = cur_mem
+    break_seat = fn_break_vec + seat_rel_loc_expr + tmp_fx + tmp_fy + tmp_fz + b"\x16"
     gt_zero = b"\x14" + tmp_gt + fn_gt_float + tmp_fy + b"\x1e" + struct.pack("<f", 0.0) + b"\x16"
-    def toggle(index):
-        return make_lit_byte_prefix + bytes([index, 0x16]) + b"\x06" + struct.pack("<I", 2073)
-    rear_right = toggle(3)
-    rear_left = toggle(2)
-    rear_side = cur_mem + mem_size_of(rear_check, names, imps, exps) + jif_gt_mem
-    rear_left_mem = rear_side + mem_size_of(gt_zero + rear_right, names, imps, exps) + jif_gt_mem
-    front_toggle_mem = rear_left_mem + mem_size_of(rear_left, names, imps, exps)
     toggle_door_cave = (
-        rear_check + jump_if_not(front_toggle_mem, tmp_gt)
-        + gt_zero + jump_if_not(rear_left_mem, tmp_gt) + rear_right + rear_left
+        break_seat
         + gt_zero
         + jump_if_not(2043, tmp_gt)
-        + toggle(1)
+        + make_lit_byte_prefix + bytes([1, 0x16])
+        + b"\x06" + struct.pack("<I", 2073)
     )
     cur_mem += mem_size_of(toggle_door_cave, names, imps, exps)
 
@@ -963,31 +950,6 @@ def _optic_xform(x, y, z, point):
 
 
 INTERIOR = Path("Characters/PlayerCar/Art/Meshes/SM_PlayerCar_Interior_01")
-CREW = INTERIOR.with_name("SM_PlayerCar_Interior_4P")
-
-
-def stage_crew_interior(root: Path) -> None:
-    """Keep the original bench and move the two equipment sockets behind its backrest."""
-    header = bytearray((root / INTERIOR.with_suffix(".uasset")).read_bytes())
-    data = bytearray((root / INTERIOR.with_suffix(".uexp")).read_bytes())
-    # Equal length FNames preserve all offsets, including bulk data.
-    for old, new in [(INTERIOR.name, CREW.name), ("/Game/"+INTERIOR.as_posix(), "/Game/"+CREW.as_posix())]:
-        def encoded(s):
-            return struct.pack("<i", len(s)+1) + s.encode("ascii") + b"\0" + struct.pack("<HH", *door_patch.ue4_fname_hashes(s))
-        assert len(new) == len(old) and header.count(encoded(old)) == 1
-        header = header.replace(encoded(old), encoded(new))
-    eoff = kdis.export_table_offset(header)
-    names, _, _ = uinfo.parse(root / INTERIOR.with_suffix(".uasset"))
-    for index, name, side in [(8, "LimBattery", 1), (9, "FuelTank", -1)]:
-        size, addr = struct.unpack_from("<qq", header, eoff + index*104 + 28)
-        start = addr - len(header)
-        assert size >= 94 and 0 <= start <= len(data)-size
-        assert names[struct.unpack_from("<I", data, start+25)[0]] == name
-        x,y,z = struct.unpack_from("<3f", data, start+82)
-        assert abs(x+41.623)<.01 and abs(y-side*39)<.01 and abs(z+10.117)<.01
-        struct.pack_into("<f", data, start+82, x-85)
-    (root / CREW.with_suffix(".uasset")).write_bytes(header)
-    (root / CREW.with_suffix(".uexp")).write_bytes(data)
 
 
 def stage_navigator_models(staged_root: Path, interior_cache=None) -> None:
@@ -1133,8 +1095,11 @@ def main() -> None:
     dst_char = OUT_ROOT / REL_CHAR
     dst_bldg_single = OUT_ROOT / building_door_patch.REL_DOOR_SINGLE
     dst_bldg_double = OUT_ROOT / building_door_patch.REL_DOOR_DOUBLE
+    dst_health = OUT_ROOT / gameplay_patch.REL_HEALTH
+    dst_bench = OUT_ROOT / gameplay_patch.REL_BENCH
 
     building_door_patch.ensure_stock_door_assets()
+    gameplay_patch.ensure_stock_gameplay_assets()
     ensure_stock_vehicle_assets()
     door_patch.patch_door_asset(SRC_DIR / REL_DOOR, dst_door)
     patch_player_car(SRC_DIR / REL_CAR, dst_car)
@@ -1149,8 +1114,17 @@ def main() -> None:
         dst_bldg_double,
         splice_export_uexp,
     )
+    gameplay_patch.patch_health_component(
+        gameplay_patch.EXTRACTED_GAMEPLAY_DIR / gameplay_patch.REL_HEALTH,
+        dst_health,
+        splice_export_uexp,
+    )
+    gameplay_patch.patch_inventing_bench(
+        gameplay_patch.EXTRACTED_GAMEPLAY_DIR / gameplay_patch.REL_BENCH,
+        dst_bench,
+        splice_export_uexp,
+    )
     stage_navigator_models(OUT_ROOT, args.interior_cache)
-    stage_crew_interior(OUT_ROOT)
     cabin.animations(OUT_ROOT, door_patch.MODS_DIR.parent)
     menu_files = stage_menu_widgets(OUT_ROOT)
     import shutil
@@ -1178,17 +1152,21 @@ def main() -> None:
 
     verify_all(dst_door, dst_car, dst_char)
     building_door_patch.verify_doors(dst_bldg_single, dst_bldg_double)
+    gameplay_patch.verify_gameplay(dst_health, dst_bench)
     # Do not silently include unrelated files from another local test.
     expected = {
         p.with_suffix(ext)
-        for p in (REL_DOOR, REL_CAR, REL_CHAR, building_door_patch.REL_DOOR_SINGLE, building_door_patch.REL_DOOR_DOUBLE)
+        for p in (
+            REL_DOOR, REL_CAR, REL_CHAR,
+            building_door_patch.REL_DOOR_SINGLE, building_door_patch.REL_DOOR_DOUBLE,
+            gameplay_patch.REL_HEALTH, gameplay_patch.REL_BENCH,
+        )
         for ext in (".uasset", ".uexp")
     }
     for model in (*MODEL_SPECS, "SM_CarPart_Internal_DoctorGobbler_01"):
         src, = MODEL_SRC_DIR.rglob(model + ".uexp")
         expected.update(src.relative_to(MODEL_SRC_DIR).with_suffix(ext) for ext in (".uasset", ".uexp"))
     expected.update(cabin.animation_paths())
-    expected.update(CREW.with_suffix(ext) for ext in (".uasset", ".uexp"))
     expected.update(menu_files)
     actual = {p.relative_to(OUT_ROOT) for p in OUT_ROOT.rglob("*") if p.is_file()}
     if expected != actual:

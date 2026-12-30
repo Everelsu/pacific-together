@@ -1515,12 +1515,20 @@ local function ensureHooks()
                 end)
             end
         end
+        local function sendBenchFx(kind)
+            local skip = M.benchInitiator
+            for _, g in ipairs(net.guests()) do
+                if not skip or g:GetAddress() ~= skip:GetAddress() then
+                    pcall(net.toGuest, g, "g.st.benchfx", kind)
+                end
+            end
+        end
         hookBench("Spawn Upgrade", function()
-            net.toGuests("g.st.benchfx", "up")
+            sendBenchFx("up")
             common.defer(2200, function() pcall(hostSyncBench, true) end)
         end)
         hookBench("SpawnRecipeNode", function()
-            net.toGuests("g.st.benchfx", "bp")
+            sendBenchFx("bp")
             common.defer(1800, function() pcall(hostSyncBench, true) end)
         end)
         hookBench("OnDestroyed_Event_0", function()

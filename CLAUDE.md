@@ -33,6 +33,9 @@ If the tested executable differs, stop and report it.
 - Ask before installing software, downloading large files or using accounts. Pin downloads by SHA-256 from official sources.
 - No stock game files or raw extracted assets in git; keep research extraction under `local/`. Exception (owner, 2026-12-30): the
   cooked inputs of `PacificTogether.pak` under `tools/*/cooked`; the pak itself stays in `local/pak_patch/`.
+- **Deep `.pak` modding is explicitly authorized (owner, 2026-12-31):** we may inspect and deeply modify/override game assets
+  (Blueprints, materials, VFX, meshes, UI, etc.) inside `PacificTogether.pak` (`tools/pak-patch/build_coop_pak.py`) whenever a
+  pak-level change solves a problem cleaner or deeper than runtime Lua/C++ hooks. Keep raw extracted stock assets in `local/` only.
 - Record observations, derived facts, guesses and unknowns separately, with source/result paths. Link detailed reports
   instead of copying them into every document.
 - Claim only checks that ran. Automated two-client passes do not prove rendered input, audio or every gameplay path.

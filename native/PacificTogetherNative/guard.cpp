@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 
 using namespace RC;
@@ -21,11 +22,13 @@ auto pt_blackbox_dump() -> std::string; // blackbox.cpp
 namespace pt_guard
 {
     static std::atomic<bool> g_on{};
+    static std::atomic<bool> g_alive{true};
     static std::atomic<int> g_blocked{}, g_sentry_blocked{};
     static bool g_installed{};
     // test runs only: show that the marker and Sentry checks can fail
     static bool g_test_no_marker{}, g_test_allow_sentry{};
-    static std::string g_crash_info; // set from Lua on the game thread, read only while crashing
+    static std::mutex g_info_mx;
+    static std::string g_crash_info; // guarded by g_info_mx
     static std::wstring g_marked;    // crash folder that already has our marker
 
     static decltype(&CreateFileW) real_create_file{};
@@ -59,17 +62,23 @@ namespace pt_guard
     // the engine writes the minidump and CrashContext.runtime-xml into Saved/Crashes/<crash>/ before it would start CrashReportClient
     static auto write_marker(LPCWSTR name) -> void
     {
+        if (!g_alive.load(std::memory_order_acquire)) return;
         auto p = lower(name);
         auto at = p.find(L"\\saved\\crashes\\");
         if (at == std::wstring::npos || g_test_no_marker) return;
         auto end = p.find(L'\\', at + 15);
         if (end == std::wstring::npos) return;
         auto dir = std::wstring(name, end);
-        if (dir == g_marked) return;
-        g_marked = dir;
+        std::string info_copy;
+        {
+            std::lock_guard lock(g_info_mx);
+            if (dir == g_marked) return;
+            g_marked = dir;
+            info_copy = g_crash_info;
+        }
         HANDLE f = real_create_file((dir + L"\\PacificTogether-crash.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE) return;
-        std::string text = "Pacific Together crash marker\r\nCrash upload: off (the mod never starts CrashReportClient or Sentry)\r\n" + g_crash_info + "\r\n" +
+        std::string text = "Pacific Together crash marker\r\nCrash upload: off (the mod never starts CrashReportClient or Sentry)\r\n" + info_copy + "\r\n" +
                            pt_blackbox_dump();
         DWORD n{};
         WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &n, nullptr);
@@ -78,6 +87,7 @@ namespace pt_guard
 
     static auto WINAPI create_file(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags, HANDLE tmpl) -> HANDLE
     {
+        if (!g_alive.load(std::memory_order_acquire)) return real_create_file(name, access, share, sa, disposition, flags, tmpl);
         bool writes = (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) || disposition != OPEN_EXISTING;
         if (writes && name) write_marker(name);
         if (writes && guarded(name))
@@ -90,6 +100,7 @@ namespace pt_guard
 
     static auto WINAPI delete_file(LPCWSTR name) -> BOOL
     {
+        if (!g_alive.load(std::memory_order_acquire)) return real_delete_file(name);
         if (guarded(name))
         {
             refuse(STR("DeleteFileW"), name);
@@ -100,6 +111,7 @@ namespace pt_guard
 
     static auto WINAPI move_file(LPCWSTR from, LPCWSTR to) -> BOOL
     {
+        if (!g_alive.load(std::memory_order_acquire)) return real_move_file(from, to);
         if (guarded(from) || guarded(to))
         {
             refuse(STR("MoveFileW"), guarded(to) ? to : from);
@@ -111,6 +123,7 @@ namespace pt_guard
     static auto WINAPI create_process(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inherit, DWORD flags, LPVOID env,
                                       LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) -> BOOL
     {
+        if (!g_alive.load(std::memory_order_acquire)) return real_create_process(app, cmd, pa, ta, inherit, flags, env, dir, si, pi);
         if ((lower(app) + L" " + lower(cmd)).find(L"crashreportclient") != std::wstring::npos)
         {
             SetLastError(ERROR_FILE_NOT_FOUND);
@@ -170,6 +183,12 @@ namespace pt_guard
         Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native guard imports patched={}/5\n"), found);
     }
 
+    auto shutdown() -> void
+    {
+        g_on.store(false, std::memory_order_relaxed);
+        g_alive.store(false, std::memory_order_release);
+    }
+
     auto register_lua(const LuaMadeSimple::Lua& l) -> void
     {
         // PTNative_SetSaveGuard(bool): refuse writes under Saved/SaveGames and Content/Bookmarks while on. Returns whether the imports are patched.
@@ -190,7 +209,10 @@ namespace pt_guard
         });
         // PTNative_SetCrashInfo(string): one line for the crash marker (mod version, session state)
         l.register_function("PTNative_SetCrashInfo", [](const LuaMadeSimple::Lua& l) -> int {
-            g_crash_info = std::string(l.get_string());
+            if (!g_alive.load(std::memory_order_acquire)) return 0;
+            std::string s(l.get_string());
+            std::lock_guard lock(g_info_mx);
+            g_crash_info = std::move(s);
             return 0;
         });
 #ifndef PT_PUBLIC // T08

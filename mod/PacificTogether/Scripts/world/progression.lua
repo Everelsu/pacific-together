@@ -243,9 +243,84 @@ function M.pushRoute(force)
     end
 end
 
+local hiAt = {}
+RegisterLoadMapPreHook(function() hiAt = {} end)
 net.on("g.prog.hi", function(pc)
+    local key, nowT = pc:GetAddress(), os.clock()
+    if nowT - (hiAt[key] or -math.huge) < 8 then return end
+    hiAt[key] = nowT
     log("PT|prog host answers %s", pc:GetFullName():sub(1, 40))
-    broadcast(true, pc)
+    local lease = common.lease(pc)
+    for i, sec in ipairs(ALL_SECTIONS) do
+        local delay = (i - 1) * 40
+        if delay == 0 then
+            pcall(broadcastSec, sec, true, pc)
+        else
+            common.defer(delay, function()
+                local target = common.resolve(lease)
+                if target then pcall(broadcastSec, sec, true, target) end
+            end)
+        end
+    end
+end)
+
+-- Guest blueprint unfurl -> Host authoritative UnlockNode + LogBook + destroy world blueprint + push g.prog.un!
+local guestUnlockedLocal = {}
+RegisterLoadMapPreHook(function() guestUnlockedLocal = {} end)
+
+net.on("g.prog.unlock", function(pc, data)
+    if common.netMode() ~= "listen" or type(data) ~= "string" or #data < 6 or #data > 300 then return end
+    if data:find("..", 1, true) or data:find("/Engine/", 1, true) or not data:match("^/[%w_-]+/[%w_/%.-]+$") then return end
+    local im = FindFirstOf("BP_InventoryManager_C")
+    local g = valid(im) and im.UnlockState
+    if not valid(g) then return end
+    local node = loadAsset(data)
+    if not valid(node) then
+        log("PT|prog host unlock node not found: %s", data)
+        return
+    end
+    local already = false
+    pcall(function()
+        g.UnlockedNodes:ForEach(function(n)
+            if valid(n:get()) and path(n:get()) == data then already = true end
+        end)
+    end)
+    if not already then
+        pcall(function() g:UnlockNode(node, false) end)
+        pcall(function()
+            local m = pm()
+            local lb = m and m.LogBook
+            local rec = node.Recipe
+            if valid(lb) and valid(rec) then
+                local prod = rec:GetPrincipalProductArchetype()
+                if valid(prod) then lb:AddEntry(prod) end
+            end
+        end)
+        log("PT|prog host unlocked blueprint %s (from %s)", data:match("[^.]+$") or data, ov.nameOf(pc))
+        ov.post(ov.nameOf(pc) .. " unlocked a blueprint", "good")
+    end
+    -- Remove matching world blueprint manifestation on Host so it doesn't stay on the floor or respawn on Guest
+    pcall(function()
+        local bfl = FindObject("BFL_ItemPropertyUtilityFns_C", "Default__BFL_ItemPropertyUtilityFns_C")
+        local w = UEHelpers.GetWorld()
+        if valid(bfl) and valid(w) then
+            local out = {}
+            bfl["Find Blueprint Item"](bfl, node, w, out)
+            local inst = out["Found Instance"]
+            if valid(inst) then
+                local actor = inst:GetActorManifestation()
+                if valid(actor) and actor:GetClass():GetFName():ToString() == "BP_WorldManifestation_Blueprint_C" then
+                    actor:K2_DestroyActor()
+                    log("PT|prog host consumed world blueprint actor for %s", data:match("[^.]+$") or data)
+                end
+            end
+        end
+    end)
+    lastHash.un, lastCount.lb = nil, nil
+    common.defer(80, function()
+        pcall(broadcastSec, "un", false)
+        pcall(broadcastSec, "lb", false)
+    end)
 end)
 
 -- Bidirectional LogBook: Guest scans (C), lore pickups & audio tapes are forwarded to Host's authoritative LogBook
@@ -322,7 +397,7 @@ local function hookRoute()
 end
 
 -- host loop: push one lightweight section per tick round-robin; rtm pushes on join, map open, route hooks, or when rt changes
-local secIdx, rtmAt = 0, 0
+local secIdx = 0
 LoopInGameThreadWithDelay(1000, function()
     if not penaltyHooked and pm() then hookPenalty() end -- the Blueprint class loads after the main menu
     if not routeHooked and pm() then hookRoute() end
@@ -332,8 +407,7 @@ LoopInGameThreadWithDelay(1000, function()
     local ok, changed = pcall(broadcastSec, sec, false)
     if not ok then
         log("PT|error prog host %s", tostring(changed))
-    elseif sec == "rt" and (changed or os.clock() - rtmAt >= 30) then
-        rtmAt = os.clock()
+    elseif sec == "rt" and changed then
         pcall(broadcastSec, "rtm", false)
     end
 end)
@@ -435,7 +509,12 @@ local function applyUn(data)
             if want[kind] then want[kind][p] = true end
         end
         local hasExtra = false
-        for p in pairs(have.U) do if not want.U[p] then hasExtra = true; break end end
+        local nowU = os.clock()
+        for p in pairs(have.U) do
+            if not want.U[p] and not (guestUnlockedLocal[p] and nowU < guestUnlockedLocal[p]) then
+                hasExtra = true; break
+            end
+        end
         if not hasExtra then
             for p in pairs(have.P) do if not want.P[p] then hasExtra = true; break end end
         end
@@ -545,9 +624,12 @@ LoopInGameThreadWithDelay(1000, function()
         for key, shown in pairs(recorded) do rows[#rows + 1] = key .. "=" .. (shown and "1" or "0") end
         table.sort(rows)
         local data = table.concat(rows, ";")
-        if data ~= "" and (data ~= markerSent or os.clock() - markerAt > 3) then
-            markerSent, markerAt = data, os.clock()
+        local gn = #net.guests()
+        if data ~= "" and (data ~= markerSent or gn > (lastCount.qig or 0) or os.clock() - markerAt > 30) then
+            markerSent, markerAt, lastCount.qig = data, os.clock(), gn
             net.toGuests("g.prog.questicons", net.worldToken() .. "|" .. data)
+        else
+            lastCount.qig = gn
         end
     end
 end)
@@ -1051,11 +1133,43 @@ LoopInGameThreadWithDelay(1000, function()
     net.toHost("g.prog.map", "")
 end)
 
+-- Guest blueprint unfurl watcher: forward any locally unfurled blueprint to Host immediately!
+local unfurlHooked, unfurlSent = false, {}
+RegisterLoadMapPreHook(function() unfurlSent = {} end)
+local function reportGuestUnfurl(u)
+    if not (safety.guest() and valid(u)) then return end
+    local addr = u:GetAddress()
+    if unfurlSent[addr] then return end
+    local ok, node = pcall(function() return u.RecipeToUnlock end)
+    if not (ok and valid(node)) then return end
+    local p = path(node)
+    if not (p and p:find("^/Game/")) then return end
+    if net.toHost("g.prog.unlock", p) then
+        unfurlSent[addr] = true
+        guestUnlockedLocal[p] = os.clock() + 15
+        log("PT|prog guest -> host blueprint unlock %s", p:match("[^.]+$") or p)
+    end
+end
+
 -- ask until the host answers; again after every map change (the host's travel, ours)
 -- Also watch Guest's LogBook for local discoveries (C scans, lore pickups, audio tapes) and forward them to Host!
 local lastAsk = 0
 LoopInGameThreadWithDelay(1000, function()
     if not safety.guest() then got = false; return end
+    if not unfurlHooked then
+        local cls = StaticFindObject("/Game/Gameplay/Inventory/Items/Blueprints/BP_RecipeUnfurl.BP_RecipeUnfurl_C")
+        if valid(cls) then
+            unfurlHooked = pcall(RegisterHook, "/Game/Gameplay/Inventory/Items/Blueprints/BP_RecipeUnfurl.BP_RecipeUnfurl_C:PlayAnimation", function(self)
+                pcall(reportGuestUnfurl, self:get())
+            end)
+            if unfurlHooked then log("PT|prog guest blueprint unfurl hook registered") end
+        end
+    end
+    pcall(function()
+        for _, u in ipairs(FindAllOf("BP_RecipeUnfurl_C") or {}) do
+            reportGuestUnfurl(u)
+        end
+    end)
     local pc = UEHelpers.GetPlayerController()
     local pawn = valid(pc) and pc.Pawn
     if not (pawn and valid(pawn) and pm() and gstate()) then return end

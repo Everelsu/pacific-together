@@ -5,7 +5,34 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ## [Unreleased]
 
-- Two-player lobbies keep the existing wagon interior. In three- and four-player lobbies the tank and battery mounts move behind the bench so passengers can sit in the back (`RL` / `RR` seats). Both layouts ship in the same pak.
+### Changed
+- Guests can send paint and decal changes to the host. The host checks the installed part, distance and palette, then shares the resulting finish. Replacement parts refresh their finish after installation.
+- Rain, wetness, wind and acid rain audio follow the host. Guests reconnect windshield droplets and wiper spray when the car loads. Only the latest unsent weather sample stays in the queue.
+- Car snapshots include structural health and shield charge for cabin radiation protection. Radiation from a carried anchor expires if the other player disconnects.
+- Inventory changes no longer trigger a world scan for unknown containers. Closing a menu rechecks the open container, and large lockers poll less frequently between slot events.
+- Lobbies are limited to a driver and one passenger. The car uses the two-seat interior.
+- Peers that support compact car updates reuse unchanged rows from the last full snapshot. A guest missing that snapshot asks for a fresh one.
+- Scrapping a wreck no longer invalidates the player car inventory. Repeated hits reuse the target briefly, and the guest skips unchanged part properties.
+- **20 Hz live durability, `BreakHealth` and visual damage sync (`car.lua`, `guestparts.lua`, `ids.lua`):** Scrapping or damaging car parts and wrecks now streams live health, break health and `ST_VisualDamage` channels at 20 Hz so durability bars, dents and corrosion stay tightly in sync.
+- **Major network and frame-time optimizations (native `main.dll` + Lua):**
+  - Made the C++ game-thread hot path lock-free (`transport.cpp` split map/motion locks, async raw TX queue for 60 Hz motion frames, Steam `NoDelay` on motion frames, stack buffers; lock-free atomic filters in `car_sync.cpp`, `mute.cpp`, `blocklist.cpp` 64-bit Bloom filter, and `objindex.cpp` 64 KB deletion bitset + `UClass*` hit cache).
+  - Indexed 30+ hot polled classes in `common.lua` (`ALL_TTL`/`SINGLE` + `FindFirstOf` via `PTNative_IndexGet`) and paced `net.lua` drain/dispatch budgets with earlier `g.net.ack` confirmations to prevent real-network stutters.
+  - Eliminated periodic frame hitches in `garage.lua` (skip unchanged 71-spawner upgrade scans), `foliage.lua` (120 m garage foliage coverage + 30 s idle interval), `visual.lua` (separate `FindAllOf("Actor")` from Lua iteration + longer idle rest), and `loot.lua` (sliced wreck-trunk layout fills).
+
+### Fixed
+- Fabricator purchases and crafting refresh both trunk grids. Rebuilding the trunk uses the latest contents instead of restoring spent materials from the join snapshot.
+- Late joiners receive additional storage containers as they become ready. Empty named slots now clear correctly in snapshots.
+- A confirmed passenger who slides into the driver's seat after entry is moved back to the passenger side.
+- **Car visual damage & corrosion on guests (`car.lua`, `visual.lua`, `guestparts.lua`, `ids.lua`, `loot.lua`):** Mutate the live `ST_VisualDamage` struct, rebuild missing MIDs via `SetupPartMaterial`, invoke `FastUpdateMaterialsWithDamage` directly so dark burn/corrosion patches match the host, refresh damage visuals after paint passes, and accept `:k` (`BreakHealth`) and `:v` (`VisualDamage`) tags in `loot.lua:validItemSpec`.
+- **Guest blueprint pickup and unlock sync (`ids.lua`, `progression.lua`, `net.lua`):** Read `IP_Blueprint.RecipeNode` directly and scan all recipe nodes (not only purchased nodes) so world blueprints spawn with valid recipes on guests; forward guest `BP_RecipeUnfurl` unlocks (`g.prog.unlock`) to the host so recipes unlock, logbook entries add, and the world blueprint actor is consumed on both sides.
+- **Guest radiation HUD & dropped-anchor radiation (`radiation.lua`):** Sync both `GetPlayerCameraManager(0)` and `TransformComponent` locations at 50 ms using plain vectors, explicitly activate `Influence_LocalRadiation` via `Construct(false)`, and protect live dropped-anchor `RadActor` volumes from being silenced.
+- **ARC anchor insertion highlight (`guestact.lua`):** Target the active car's attached `BP_Carpart_Internal_Gobbler_C`, add a 5.5 s watchdog to clear stuck `Gobbling` state after dissolve replays, restore `HighlightCollision`, and fall back to `BP_HandManifestation_Anchor_C` when refreshing the highlight.
+- **Eliminated `LogStreaming: Error` & 20–44 ms item hold/drop hitches (`hands.lua`, `itemmesh.lua`):** Check UE4's in-memory `AssetRegistry` before calling `LoadAsset` / `LoadAsset_Blocking`, never append `_World` twice (`_World_World`), and only probe `_World` twins for `SM_Tool_*` meshes.
+- **Shutdown & runtime crashes (`dllmain.cpp`, `blackbox.cpp`, `objindex.cpp`, `background.cpp`, `guard.cpp`, `mute.cpp`, `damage.cpp`, `msg.cpp`, `blocklist.cpp`, `main.lua`, `common.lua`, `hands.lua`, `coopmenu.lua`):**
+  - Intercept `GameInstance:ReceiveShutdown` in C++ and Lua to immediately unregister `FUObjectArray` create/delete listeners, stop all Lua timers/defers and C++ hooks, join worker/background threads, and unregister Steam callbacks before `ShutdownUObjectArray()` and `SteamAPI_Shutdown()` (fixes `All UObject delete listeners should be unregistered` and post-shutdown AV crashes).
+  - Guard `guard.cpp` crash-marker state with a mutex and shutdown flag, mute `BP_ToggleableLightComponent:SetUpLight` on 3rd-person Vacuum T2 mirrors before `FinishSpawningActor`, validate `WBP_LobbyRow_C` widgets in `coopmenu.lua`, fix `survivor.lua` T-pose (`require("UEHelpers")`), fix `rescue.lua` `AdvanceObjective` nil argument, and guard `EnableInput` with `IsLocalController()`.
+- Successful tyre sealant repairs on equipped wheels are forwarded to the host through the game's status cure event.
+- A guest retries removed obstacles for 45 seconds when a fence or barricade loads late.
 
 ## [0.9.8.5] - 2026-12-30 (preview)
 

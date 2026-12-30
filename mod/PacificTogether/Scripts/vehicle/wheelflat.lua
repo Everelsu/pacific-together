@@ -4,6 +4,7 @@
 -- slots' flat state, the guest sets the same in its car manager. Inert outside a session (Q7).
 local common = require("common")
 local net = require("net")
+local car = require("car")
 local safety = require("safety")
 local log = common.log
 
@@ -20,7 +21,7 @@ net.on("g.wheel.flat", function(_, data)
         local want = data:sub(i, i) == "1"
         local o = {}
         cm:GetPartFlat(slot(n), o)
-        if o["Is Flat"] ~= want then
+        if o["Is Flat"] ~= want and not (car.slotHeld and car.slotHeld("Essentials." .. n)) then
             cm:SetPartFlat(slot(n), want)
             log("PT|wheel guest %s flat=%s", n, tostring(want))
         end

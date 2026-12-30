@@ -48,3 +48,13 @@ auto steam_receive(int channel, void (*on_msg)(uint64_t from, const uint8_t* dat
 // X6: lobby, rich presence and ISteamNetworkingMessages through the game's own steam_api64.dll
 auto steam_register(const RC::LuaMadeSimple::Lua& lua) -> void;
 auto steam_shutdown() -> void;
+// Unified early engine-shutdown coordination (invoked on GameInstance::ReceiveShutdown, OnUObjectArrayShutdown, and mod unload)
+auto pt_begin_shutdown() -> void;
+auto pt_is_shutting_down() -> bool;
+auto pt_mute_shutdown() -> void;
+auto pt_damage_shutdown() -> void;
+auto pt_msg_shutdown() -> void;
+auto pt_blocklist_set_side_off() -> void;
+auto pt_background_shutdown() -> void;
+auto pt_register_visdmg(const RC::LuaMadeSimple::Lua& lua) -> void;
+auto pt_visdmg_reset() -> void;

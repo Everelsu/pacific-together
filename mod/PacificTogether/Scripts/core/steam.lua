@@ -141,7 +141,7 @@ local function hostTick()
     local setup = package.loaded.session
     local settings = setup and setup.lobbySettings and setup.lobbySettings()
     if settings and settings.armed and not settings.steam then return end
-    local limit = settings and settings.armed and settings.limit or 4
+    local limit = settings and settings.armed and settings.limit or 2
     log("PT|steam creating lobby, create=%s", tostring(PTNative_SteamCreateLobby(limit)))
 end
 

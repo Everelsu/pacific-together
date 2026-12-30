@@ -1,5 +1,6 @@
 -- Remote Rogue: one skinned ALS mesh per player. Retain the former procedural
 -- body as a compatibility fallback when the new PacificTogether.pak is missing.
+local UEHelpers = require("UEHelpers")
 local common = require("common")
 local log = common.log
 
@@ -883,7 +884,7 @@ do
     end)
     function M.aimOf(char)
         if valid(char) then
-            local key = char:GetFullName()
+            local key = char:GetAddress()
             local pid = aimSync.ids[key]
             if not pid or pid < 0 then
                 pid = net.idOf(char)
@@ -896,6 +897,37 @@ do
         end
         return valid(char) and char:GetBaseAimRotation() or { Pitch = 0, Yaw = 0, Roll = 0 }
     end
+end
+
+local FN_HEAD = FName("head")
+local FN_FOOT = { _l = FName("foot_l"), _r = FName("foot_r") }
+local FN_BALL = { _l = FName("ball_l"), _r = FName("ball_r") }
+local FN_HAND = { _l = FName("hand_l"), _r = FName("hand_r") }
+local D2R, R2D = math.pi / 180, 180 / math.pi
+local function rotToQuat(r)
+    local sp, cp = math.sin(r.Pitch * 0.5 * D2R), math.cos(r.Pitch * 0.5 * D2R)
+    local sy, cy = math.sin(r.Yaw   * 0.5 * D2R), math.cos(r.Yaw   * 0.5 * D2R)
+    local sr, cr = math.sin(r.Roll  * 0.5 * D2R), math.cos(r.Roll  * 0.5 * D2R)
+    return {
+        X = cr * sp * sy - sr * cp * cy,
+        Y = -cr * sp * cy - sr * cp * sy,
+        Z = cr * cp * sy - sr * sp * cy,
+        W = cr * cp * cy + sr * sp * sy,
+    }
+end
+local function quatToRot(q)
+    local sp = 2 * (q.W * q.Y - q.Z * q.X)
+    local pitch, yaw, roll
+    if math.abs(sp) >= 0.999999 then
+        pitch = sp > 0 and -90 or 90
+        yaw = wrapDeg(2 * math.atan(q.Z, q.W) * R2D)
+        roll = 0
+    else
+        pitch = math.asin(math.max(-1, math.min(1, -sp))) * R2D
+        yaw = wrapDeg(math.atan(2 * (q.W * q.Z + q.X * q.Y), 1 - 2 * (q.Y * q.Y + q.Z * q.Z)) * R2D)
+        roll = wrapDeg(math.atan(-2 * (q.W * q.X + q.Y * q.Z), 1 - 2 * (q.X * q.X + q.Y * q.Y)) * R2D)
+    end
+    return { Pitch = pitch, Yaw = yaw, Roll = roll }
 end
 
 updateSkin = function(b, now)
@@ -924,21 +956,19 @@ updateSkin = function(b, now)
     b.headPitch = (b.headPitch or 0) + (headPitch - (b.headPitch or 0)) * alpha
     b.headYaw = (b.headYaw or 0) + (headYaw - (b.headYaw or 0)) * alpha
     if math.abs(b.headPitch) > 0.5 or math.abs(b.headYaw) > 0.5 then
-        local hName = FName("head")
-        local hRot = skin:GetBoneRotationByName(hName, 1) -- EBoneSpaces::ComponentSpace (1)
+        local hRot = skin:GetBoneRotationByName(FN_HEAD, 1) -- EBoneSpaces::ComponentSpace (1)
         if hRot then
-            local qBase = kml():Conv_RotatorToTransform(hRot).Rotation
+            local qBase = rotToQuat(hRot)
             local qLook = qmul(axisQ(up, b.headYaw), axisQ({1, 0, 0}, b.headPitch))
             local qFinal = qmul(qLook, qBase)
-            local rFinal = kml():Quat_Rotator(qFinal)
-            skin:SetBoneRotationByName(hName, rFinal, 1)
+            skin:SetBoneRotationByName(FN_HEAD, quatToRot(qFinal), 1)
         end
     end
     if b.sit > 0 then
         local u = b.sit*b.sit*(3-2*b.sit)
         for _,side in ipairs({"_l","_r"}) do
-            skin:ResetBoneTransformByName(FName("foot"..side))
-            skin:ResetBoneTransformByName(FName("ball"..side))
+            skin:ResetBoneTransformByName(FN_FOOT[side])
+            skin:ResetBoneTransformByName(FN_BALL[side])
             bendPair(skin,"pelvis","thigh"..side,"calf"..side,swing(THIGH_UP*u),swing(-KNEE_BACK*u))
         end
     end
@@ -966,16 +996,15 @@ updateSkin = function(b, now)
         for _,side in ipairs({"_l","_r"}) do
             local u,f = "upperarm"..side,"lowerarm"..side
             if b.turns[u] then
-                skin:ResetBoneTransformByName(FName("hand"..side))
+                skin:ResetBoneTransformByName(FN_HAND[side])
                 bendPair(skin,"spine_03",u,f,b.turns[u],b.turns[f])
             end
         end
         if b.gest and b.gest.kind == "wave" then -- the hand trails the forearm's swing
-            local hand = FName("hand_r")
-            local t = skin:GetBoneTransformByName(hand, 1)
+            local t = skin:GetBoneTransformByName(FN_HAND._r, 1)
             local q = qmul(axisQ({ 0, 1, 0 }, 16 * math.cos((now - b.gest.t0) * 11)),
                 { X = t.Rotation.X, Y = t.Rotation.Y, Z = t.Rotation.Z, W = t.Rotation.W })
-            skin:SetBoneTransformByName(hand, { Translation = { X = t.Translation.X, Y = t.Translation.Y, Z = t.Translation.Z },
+            skin:SetBoneTransformByName(FN_HAND._r, { Translation = { X = t.Translation.X, Y = t.Translation.Y, Z = t.Translation.Z },
                 Rotation = q, Scale3D = ID.Scale3D }, 1)
         end
     end
@@ -985,12 +1014,27 @@ end
 
 local moving = {} -- character full name -> body while its legs fold or unfold
 local armActive = {} -- character full name -> body while driving or gesturing
+local skinTick = 0
 LoopInGameThreadWithDelay(16, function()
+    skinTick = skinTick + 1
+    local pc = UEHelpers.GetPlayerController()
+    local me = valid(pc) and pc.Pawn or nil
+    local myLoc = valid(me) and me:K2_GetActorLocation() or nil
+    local tNow = os.clock()
     for key,b in pairs(bodies) do
         if b.skin then
             if valid(b.char) and valid(b.skin) and valid(b.char.Mesh) then
-                local ok,err = pcall(updateSkin,b,os.clock())
-                if not ok and not b.reported then log("PT|error survivor pose %s",tostring(err)); b.reported=true end
+                -- Throttle remote survivor pose copy to 30 Hz when > 25 m away (saves half the bone-copy overhead!)
+                local skipFar = false
+                if myLoc and (skinTick % 2 == 1) and b.sit == 0 and not b.drv and not b.gest then
+                    local bl = b.char:K2_GetActorLocation()
+                    local dx, dy, dz = bl.X - myLoc.X, bl.Y - myLoc.Y, bl.Z - myLoc.Z
+                    if dx * dx + dy * dy + dz * dz > 2500 * 2500 then skipFar = true end
+                end
+                if not skipFar then
+                    local ok,err = pcall(updateSkin,b,tNow)
+                    if not ok and not b.reported then log("PT|error survivor pose %s",tostring(err)); b.reported=true end
+                end
             else
                 if valid(b.skin) then b.skin:DestroyComponent() end
                 bodies[key]=nil
