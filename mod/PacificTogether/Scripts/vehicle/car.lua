@@ -7,7 +7,7 @@ local net = require("net")
 local log = common.log
 local ov = require("overlay")
 
-local M = {}
+local M = { cabin = require("car_cabin") }
 -- PlayerCarState as the HOST's own state: 0 while we hold it at 1 for a guest driver (M.lift, see the junction lift below)
 M.lift = false
 local hostRiding = false
@@ -24,7 +24,38 @@ end
 local NONE = FName("None")
 local PREFIX = "/Game/Gameplay/Inventory/Items/"
 local COMP = "/Game/Gameplay/Inventory/GenericItemProperties/Components/"
-local SPOTS = { D = { X = 46.2, Y = -45.8, Z = -12.3 }, P = { X = 46.2, Y = 45.8, Z = -12.3 }, R = { X = -45, Y = -43, Z = -12.3 } }
+local SPOTS = {
+    D  = { X = 46.2,  Y = -45.8, Z = -12.3 },
+    P  = { X = 46.2,  Y = 45.8,  Z = -12.3 },
+    RL = { X = -45.0, Y = -45.8, Z = -12.3 },
+    RR = { X = -45.0, Y = 45.8,  Z = -12.3 },
+    R  = { X = -45.0, Y = -45.8, Z = -12.3 }, -- legacy alias for RL
+}
+M.SEAT_META = {
+    D  = { code = "D", side = -1, rear = false, door = "SLOT_FrontLeftDoor",  sockX = 26.63,  exitX = -49.29, h1X = 58.0023, h2X = 54.7166, hlX = 0.0 },
+    P  = { code = "P", side =  1, rear = false, door = "SLOT_FrontRightDoor", sockX = 26.63,  exitX = -49.29, h1X = 58.0023, h2X = 54.7166, hlX = 0.0 },
+    RL = { code = "L", side = -1, rear = true,  door = "SLOT_RearLeftDoor",   sockX = -64.50, exitX = -115.0, h1X = -33.20,  h2X = -36.50,  hlX = -91.2 },
+    RR = { code = "R", side =  1, rear = true,  door = "SLOT_RearRightDoor",  sockX = -64.50, exitX = -115.0, h1X = -33.20,  h2X = -36.50,  hlX = -91.2 },
+}
+function M.seatFromLocal(l)
+    if not l then return "D" end
+    if M.cabin.four and l.X < -5 then return (l.Y < 0) and "RL" or "RR" end
+    return (l.Y > 0) and "P" or "D"
+end
+function M.isSeatOcc(occ, seat)
+    local info = M.SEAT_META[seat]
+    return info ~= nil and occ ~= nil and occ:find(info.code, 1, true) ~= nil
+end
+function M.seatEnabled(s)
+    local info = M.SEAT_META[s]
+    return info and (not info.rear or M.cabin.ready)
+end
+function M.pickFreeSeatFromOcc(occ, want)
+    for _, s in ipairs({ want or "P", "P", "RL", "RR", "D" }) do
+        if M.seatEnabled(s) and not M.isSeatOcc(occ, s) then return s end
+    end
+    return nil
+end
 
 -- helpers -------------------------------------------------------------------------------------------------------------
 
@@ -563,23 +594,35 @@ function M.setTopLight(car, cm, want)
 end
 
 function M.applySeatSideSockets(car, me, seat)
-    if not valid(car) or (seat ~= "D" and seat ~= "P") then return end
-    local sign = seat == "P" and 1 or -1
+    local info = M.SEAT_META[seat]
+    if not (valid(car) and info) then return end
+    M.rearSocket = info.rear
+    local sign = info.side
     pcall(function()
-        if valid(car.TempSocket_Seat) then car.TempSocket_Seat:K2_SetRelativeLocation(vec(26.63, sign * 45.81, -15.56), false, {}, true) end
-        if valid(car.TempExitLocation) then car.TempExitLocation:K2_SetRelativeLocation(vec(-49.29, sign * 168.16, 13.83), false, {}, true) end
-        if valid(car.TempExitLocation_StartTrace) then car.TempExitLocation_StartTrace:K2_SetRelativeLocation(vec(-49.29, sign * 168.16, 86.22), false, {}, true) end
-        if valid(car.UICollision_ExitHandle) then car.UICollision_ExitHandle:K2_SetRelativeLocation(vec(58.0023, sign * 90.7942, 12.1959), false, {}, true) end
-        if valid(car.UICollision_ExitHandle2) then car.UICollision_ExitHandle2:K2_SetRelativeLocation(vec(54.7166, sign * 90.7943, 44.0970), false, {}, true) end
+        if valid(car.TempSocket_Seat) then car.TempSocket_Seat:K2_SetRelativeLocation(vec(info.sockX, sign * 45.81, -15.56), false, {}, true) end
+        if valid(car.TempExitLocation) then car.TempExitLocation:K2_SetRelativeLocation(vec(info.exitX, sign * 168.16, 13.83), false, {}, true) end
+        if valid(car.TempExitLocation_StartTrace) then car.TempExitLocation_StartTrace:K2_SetRelativeLocation(vec(info.exitX, sign * 168.16, 86.22), false, {}, true) end
+        if valid(car.UICollision_ExitHandle) then car.UICollision_ExitHandle:K2_SetRelativeLocation(vec(info.h1X, sign * 90.7942, 12.1959), false, {}, true) end
+        if valid(car.UICollision_ExitHandle2) then car.UICollision_ExitHandle2:K2_SetRelativeLocation(vec(info.h2X, sign * 90.7943, 44.0970), false, {}, true) end
         if valid(car.DoorInteriorHighlightMesh) then
-            car.DoorInteriorHighlightMesh:K2_SetRelativeLocation(vec(0.0, sign == 1 and 188.236 or 0.0, -20.0), false, {}, true)
+            car.DoorInteriorHighlightMesh:K2_SetRelativeLocation(vec(info.hlX, sign == 1 and 188.236 or 0.0, -20.0), false, {}, true)
             car.DoorInteriorHighlightMesh:SetRelativeScale3D(vec(1.0, sign == 1 and -1.0 or 1.0, 1.0))
         end
         if valid(me) then
-            local door = doorParts(car)[seat == "D" and "SLOT_FrontLeftDoor" or "SLOT_FrontRightDoor"]
+            local door = doorParts(car)[info.door]
             if valid(door) then me.OptionalTriggeringDoorRef = door end
         end
     end)
+end
+
+-- The pak preserves a negative seat X while CommandEnterCar runs. Release it
+-- once back on foot so the next front entry can select either side again.
+function M.releaseRearSocket(car, me, cm)
+    if not M.rearSocket or not valid(me) or not valid(cm) or not valid(car) then return end
+    if now() < (M.enteringRearUntil or 0) or cm.PlayerCarState ~= 0
+        or same(me:GetAttachParentActor(), car) then return end
+    M.enteringRearSeat = nil
+    M.applySeatSideSockets(car, nil, "D")
 end
 
 M.doorLocalUntil = {}
@@ -732,7 +775,7 @@ end
 RegisterLoadMapPreHook(function() limitGuestCameraLag(nil) end)
 
 function M.recoverPassengerLook(pc, me, car, cm)
-    if not (M.isRiding() and riding.seat == "P" and cm and cm.PlayerCarState == 1)
+    if not (M.isRiding() and riding.seat ~= "D" and cm and cm.PlayerCarState == 1)
         or pc.bShowMouseCursor or not same(pc:GetViewTarget(), car)
         or riding.lookReady or not same(me:GetAttachParentActor(), car) then return end
     riding.lookReady = true
@@ -793,16 +836,18 @@ RegisterLoadMapPreHook(function()
         local me = car and hostCharacter(car)
         local attached = valid(me) and same(me:GetAttachParentActor(), car)
         if attached then
-            local locY = toLocal(car, me:K2_GetActorLocation()).Y
-            returnDriver = locY < 0
-            M.prevHostSeat = locY > 0 and "P" or "D"
+            local s = M.seatFromLocal(toLocal(car, me:K2_GetActorLocation()))
+            returnDriver = (s == "D")
+            M.prevHostSeat = s
         end
         M.prevHadGuestDriver = driverGuest ~= nil
     elseif common.netMode() == "client" then
         M.prevGuestSeat = riding and riding.seat or nil
     end
+    M.cabin.reset()
+    M.rearSocket = false
     M.zoneHostSeatApplied, M.pendingReenter, M.carCtrlLease, M.carCtrlScanAt = false, nil, nil, 0
-    M.enterTimelineUntil = 0
+    M.enterTimelineUntil, M.enteringRearSeat, M.enteringRearUntil, M.hostSeat = 0, nil, 0, nil
     M.hostLights, M.hostWipers, M.wiperPendingUntil, M.hostTopLight = nil, nil, nil, nil
     M.gearAnimUntil, M.ignAnimUntil, M.carBaselineDone, M.topLightHold = 0, 0, false, 0
     M.hostGearTarget, M.hostGearAnimUntil, M.animApplying, M.lastObservedGear = nil, 0, false, nil
@@ -814,16 +859,19 @@ RegisterLoadMapPreHook(function()
 end)
 
 -- Block entering an occupied seat by muting CommandEnterCar on our own pawn whenever we stand on the occupied side.
--- Unlike muting the door (whose Ubergraph jumps to EnterCar internally), muting CommandEnterCar on PDP_MainCharacter
--- intercepts 100% of entry paths (closed door, open doorway, and doorless EmptyDoor) while keeping door open/shut/remove working!
-local function syncOccupiedEntry(car, me, blockD, blockP)
+-- When a front seat is occupied, still allow entry if a rear seat (RL/RR) is free (our E-handler redirects cleanly to rear!).
+local function syncOccupiedEntry(car, me, blockD, blockP, blockRL, blockRR)
     if not (valid(car) and valid(me) and PTNative_Mute) then return end
     local onFoot = not same(me:GetAttachParentActor(), car) and not guestExitingNative
     local wantBlock = false
-    if onFoot and (blockD or blockP) then
+    if onFoot and (blockD or blockP or blockRL or blockRR) then
         local ok, l = pcall(toLocal, car, me:K2_GetActorLocation())
         if ok and l and math.abs(l.X) < 350 and math.abs(l.Y) < 320 then
-            wantBlock = (l.Y > 0 and blockP) or (l.Y < 0 and blockD)
+            if l.X < -5 then
+                wantBlock = (l.Y < 0 and blockRL) or (l.Y >= 0 and blockRR)
+            else
+                wantBlock = (l.Y > 0 and blockP) or (l.Y <= 0 and blockD)
+            end
         end
     end
     local addr = me:GetAddress()
@@ -839,7 +887,7 @@ local function syncOccupiedEntry(car, me, blockD, blockP)
 end
 net.on("g.car.occ", function(_, data)
     if common.netMode() ~= "client" then return end
-    remoteOcc = data or ""
+    remoteOcc = M.cabin.receive(data or "")
 end)
 function M.remoteOcc() return remoteOcc end
 
@@ -849,6 +897,10 @@ local function hostTick()
     restoreDriverOnGarageReturn()
     hostHooks()
     local guests = net.guests()
+    M.cabin.host(require("session").lobbySettings(), #guests)
+    local car = theCar(true)
+    M.cabin.apply(car, valid, log)
+    if M.rearSocket and car then M.releaseRearSocket(car, hostCharacter(car), carManager()) end
     if #guests == 0 then
         if entryBlockedAddr then
             local pc = localPC()
@@ -858,7 +910,7 @@ local function hostTick()
         seated, exits = {}, {}
         return
     end
-    local car, cm = theCar(true), carManager()
+    local cm = carManager()
     if not car or not cm then return end
     protectCarDoors(car)
     local hpc = localPC()
@@ -868,50 +920,67 @@ local function hostTick()
         hme = mgr and mgr.CharacterActor
     end
     local attached = valid(hme) and same(hme:GetAttachParentActor(), car)
-    -- If host was passenger before transitioning into a zone, the engine spawns the host in the driver's seat.
-    -- Mirror the host back onto the passenger seat natively so the driver's seat stays free for the guest!
-    if M.prevHostSeat == "P" and not M.zoneHostSeatApplied and attached and valid(hme) and cm.PlayerCarState == 1 then
-        local where = toLocal(car, hme:K2_GetActorLocation())
-        if where.Y < 0 then
+    -- If host was passenger (P/RL/RR) before transitioning into a zone, the engine spawns the host in the driver's seat.
+    -- Mirror the host back onto their seat natively so the driver's seat stays free for the guest!
+    if (M.prevHostSeat == "P" or M.prevHostSeat == "RL" or M.prevHostSeat == "RR") and not M.zoneHostSeatApplied and attached and valid(hme) and cm.PlayerCarState == 1 then
+        local targetSeat = M.prevHostSeat
+        local curS = M.seatFromLocal(toLocal(car, hme:K2_GetActorLocation()))
+        if curS ~= targetSeat then
             M.zoneHostSeatApplied = true
             pcall(function()
-                hme:K2_SetActorRelativeLocation(vec(where.X, SPOTS.P.Y, where.Z), false, {}, true)
-                M.applySeatSideSockets(car, hme, "P")
+                local sp = SPOTS[targetSeat]
+                hme:K2_SetActorRelativeLocation(vec(sp.X, sp.Y, sp.Z), false, {}, true)
+                M.applySeatSideSockets(car, hme, targetSeat)
                 local resolved = {}
                 hme:GetCarAttachTransformForCharacter(resolved)
                 if resolved.Transform then hme:K2_HandleSetCharacterLocation(resolved.Transform, false, true) end
-                M.applySeatSideSockets(car, hme, "P")
+                M.applySeatSideSockets(car, hme, targetSeat)
                 hostRiding = true
-                log("PT|car zone transition: restored host to passenger seat")
+                M.hostSeat = targetSeat
+                log("PT|car zone transition: restored host to %s seat", targetSeat)
             end)
         else
             M.zoneHostSeatApplied = true
         end
     end
-    local nativePass = not same(hpc and hpc.Pawn, car) and attached and (toLocal(car, hme:K2_GetActorLocation()).Y > 0)
+    local hSeat = nil
+    if attached then
+        if M.enteringRearSeat and now() < (M.enteringRearUntil or 0) then
+            hSeat = M.enteringRearSeat
+        elseif same(hpc and hpc.Pawn, car) then
+            hSeat = "D"
+        else
+            hSeat = M.seatFromLocal(toLocal(car, hme:K2_GetActorLocation()))
+        end
+    elseif M.hs(cm) ~= 0 then
+        hSeat = "D"
+    end
+    local nativePass = (hSeat == "P" or hSeat == "RL" or hSeat == "RR")
+    M.hostSeat = hSeat
     if nativePass ~= hostRiding then
         hostRiding = nativePass
-        log("PT|car host seat -> %s", hostRiding and "passenger" or "none/driver")
+        log("PT|car host seat -> %s", hSeat or "none")
     end
-    local hostInD = (attached and not hostRiding) or M.hs(cm) ~= 0
-    local hostInP = hostRiding
-    local guestInD, guestInP = false, false
+    local occBy = { D = hSeat == "D", P = hSeat == "P", RL = hSeat == "RL", RR = hSeat == "RR" }
+    local guestIn = { D = false, P = false, RL = false, RR = false }
     for _, gpc in ipairs(guests) do
         local gc = valid(gpc) and gpc.Pawn
         if valid(gc) then
             softenCarInteraction(gc, car)
             local s = seated[gc:GetFullName()]
-            if s == "D" then guestInD = true elseif s == "P" then guestInP = true end
+            if s and guestIn[s] ~= nil then guestIn[s] = true; occBy[s] = true end
         end
     end
-    if not guestInD then driverGuest = nil end
-    syncOccupiedEntry(car, hme, guestInD, guestInP)
+    if not guestIn.D then driverGuest = nil end
+    syncOccupiedEntry(car, hme, guestIn.D, guestIn.P, guestIn.RL, guestIn.RR)
     for _, gpc in ipairs(guests) do
         local gc = valid(gpc) and gpc.Pawn
         local gSeat = valid(gc) and seated[gc:GetFullName()] or nil
-        local occ = ""
-        if hostInD or (guestInD and gSeat ~= "D") then occ = occ .. "D" end
-        if hostInP or (guestInP and gSeat ~= "P") then occ = occ .. "P" end
+        local occ = M.cabin.ready and "4:" or ""
+        if (hSeat == "D") or (guestIn.D and gSeat ~= "D") then occ = occ .. "D" end
+        if (hSeat == "P") or (guestIn.P and gSeat ~= "P") then occ = occ .. "P" end
+        if (hSeat == "RL") or (guestIn.RL and gSeat ~= "RL") then occ = occ .. "L" end
+        if (hSeat == "RR") or (guestIn.RR and gSeat ~= "RR") then occ = occ .. "R" end
         local key = gpc:GetAddress()
         if not lastOccSent[key] or lastOccSent[key].value ~= occ or now() - lastOccSent[key].at > 5 then
             lastOccSent[key] = {value = occ, at = now()}
@@ -970,15 +1039,17 @@ local function seat(char, car, spot)
     log("PT|car seated %s at %.1f,%.1f,%.1f", char:GetFullName(), lp.X, lp.Y, lp.Z)
 end
 
--- host: the seat a guest gets: the wanted one when free, else the passenger seat, else the rear one; nil when the car is full
+-- host: the seat a guest gets: the wanted one when free, else P, RL, RR, D; nil when all 4 seats are full
 function SPOTS.free(char, want)
     local here, taken, me = {}, {}, char:GetFullName()
     for _, g in ipairs(net.guests()) do local c = g.Pawn; if valid(c) then here[c:GetFullName()] = true end end
     for name, spot in pairs(seated) do if name ~= me and here[name] then taken[spot] = true end end
-    if hostRiding then taken.P = true end
+    if M.hostSeat then taken[M.hostSeat] = true end
     local cm = carManager()
     if cm and M.hs(cm) ~= 0 then taken.D = true end
-    for _, spot in ipairs({ want, "P", "R" }) do if spot and not taken[spot] then return spot end end
+    for _, spot in ipairs({ want or "P", "P", "RL", "RR", "D" }) do
+        if M.seatEnabled(spot) and not taken[spot] then return spot end
+    end
 end
 
 local function guestChar(pc)
@@ -1153,13 +1224,14 @@ local function beginExit(char, car)
     local id = char:GetFullName()
     local spot = seated[id]
     if not spot then return end
-    local state = {side = spot == "D" and -1 or 1, at = now()}
+    local info = M.SEAT_META[spot] or M.SEAT_META.P
+    local state = { side = info.side, rear = info.rear, at = now() }
     seated[id], exits[id] = nil, state
     if driverGuest == id then driverGuest = nil end
     char:SetActorEnableCollision(false)
     char.CharacterMovement:DisableMovement()
     char:K2_DetachFromActor(1, 1, 1)
-    char:K2_SetActorLocation(toWorld(car, vec(-45, state.side*185, 15)), false, {}, true)
+    char:K2_SetActorLocation(toWorld(car, vec(info.rear and -115 or -45, state.side * 185, 15)), false, {}, true)
     sitPose(char, false)
 end
 
@@ -1168,7 +1240,11 @@ net.on("g.car.nativeSeat", function(pc, data)
     local char, car = guestChar(pc), theCar(true)
     if not (char and car) then return end
     local id = char:GetFullName()
-    if data == "D" or data == "P" then
+    if M.SEAT_META[data] then
+        if not M.seatEnabled(data) then
+            net.toGuest(pc, "g.car.seatAck", "!" .. data)
+            return
+        end
         if seated[id] ~= data then
             local l = toLocal(car, char:K2_GetActorLocation())
             if SPOTS.free(char, data) ~= data or math.abs(l.X)>450 or math.abs(l.Y)>420 or math.abs(l.Z)>300 then
@@ -1898,7 +1974,7 @@ end
 
 net.on("g.car.reenter", function(_, seat)
     if common.netMode() ~= "client" then return end
-    if seat ~= "D" and seat ~= "P" then return end
+    if not M.SEAT_META[seat] then return end
     M.pendingReenter = seat
     log("PT|car queued native zone reenter -> %s", seat)
 end)
@@ -1981,12 +2057,11 @@ net.on("g.car.seatAck", function(_, data)
     if data == riding.seat then
         riding.confirmed = true
     elseif data == "!" .. riding.seat then
-        -- During zone load the engine spawns the guest in D even when the host is in D:
-        -- shift seamlessly inside the cabin to the free front seat instead of playing Exit Car!
-        local alt = riding.seat == "D" and "P" or "D"
-        if now() < (M.zoneGraceUntil or 0) and not remoteOcc:find(alt, 1, true) then
+        -- During zone load (or when a front seat fills right as we enter), shift seamlessly inside the cabin to any free seat (P -> RL -> RR -> D)!
+        local alt = M.pickFreeSeatFromOcc(remoteOcc, riding.seat == "D" and "P" or (riding.seat == "P" and "RL" or "RR"))
+        if alt and alt ~= riding.seat and (now() < (M.zoneGraceUntil or 0) or alt == "RL" or alt == "RR") then
             M.pendingReenter = alt
-            log("PT|car seat %s occupied on zone load -> shifting seamlessly to %s", riding.seat, alt)
+            log("PT|car seat %s occupied -> shifting seamlessly to %s", riding.seat, alt)
             return
         end
         ov.post("Seat occupied", "warn", "car.full")
@@ -2016,6 +2091,8 @@ local function hookAll()
                     M.doorLocalUntil = M.doorLocalUntil or {}
                     M.doorLocalUntil["SLOT_FrontLeftDoor"] = math.max(M.doorLocalUntil["SLOT_FrontLeftDoor"] or 0, now() + 2.5)
                     M.doorLocalUntil["SLOT_FrontRightDoor"] = math.max(M.doorLocalUntil["SLOT_FrontRightDoor"] or 0, now() + 2.5)
+                    M.doorLocalUntil["SLOT_RearLeftDoor"] = math.max(M.doorLocalUntil["SLOT_RearLeftDoor"] or 0, now() + 2.5)
+                    M.doorLocalUntil["SLOT_RearRightDoor"] = math.max(M.doorLocalUntil["SLOT_RearRightDoor"] or 0, now() + 2.5)
                 end
                 if PTNative_Mute then
                     seatMutedAddr = me:GetAddress()
@@ -2039,10 +2116,10 @@ local function hookAll()
                 doorHold = now() + 4.2
                 local car = theCar(false)
                 if car then
-                    -- Guarantee TempSocket_Seat / TempExitLocation / OptionalTriggeringDoorRef match our seat side
-                    -- (prevents post-transition first exit through passenger seat from clipping the closed passenger door!)
+                    -- Guarantee TempSocket_Seat / TempExitLocation / OptionalTriggeringDoorRef match our seat (D/P/RL/RR)
                     M.applySeatSideSockets(car, pc.Pawn, riding.seat)
-                    local slot = (riding and riding.seat == "D") and "SLOT_FrontLeftDoor" or "SLOT_FrontRightDoor"
+                    local info = M.SEAT_META[riding.seat] or M.SEAT_META.P
+                    local slot = info.door
                     M.doorLocalUntil = M.doorLocalUntil or {}
                     M.doorLocalUntil[slot] = math.max(M.doorLocalUntil[slot] or 0, now() + 4.2)
                     if M.dw.markOpen then M.dw.markOpen(slot) end
@@ -2310,6 +2387,7 @@ local function guestTick()
     end
     local car = theCar(false)
     if not car then limitGuestCameraLag(nil); return end
+    if M.cabin.received then M.cabin.apply(car, valid, log) end
     hookAll()
     local c0 = #localCopies()
     if c0 > 0 then dedupe(car) end
@@ -2345,6 +2423,7 @@ local function guestTick()
     local me = pc and pc.Pawn
     local guestCameraArm
     if valid(me) then
+        M.releaseRearSocket(car, me, cm)
         -- Q00 ends on foot. The guest's local garage load can put its pawn
         -- in the wagon before the replicated spawn reaches the crash site.
         local story = package.loaded.cutscene
@@ -2365,14 +2444,12 @@ local function guestTick()
             return
         end
         -- If guest was seated before a map transition (including returning from a run to Garage!) and spawned on foot, re-enter natively
-        if M.prevGuestSeat and not M.pendingReenter and not guestExitingNative and not same(me:GetAttachParentActor(), car) then
+        if M.prevGuestSeat and M.cabin.received and not M.pendingReenter and not guestExitingNative and not same(me:GetAttachParentActor(), car) then
             local w = world()
             local wn = valid(w) and w:GetFName():ToString() or ""
             if wn ~= "" and wn ~= "RB_MainMenu" then
                 local want = M.prevGuestSeat
-                local dBusy = remoteOcc:find("D", 1, true) ~= nil
-                local pBusy = remoteOcc:find("P", 1, true) ~= nil
-                local pick = (want == "D" and not dBusy) and "D" or ((want == "P" and not pBusy) and "P" or (not pBusy and "P" or (not dBusy and "D" or nil)))
+                local pick = M.pickFreeSeatFromOcc(remoteOcc, want)
                 if pick then
                     M.prevGuestSeat = nil
                     M.pendingReenter = pick
@@ -2380,18 +2457,19 @@ local function guestTick()
                 end
             end
         end
-        -- Seamless seat placement after zone transition (no exit/re-enter animation!)
-        if M.pendingReenter and not guestExitingNative then
+        -- Seamless seat placement after zone transition or rear-seat redirect (no exit/re-enter animation!)
+        if M.pendingReenter and M.seatEnabled(M.pendingReenter) and not guestExitingNative then
             local seat = M.pendingReenter
             M.pendingReenter = nil
             M.prevGuestSeat = nil
             pcall(function()
                 M.unlockCamera(pc, me)
-                local door = doorParts(car)[seat == "D" and "SLOT_FrontLeftDoor" or "SLOT_FrontRightDoor"]
+                local info = M.SEAT_META[seat] or M.SEAT_META.P
+                local sp = SPOTS[seat] or SPOTS.P
+                local door = doorParts(car)[info.door]
                 if same(me:GetAttachParentActor(), car) and valid(cm) and cm.PlayerCarState == 1 then
                     -- Already in native car mode (PlayerCarState == 1): shift seat/camera/exit-handle/sockets in-place!
-                    local where = toLocal(car, me:K2_GetActorLocation())
-                    me:K2_SetActorRelativeLocation(vec(where.X, SPOTS[seat].Y, where.Z), false, {}, true)
+                    me:K2_SetActorRelativeLocation(vec(sp.X, sp.Y, sp.Z), false, {}, true)
                     M.applySeatSideSockets(car, me, seat)
                     local resolved = {}
                     me:GetCarAttachTransformForCharacter(resolved)
@@ -2405,13 +2483,12 @@ local function guestTick()
                 else
                     -- Pawn is on foot OR raw-attached by replication with PlayerCarState == 0: run native teleport CommandEnterCar!
                     if same(me:GetAttachParentActor(), car) then me:K2_DetachFromActor(1, 1, 1) end
-                    local side = seat == "D" and -1 or 1
                     if entryBlockedAddr == me:GetAddress() and PTNative_Unmute then
                         entryBlockedAddr = nil
                         pcall(PTNative_Unmute, me:GetAddress())
                     end
                     M.applySeatSideSockets(car, me, seat)
-                    me:K2_SetActorLocation(toWorld(car, vec(0, side * 165, 20)), false, {}, true)
+                    me:K2_SetActorLocation(toWorld(car, vec(info.rear and -90 or 0, info.side * 165, 20)), false, {}, true)
                     me:CommandEnterCar(true, door, false)
                     M.applySeatSideSockets(car, me, seat)
                     M.ensureCarCamera(pc, me, car, cm)
@@ -2428,7 +2505,7 @@ local function guestTick()
         end
         softenCarInteraction(me, car)
         protectCarDoors(car)
-        syncOccupiedEntry(car, me, remoteOcc:find("D", 1, true) ~= nil, remoteOcc:find("P", 1, true) ~= nil)
+        syncOccupiedEntry(car, me, M.isSeatOcc(remoteOcc, "D"), M.isSeatOcc(remoteOcc, "P"), M.isSeatOcc(remoteOcc, "RL"), M.isSeatOcc(remoteOcc, "RR"))
         -- Native PacificTogether.pak seating: never mute CommandEnterCar / Exit Car (unless seat is occupied)!
         -- Mute OnRep_ReplicatedMovement + OnRep_AttachmentReplication while seated & exiting so server pawn replication
         -- cannot jitter the camera or teleport the guest back into the car during ExitCarTimeline.
@@ -2437,9 +2514,13 @@ local function guestTick()
         pcall(function() enteringSmooth = valid(me.EnterCarTimeline) and me.EnterCarTimeline:IsPlaying() end)
         local curSeat = ""
         if attached and not guestExitingNative then
-            -- The role stays fixed through bumps and pose corrections until the pawn exits.
-            curSeat = riding and riding.car == car:GetFullName() and riding.seat
-                or (toLocal(car, me:K2_GetActorLocation()).Y > 0 and "P" or "D")
+            if M.enteringRearSeat and now() < (M.enteringRearUntil or 0) then
+                curSeat = M.enteringRearSeat
+            else
+                -- The role stays fixed through bumps and pose corrections until the pawn exits.
+                curSeat = riding and riding.car == car:GetFullName() and riding.seat
+                    or M.seatFromLocal(toLocal(car, me:K2_GetActorLocation()))
+            end
         end
         if curSeat ~= lastNativeSeat then
             lastNativeSeat = curSeat
@@ -2489,7 +2570,7 @@ local function guestTick()
             net.toHost("g.car.nativeSeat", riding.seat)
         end
         M.recoverPassengerLook(pc, me, car, cm)
-        if (curSeat == "P" or curSeat == "D") and not enteringSmooth and now() > (M.enterTimelineUntil or 0)
+        if M.SEAT_META[curSeat] and not enteringSmooth and now() > (M.enterTimelineUntil or 0)
             and same(pc:GetViewTarget(), car) and valid(car.FirstPersonCamera) and car.FirstPersonCamera:IsActive() then
             guestCameraArm = car.SpringArm_CameraCalc
         end
@@ -2523,6 +2604,106 @@ local function guestTick()
         net.toHost("g.car.hello")
     end
 end
+
+-- 3rd & 4th player rear seats (RL / RR): native CommandEnterCar with rear sockets, camera, and rear door handles
+function M.enterRearSeat(car, me, seat)
+    if not M.cabin.ready then return false end
+    local info = M.SEAT_META[seat]
+    if not (valid(car) and valid(me) and info and info.rear) then return false end
+    local addr = me:GetAddress()
+    if entryBlockedAddr == addr and PTNative_Unmute then
+        entryBlockedAddr = nil
+        pcall(PTNative_Unmute, addr)
+    end
+    M.rearEnterAt = now()
+    M.enteringRearSeat = seat
+    M.enteringRearUntil = now() + 2.2
+    M.doorLocalUntil = M.doorLocalUntil or {}
+    M.doorLocalUntil[info.door] = math.max(M.doorLocalUntil[info.door] or 0, now() + 2.8)
+    doorHold = math.max(doorHold, now() + 2.8)
+    local door = doorParts(car)[info.door]
+    M.applySeatSideSockets(car, me, seat)
+    pcall(function() me:CommandEnterCar(false, door, false) end)
+    for _, ms in ipairs({ 150, 650, 1250 }) do
+        common.defer(ms, function()
+            local isHost = common.netMode() == "listen"
+            local c2 = theCar(isHost)
+            local pc2 = localPC()
+            local me2 = isHost and (c2 and hostCharacter(c2)) or (pc2 and pc2.Pawn)
+            if valid(c2) and valid(me2) and same(me2:GetAttachParentActor(), c2) then
+                local curS = isHost and M.hostSeat or (riding and riding.seat)
+                if curS == seat or now() < (M.enteringRearUntil or 0) then
+                    M.applySeatSideSockets(c2, me2, seat)
+                end
+            end
+        end)
+    end
+    ov.post(seat == "RL" and "Rear left seat" or "Rear right seat", "info", "car.rear")
+    log("PT|car entering rear seat %s", seat)
+    return true
+end
+
+common.onKey("E", function()
+    if not M.cabin.ready then return end
+    if not safety.active() or now() - (M.rearEnterAt or 0) < 0.8 then return end
+    local mode = common.netMode()
+    if mode ~= "client" and mode ~= "listen" then return end
+    if mode == "listen" and #net.guests() == 0 then return end
+    local pc = localPC()
+    if not valid(pc) or pc.bShowMouseCursor then return end
+    local isHost = mode == "listen"
+    local car, cm = theCar(isHost), carManager()
+    local me = isHost and (car and hostCharacter(car)) or pc.Pawn
+    if not (valid(car) and valid(me) and valid(cm)) then return end
+    if same(me:GetAttachParentActor(), car) or guestExitingNative then return end
+    local okL, l = pcall(toLocal, car, me:K2_GetActorLocation())
+    if not (okL and l) or math.abs(l.Y) > 235 or math.abs(l.Z) > 160 then return end
+
+    local function seatBusy(s)
+        if not isHost then return M.isSeatOcc(remoteOcc, s) end
+        for _, gpc in ipairs(net.guests()) do
+            local gc = valid(gpc) and gpc.Pawn
+            if valid(gc) and seated[gc:GetFullName()] == s then return true end
+        end
+        return false
+    end
+
+    local hm = first("BP_HighlightManager_C")
+    local curHl = valid(hm) and hm.CurrentHighlight or nil
+    local hlOwner = valid(curHl) and curHl:GetOwner() or nil
+
+    -- Case 1: Standing by rear left or rear right door -> enter RL / RR when rear door is open or absent
+    if l.X < -5 and l.X > -195 then
+        local want = (l.Y < 0) and "RL" or "RR"
+        if seatBusy(want) then return end
+        local info = M.SEAT_META[want]
+        local door = doorParts(car)[info.door]
+        local doorOpen = not valid(door)
+        if valid(door) then
+            local o = {}
+            pcall(function() cm:GetDoorState(want == "RL" and 2 or 3, o) end)
+            doorOpen = (o.Open == true)
+        end
+        -- If rear door is closed and player is looking at it, let vanilla E open the door first!
+        if not doorOpen then return end
+        if valid(hlOwner) and not same(hlOwner, car) and not (valid(door) and same(hlOwner, door)) then return end
+        M.enterRearSeat(car, me, want)
+        return
+    end
+
+    -- Case 2: Standing by an occupied front seat -> automatically redirect 3rd/4th player to a free rear seat!
+    if l.X >= -5 and l.X < 185 then
+        local front = (l.Y > 0) and "P" or "D"
+        if not seatBusy(front) then return end
+        local pref = (l.Y < 0) and "RL" or "RR"
+        local alt = (pref == "RL") and "RR" or "RL"
+        local pick = (not seatBusy(pref)) and pref or ((not seatBusy(alt)) and alt or nil)
+        if not pick then return end
+        local fDoor = doorParts(car)[M.SEAT_META[front].door]
+        if valid(hlOwner) and not same(hlOwner, car) and not (valid(fDoor) and same(hlOwner, fDoor)) then return end
+        M.enterRearSeat(car, me, pick)
+    end
+end)
 
 LoopInGameThreadWithDelay(250, function()
     local mode = common.netMode()

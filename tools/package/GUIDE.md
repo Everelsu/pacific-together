@@ -1,63 +1,60 @@
-# Playtester guide
+# Playtester Guide
 
-Developer/friend preview **0.9.8.5**, network protocol **14**. Both players need the same download and the supported Pacific Drive build,
-v1.15.0 (build 21896301). The host owns the world and saves. Mixed DLC ownership is not yet verified.
+Release **0.9.8.5**, network protocol **14**. All players need the same mod build and *Pacific Drive*
+**v1.15.0** (Steam, Windows). The host owns the world and saves.
 
-## Install and connect
+## Install and Connect
 
-Close the game, extract `PacificTogether-<version>.zip`, and open `PacificTogether.exe`. Select the game folder and
-click **Install**. Start Pacific Drive through Steam when the installer finishes.
+Close the game, extract `PacificTogether-<version>.zip`, and run `PacificTogether.exe` (or run
+`install.cmd` for a headless install). Verify the game folder and click **Install**, then launch
+*Pacific Drive* through Steam.
 
-In the game, choose **Multiplayer** below **Play**. Enter a nickname, set the lobby size and visibility, then choose
-**Create lobby** and pick a save. The player limit includes the host.
+In the game, open **Multiplayer** below **Play**. Enter a nickname, set the player limit (2–4) and
+visibility, then choose **Create lobby** and pick a save.
 
-**Steam.** Start both copies through Steam and keep Steam enabled in the host's lobby settings. The guest uses
-Steam's **Join game** or accepts an invite.
+- **Steam (recommended):** Launch both copies through Steam with **Steam** enabled in lobby settings.
+  Guests accept the Steam invite or use **Join game** in Steam Friends.
+- **LAN or Direct IP:** Guests select the host under **Local games** (UDP 37779) or enter the host's
+  IPv4 address (default game port: UDP 7777). Allow the game through Windows Firewall.
 
-**LAN or direct IP.** The guest opens **Multiplayer** and selects a session under **Local games** or enters the
-host's IPv4 address. LAN discovery uses UDP 37779, and the default game port is UDP 7777. Allow the game through
-Windows Firewall on the network used for the session.
+> **Nexus Mods / Vortex package:** The clean Nexus zip excludes executables, scripts, and bundled
+> UE4SS proxy DLLs. Install UE4SS separately, then drop the zip into Vortex or extract `PenDriverPro`
+> into your game root folder.
 
-To install without the launcher, run `install.cmd` from the extracted download, then start
-`PenDriverPro\Binaries\Win64\PenDriverPro-Win64-Shipping.exe` or launch through Steam.
-A game or mod version mismatch refuses the join; a different build number is only logged, and such a pair is untested. See `README.txt` for features and known issues.
+## Custom Music
 
-## Custom music
+Select custom music on the host as usual: the current MP3, WAV, or OGG file is shared automatically
+with guests. Identical local files are reused; different files with the same name stay separate
+(cache limit: 256 MB / 64 songs, max 64 MB per file). Playback position adjusts automatically for
+network latency.
 
-Both players need the updated Lua mod and native DLL for automatic music sharing. Select custom music on the host as
-usual: its currently selected MP3, WAV or OGG is sent to the guest when needed. Wait for **Shared music ready** on the
-first download; then the song restarts for both players. The host chooses the music for the session.
+## Controls
 
-Identical local files are reused. Different files with the same name stay separate; the guest's own music is preserved.
-The received-song cache keeps at most 256 MB / 64 songs and accepts individual files up to 64 MB. Older peers need the song in
-their own music folder, as before. Song timing is approximate; this is file sharing and coordinated playback, not live
-audio streaming.
+- **E** on the driver or passenger door: enter / exit either seat (both host and guest can drive).
+- **E** on the ignition key, shifter, dome light, wipers, headlights, or radio: operate car controls
+  from the driver or passenger seat.
+- **Mouse4 / Mouse5**: Smart Ping — outlines items, containers, or stations in color with their
+  localized name, or marks a world location.
+- **H** *(looking at a teammate up close)*: patch them up (+40% HP, 3 min cooldown).
+- **New game (Prologue):** press **E** to vote to skip the opening credits together.
+- **End** or **F8**: reset stuck guest controls (exits the car if seated).
+- **F9**: Rescue & session menu:
+  - Teleport to teammate, resync with host, reset controls, complete a stuck story task,
+    toggle performance mode, run a 10 s performance check, or manage the lobby.
+- **Host Esc** pauses for all players; **Guest Esc** opens only the guest's menu.
 
-## Controls and playtest
+## Report a Problem
 
-- Either player can drive: open a front door with **E** and get in on that side. Open the door from the seat to get out. From the seat, look at the ignition key, the shifter or the radio and press **E** to start/stop the engine, switch P/D or turn the radio on/off; the radio's panel works as the driver's does.
-- New game: **E** skips the opening for both players.
-- **Mouse4 / Mouse5** (side buttons) ping; **End** or **F8** resets stuck guest controls.
-- **F9** opens the rescue menu when something breaks: **1** teleport to the other player, **2** resync with the host,
-  **3** reset controls, **4** story tasks (press a stuck task's number twice to complete it for both; when a quest is done but
-  the next one never starts, the list offers to start it). **0** goes back, **F9** closes.
-- Host **Esc** pauses both games; guest **Esc** opens their menu.
-- Check garage interactions, a junction transition, scavenging, gateway return, death/failure and leave/rejoin.
-  Record what you actually saw; automated checks do not cover every interaction.
+Open an issue at <https://github.com/Everelsu/pacific-together/issues> with roles, mod version,
+steps to reproduce, and logs from **both** PCs. Use **Collect logs** in `PacificTogether.exe` to
+pack everything into a single zip on your Desktop:
 
-## Report a problem
-
-Include roles, mod version, time, steps, expected/actual behavior and whether it repeats. A short recording helps.
-Use **Copy logs** on each PC to create one Desktop zip with everything: the game's log now and of earlier runs, the mod's own
-log of each of the last 10 runs (however the game was started), engine logs and crashes of the last week, your saves, game
-settings, performance check results and a system summary (`list.txt` in the zip lists it all). Restarting first is fine.
-
-- Main log: `PenDriverPro\Binaries\Win64\ue4ss\UE4SS.log` (**Open log folder**); per-run copies: `ue4ss\Mods\PacificTogether\run-NN.log`.
+- Main log: `PenDriverPro\Binaries\Win64\ue4ss\UE4SS.log` (per-run copies: `Mods\PacificTogether\run-NN.log`).
 - Crash marker: `%LOCALAPPDATA%\PenDriverPro\Saved\Crashes\<crash folder>\PacificTogether-crash.txt`.
-- Report modded-game crashes to this project; the mod disables the game's uploader.
 
-## Backups and uninstall
+## Backups and Uninstall
 
-The first install of each build saves a backup at `Documents\PacificDrive-saves-backup-<date>.zip`.
+The first install of each new build backs up your saves to `Documents\PacificDrive-saves-backup-<date>.zip`.
 To restore, close the game and extract it over `%LOCALAPPDATA%\PenDriverPro\`.
-Uninstall removes the mod's two folders and `PacificTogether.pak`; saves, UE4SS and other mods stay.
+**Uninstall** (via `PacificTogether.exe` or `install.cmd -Uninstall`) removes only Pacific Together
+(`Mods\PacificTogether`, `Mods\PacificTogetherNative`, and `PacificTogether.pak` plus older `.pak` files) — your saves, UE4SS, and other mods are left untouched.

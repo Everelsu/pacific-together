@@ -5,6 +5,8 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ## [Unreleased]
 
+- Two-player lobbies keep the existing wagon interior. In three- and four-player lobbies the tank and battery mounts move behind the bench so passengers can sit in the back (`RL` / `RR` seats). Both layouts ship in the same pak.
+
 ## [0.9.8.5] - 2026-12-30 (preview)
 
 Network protocol **14**. The host and all guests need this same version (a 0.9.8.4 player cannot join).
