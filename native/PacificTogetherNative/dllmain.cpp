@@ -37,7 +37,7 @@ auto pt_blackbox_install() -> void;
 auto pt_blackbox_set_game_thread() -> void;
 auto pt_background_install() -> void; // background.cpp
 
-static constexpr const char* NATIVE_VERSION = "0.9.8.5";
+static constexpr const char* NATIVE_VERSION = "0.9.8.6";
 
 // Lua hot reload (test runs): UE4SS uninstalls a Lua mod on its event loop thread while the game thread keeps firing
 // that mod's hooks (a host with a guest died on the first RestartMod). The game thread waits in an engine tick instead.
@@ -214,7 +214,7 @@ class PacificTogetherNative : public CppUserModBase
     PacificTogetherNative() : CppUserModBase()
     {
         ModName = STR("PacificTogether");
-        ModVersion = STR("0.9.8.5");
+        ModVersion = STR("0.9.8.6");
         ModDescription = STR("Pacific Together native layer");
         ModAuthors = STR("Pacific Together contributors");
         Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native loaded\n"));

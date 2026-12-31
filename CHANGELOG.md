@@ -5,6 +5,10 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 
 ## [Unreleased]
 
+## [0.9.8.6] - 2026-12-31 (preview)
+
+Both players need 0.9.8.6 (protocol 15). Back up your save before updating. This build has not been playtested.
+
 ### Changed
 - Guests can send paint and decal changes to the host. The host checks the installed part, distance and palette, then shares the resulting finish. Replacement parts refresh their finish after installation.
 - Rain, wetness, wind and acid rain audio follow the host. Guests reconnect windshield droplets and wiper spray when the car loads. Only the latest unsent weather sample stays in the queue.

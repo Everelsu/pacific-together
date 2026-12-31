@@ -1,4 +1,4 @@
-Pacific Together 0.9.8.5 - co-op for Pacific Drive (Nexus / Vortex package)
+Pacific Together 0.9.8.6 - co-op for Pacific Drive (Nexus / Vortex package)
 ====================================================================
 
 Needs Pacific Drive v1.15.0 on Steam (build 21896301). Every player in the lobby needs this same version.

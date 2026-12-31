@@ -17,7 +17,7 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Pacific Together Installer")]
 [assembly: System.Reflection.AssemblyProduct("Pacific Together")]
 [assembly: System.Reflection.AssemblyDescription("ARDA Co-op Deployment Terminal for Pacific Drive")]
-[assembly: System.Reflection.AssemblyVersion("0.9.8.5")]
+[assembly: System.Reflection.AssemblyVersion("0.9.8.6")]
 
 static class Pal
 {
@@ -226,7 +226,7 @@ class ArdaHeader : Control
 
         // Right-side ARC telemetry badge
         string verText = string.IsNullOrEmpty(Version) ? "CO-OP BUILD" : "BUILD " + Version.ToUpperInvariant();
-        string subText = "PROTO 14  //  " + StatusTag;
+        string subText = "PROTO 15  //  " + StatusTag;
         using (var fBadge = UI.Mono(9.5f, true))
         using (var fSmall = UI.Mono(8f, false))
         {
@@ -514,7 +514,7 @@ class App : Form
     {
         var stamp = Stamp(Path.Combine(BaseDir, "game"));
         var version = Regex.Match(stamp, @"^PacificTogether-([\d.]+)");
-        return version.Success ? "v" + version.Groups[1].Value : "v0.9.8.5";
+        return version.Success ? "v" + version.Groups[1].Value : "v0.9.8.6";
     }
 
     string GameRoot()

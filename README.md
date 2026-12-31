@@ -2,9 +2,9 @@
 
 Pacific Together adds online co-op for two players to *Pacific Drive*. Share one station wagon, swap drivers, and take the host’s save from the garage into the Zone. You can start with the prologue or load an existing save.
 
-**Playtest build 0.9.8.5** · Windows · *Pacific Drive* 1.15.0 on Steam (build 21896301). Everyone in the lobby needs the same mod build.
+**Playtest build 0.9.8.6** · Windows · *Pacific Drive* 1.15.0 on Steam (build 21896301). Everyone in the lobby needs the same mod build.
 
-[Download the mod](https://github.com/ikeepcalm/pacific-together/releases/tag/v0.9.8.5) · [Changelog](CHANGELOG.md)
+[Download the mod](https://github.com/Everelsu/pacific-together/releases/tag/v0.9.8.6) · [Changelog](CHANGELOG.md)
 
 ## Screenshots
 
