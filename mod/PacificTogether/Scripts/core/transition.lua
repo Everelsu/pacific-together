@@ -423,10 +423,15 @@ net.on("g.trans", function(_, data)
     if OFF or common.netMode() ~= "client" then return end
     if data == "route" or data == "routeend" then M.route(data)
     elseif data == "fade" then
+        local bp = package.loaded["backpack"]
+        if bp and bp.flushNow then pcall(bp.flushNow, "trans-fade") end
         closeRoute()
         if phase == nil then fadeCamera(0, 1, 1.2, true); overlay.post("Host is travelling\226\128\166") end
         if phase ~= "load" then setPhase("fade", "host fades") end
-    elseif data == "load" then hostLoadAt = os.clock(); closeRoute(); setPhase("load", "host loads")
+    elseif data == "load" then
+        local bp = package.loaded["backpack"]
+        if bp and bp.flushNow then pcall(bp.flushNow, "trans-load") end
+        hostLoadAt = os.clock(); closeRoute(); setPhase("load", "host loads")
     elseif data == "go" then hostLoadAt = -999; setPhase(nil, "host says go")
     end
 end)

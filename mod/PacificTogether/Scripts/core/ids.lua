@@ -45,7 +45,14 @@ local VD_BURN = "Burn_2_859FDB90451C36BA2BE1468D46D216D4"
 local VD_IMP  = "Impact_4_B885BEAA4EC53C0160CA52B674EFDAE2"
 local VD_RAD  = "Radiation_6_C36787CB450DBA31C89F229816150CE4"
 local HC_PATH = "/Game/Gameplay/Inventory/GenericItemProperties/Components/BP_HealthComponent.BP_HealthComponent_C"
+local TEMPLATE_PART_PATH = "/Game/Gameplay/Vehicles/Templates/BaseActors/BP_BaseTemplatePart.BP_BaseTemplatePart_C"
 local hcReaderLease
+local templatePartCls
+local function isTemplatePart(actor)
+    if not M.alive(actor) then return false end
+    if not M.alive(templatePartCls) then templatePartCls = StaticFindObject(TEMPLATE_PART_PATH) end
+    return M.alive(templatePartCls) and actor:IsA(templatePartCls)
+end
 local function healthReader(it)
     local actor = it:GetActorManifestation()
     local cls = StaticFindObject(HC_PATH)
@@ -288,7 +295,7 @@ function M.carGauges(it, h, f, b)
 end
 
 -- "path:d12:f7.5" for one item
-local function spec(it, p)
+local function spec(it, p, skipVisDmg)
     local t, w, b = assets(it.Archetype, p), UEHelpers.GetWorld(), bfl()
     local s = p
     for _, pr in ipairs(PROPS) do
@@ -297,7 +304,7 @@ local function spec(it, p)
             if ok and type(v) == "number" then s = s .. ":" .. pr[1] .. string.format(pr[5] and "%.5g" or "%d", v) end
         end
     end
-    if t.IP_Health then
+    if t.IP_Health and not skipVisDmg and not isTemplatePart(it:GetActorManifestation()) then
         pcall(function()
             local hc, tmp = healthReader(it)
             if M.alive(hc) then
@@ -334,7 +341,7 @@ local function spec(it, p)
     return s
 end
 
-local function setProps(it, p, s)
+local function setProps(it, p, s, skipVisDmg)
     local t = assets(it.Archetype, p)
     for _, pr in ipairs(PROPS) do
         local v = tonumber(s:match(":" .. pr[1] .. "(-?[%d%.e+-]+)"))
@@ -342,7 +349,7 @@ local function setProps(it, p, s)
             lib():SetItemProperty(t[pr[2]], it, FName(pr[3]), pr[5] and (string.unpack("<i4", string.pack("<f", v))) or math.floor(v))
         end
     end
-    if t.IP_Health then
+    if t.IP_Health and not skipVisDmg and not isTemplatePart(it:GetActorManifestation()) then
         local vbS, viS, vrS = s:match(":v([%d%.%-]+)~([%d%.%-]+)~([%d%.%-]+)")
         if vbS then
             pcall(function()
@@ -654,8 +661,8 @@ end
 
 function M.path2(o) return o:GetFullName():match("^%S+ (.+)$") end
 M.path, M.archetype, M.system, M.bfl = path, archetype, system, bfl
-function M.spec(it) return spec(it, path(it.Archetype)) end -- "path:d12:f7.5" of one item instance
-function M.setProps(it, s) setProps(it, s:match("^[^:]+"), s) end
+function M.spec(it, skipVisDmg) return spec(it, path(it.Archetype), skipVisDmg) end -- "path:d12:f7.5" of one item instance
+function M.setProps(it, s, skipVisDmg) setProps(it, s:match("^[^:]+"), s, skipVisDmg) end
 function M.asset(p) -- any asset by full path, loaded on demand
     local o = StaticFindObject(p)
     if not o:IsValid() then pcall(LoadAsset, p); o = StaticFindObject(p) end

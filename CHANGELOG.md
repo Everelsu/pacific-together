@@ -13,13 +13,17 @@ What changed in Pacific Together, in plain words. Newest first. The format follo
 - Lobbies are limited to a driver and one passenger. The car uses the two-seat interior.
 - Peers that support compact car updates reuse unchanged rows from the last full snapshot. A guest missing that snapshot asks for a fresh one.
 - Scrapping a wreck no longer invalidates the player car inventory. Repeated hits reuse the target briefly, and the guest skips unchanged part properties.
-- **20 Hz live durability, `BreakHealth` and visual damage sync (`car.lua`, `guestparts.lua`, `ids.lua`):** Scrapping or damaging car parts and wrecks now streams live health, break health and `ST_VisualDamage` channels at 20 Hz so durability bars, dents and corrosion stay tightly in sync.
+- Car and wreck durability updates run at up to 20 Hz while players scrap parts. The player car also shares dents and corrosion. (`car.lua`, `guestparts.lua`, `ids.lua`)
+- The host saves each guest's backpack and hotbar per save slot. Guests send inventory changes before travel and wait for backpack upgrades before restoring larger inventories. Older backpack saves remain readable. (`inventory/backpack.lua`, `inventory/loot.lua`, `core/transition.lua`, `world/progression.lua`)
 - **Major network and frame-time optimizations (native `main.dll` + Lua):**
   - Made the C++ game-thread hot path lock-free (`transport.cpp` split map/motion locks, async raw TX queue for 60 Hz motion frames, Steam `NoDelay` on motion frames, stack buffers; lock-free atomic filters in `car_sync.cpp`, `mute.cpp`, `blocklist.cpp` 64-bit Bloom filter, and `objindex.cpp` 64 KB deletion bitset + `UClass*` hit cache).
   - Indexed 30+ hot polled classes in `common.lua` (`ALL_TTL`/`SINGLE` + `FindFirstOf` via `PTNative_IndexGet`) and paced `net.lua` drain/dispatch budgets with earlier `g.net.ack` confirmations to prevent real-network stutters.
   - Eliminated periodic frame hitches in `garage.lua` (skip unchanged 71-spawner upgrade scans), `foliage.lua` (120 m garage foliage coverage + 30 s idle interval), `visual.lua` (separate `FindAllOf("Actor")` from Lua iteration + longer idle rest), and `loot.lua` (sliced wreck-trunk layout fills).
 
 ### Fixed
+- Guests no longer apply the player car's extra corrosion layer to abandoned car parts when spawning or repainting a wreck. The original weathering stays visible. (`core/ids.lua`, `inventory/loot.lua`, `player/guestparts.lua`)
+- Zone crates reconcile their lid meshes with the saved open flag. Boxes inside wrecks use closed models until a player inspects the contents. Unlocking the outer trunk alone does not count as a search. (`inventory/containers.lua`, `inventory/loot.lua`, `core/net.lua`)
+- Disconnected guests release their lobby slot and network queue. The HUD skips inactive players when counting guests. (`core/session.lua`, `core/net.lua`, `ui/overlay.lua`)
 - Fabricator purchases and crafting refresh both trunk grids. Rebuilding the trunk uses the latest contents instead of restoring spent materials from the join snapshot.
 - Late joiners receive additional storage containers as they become ready. Empty named slots now clear correctly in snapshots.
 - A confirmed passenger who slides into the driver's seat after entry is moved back to the passenger side.

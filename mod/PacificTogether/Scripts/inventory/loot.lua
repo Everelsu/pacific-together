@@ -153,6 +153,8 @@ for _, fn in ipairs({ "HandleSlotItemAdded", "HandleSlotItemRemoved" }) do
             dirty[addr] = true
             local storage = package.loaded.storage
             if storage and storage.markSlotChange then storage.markSlotChange(addr) end
+            local bp = package.loaded.backpack
+            if bp and bp.markDirty then bp.markDirty(addr) end
         end)
     end)
     if not ok then log("PT|error loot hook %s %s", fn, tostring(err)) end
@@ -170,23 +172,12 @@ local function applyFlags(a, f)
         a.RolledOnOpenItems = f & 1 ~= 0
         local wantOpen = (f & 2) ~= 0
         local wantEmpty = (f & 4) ~= 0
-        if wantOpen then
-            if not a.DataBlock_WasOpened then
-                a.DataBlock_WasOpened = true
-                pcall(function() a:SwitchToOpenedVisuals() end)
-                pcall(function() a:UpdateInteractionOpened() end)
-            end
-        elseif a.DataBlock_WasOpened then
-            a.DataBlock_WasOpened = false
-            if alive(a.BaseMesh) then
-                a.BaseMesh:SetVisibility(true, false)
-                a.BaseMesh:SetCollisionEnabled(3)
-            end
-            if alive(a.OpenMesh) then
-                a.OpenMesh:SetVisibility(false, false)
-                a.OpenMesh:SetCollisionEnabled(0)
-            end
-            if alive(a.BaseMesh) then pcall(function() a:SetupVisibilityOverlay(a.BaseMesh) end) end
+        local containers = package.loaded.containers
+        if containers and containers.syncLid then
+            containers.syncLid(a, wantOpen, true)
+        elseif wantOpen and not a.DataBlock_WasOpened then
+            a:SwitchToOpenedVisuals()
+            a:UpdateInteractionOpened()
         end
         if wantEmpty ~= (a.Empty and true or false) then
             a.Empty = wantEmpty
@@ -217,10 +208,10 @@ local function partContents(a, layout)
     local c = partBox(a)
     return c and (layout and ids.layout(c) or ids.encode(ids.count(c))) or "-"
 end
-local function partKey(a) return ids.spec(a.ItemInstance) .. ";" .. partContents(a) end
+local function partKey(a) return ids.spec(a.ItemInstance, true) .. ";" .. partContents(a) end
 local function partState(a, layout)
     local r = a:K2_GetActorRotation()
-    return string.format("%.1f,%.1f,%s,%s;%s", r.Pitch, r.Roll, ids.spec(a.ItemInstance), alive(a.RequestedMesh) and ids.path2(a.RequestedMesh) or "-", partContents(a,layout))
+    return string.format("%.1f,%.1f,%s,%s;%s", r.Pitch, r.Roll, ids.spec(a.ItemInstance, true), alive(a.RequestedMesh) and ids.path2(a.RequestedMesh) or "-", partContents(a,layout))
 end
 
 -- a plasma generator the host broke (harvested): the game sets Broken, swaps the glass mesh, kills the light and the highlight. The
@@ -247,7 +238,9 @@ end
 -- lost a guest's take (lootcar, playpath 2026-11-01).
 -- shortcut: both players changing the same container at once can duplicate or revert an item (no crash); merge per slot if seen
 local menuBox = nil
-local function watchMenu()
+local trunkBox = { byContainer = {} }
+RegisterLoadMapPreHook(function() trunkBox.byContainer, menuBox = {}, nil end)
+local function visibleContainer()
     -- the inventory page's other container while the game shows the mouse (a menu is up). The page keeps TransferContainer after
     -- the menu closes, and the menu widget stays in the viewport hidden; reading the menu widget itself (IsInViewport,
     -- Category_Inventory) every 500 ms kept the guest's container menu from opening now and then (lootcar, playpath 2026-11-01)
@@ -259,8 +252,13 @@ local function watchMenu()
             if t:IsValid() then box = t:GetAddress(); break end
         end
     end
+    return box
+end
+local function watchMenu()
+    local box = visibleContainer()
     local was = menuBox
     menuBox = box
+    if box and box ~= was then trunkBox.searched(box) end
     return was ~= box and was or nil -- the container whose menu just closed
 end
 local function menuShows(c) return os.getenv("PT_MUTATE") ~= "nomenuwait" and menuBox ~= nil and menuBox == c:GetAddress() end
@@ -290,7 +288,7 @@ local function applyState(e, s)
             -- and never let a slow 500 ms S|P packet clobber Guest's live 60 FPS scrapper progress!
             local gp = package.loaded.guestparts
             if common.netMode() ~= "listen" and not (gp and gp.isScrapping and gp.isScrapping("P", e.id)) then
-                ids.setProps(e.actor.ItemInstance, spec)
+                ids.setProps(e.actor.ItemInstance, spec, true)
             end
             local body, box = s:match(";(.*)$"), partBox(e.actor)
             if box and body and body ~= "-" and not (common.netMode()=="client" and net.hostSupports("wreck-state") and body:sub(1,1)~="@") then
@@ -445,6 +443,12 @@ local function register(id, kind, actor, invName)
     else e.get = function() return nil end end
     e.rolled = flagsOf(e)
     ents[id] = e
+    if kind == "L" and not NO2 and common.netMode() == "listen" then
+        local containers = package.loaded.containers
+        if containers and containers.syncLid then
+            pcall(containers.syncLid, actor, actor.DataBlock_WasOpened == true, true)
+        end
+    end
     if kind == "P" or kind == "R" then partIds[e.name] = id end
     return e
 end
@@ -726,7 +730,7 @@ local function spawnPart(class, x, y, z, yaw, state)
     local cls, arch = ids.asset(class), spec and ids.archetype(spec:match("^[^:]+"))
     if not cls or not arch then log("PT|loot no part class/archetype %s %s", class, tostring(spec)); return nil end
     local inst = ids.system() and StaticFindObject("/Script/PenDriverInventory.Default__InventoryBlueprintLibrary"):CreateItemInstance(UEHelpers.GetWorld(), arch, 0)
-    ids.setProps(inst, spec)
+    ids.setProps(inst, spec, true)
     local gs = UEHelpers.GetGameplayStatics()
     local xf = xform(x, y, z, yaw, tonumber(pitch), tonumber(roll))
     local a = gs:BeginDeferredActorSpawnFromClass(UEHelpers.GetWorld(), cls, xf, 1, nil)
@@ -734,7 +738,11 @@ local function spawnPart(class, x, y, z, yaw, state)
     local m = mesh ~= "-" and ids.asset(mesh)
     if m then a.RequestedMesh = m end
     a = gs:FinishSpawningActor(a, xf)
-    if alive(a) then claimed[a:GetFullName()] = common.lease(a) end
+    if alive(a) then
+        claimed[a:GetFullName()] = common.lease(a)
+        local gp = package.loaded.guestparts
+        if gp and gp.resetWreckOverlay then pcall(gp.resetWreckOverlay, a) end
+    end
     return alive(a) and a or nil
 end
 
@@ -1777,8 +1785,99 @@ local wreckPending,wreckSent,wreckBodies,wreckActive={},{},{},false
 RegisterLoadMapPreHook(function()wreckPending,wreckSent,wreckBodies,wreckActive={},{},{},false end)
 local VEHICLE='/Game/Gameplay/Vehicles/Templates/BaseActors/BP_Template_BaseVehicle.BP_Template_BaseVehicle_C'
 local TRUNK='/Game/Gameplay/Vehicles/Templates/BaseActors/BP_TemplatePart_Trunk.BP_TemplatePart_Trunk_C'
--- A solved lock and an open lid are separate native events. Accept only
--- an actual open transition on an already unlocked, shared wreck part.
+trunkBox.class = "/Game/Gameplay/Vehicles/Templates/BaseActors/BP_TemplatePart_TrunkContents.BP_TemplatePart_TrunkContents_C"
+trunkBox.closed = {
+    SM_Gov_Crate_Trunk_Open_01 = "SM_Gov_Crate_01",
+    SM_Crate_Trunk_01 = "SM_ExteriorCrate_Closed_01",
+    SM_JunkCrate_Trunk_01 = "SM_JunkCrate_Square_Closed_01",
+}
+
+-- Trunk contents have a single mesh. Keep RequestedMesh intact for the wire
+-- and only substitute a closed version until the contents are searched.
+function trunkBox.show(e)
+    local a = e.actor
+    local mesh = a.Mesh
+    if not alive(mesh) or not alive(mesh.StaticMesh) then return end
+    if e.boxOpened then
+        local saved = e.closedBox
+        if not saved then return end
+        local original = ids.asset(saved.path)
+        if not original then return end
+        mesh:SetStaticMesh(original)
+        if alive(mesh.StaticMesh) and mesh.StaticMesh:GetAddress() == original:GetAddress() then
+            mesh:SetRelativeScale3D(saved.scale)
+            mesh:K2_SetRelativeLocation(saved.pos, false, {}, true)
+            e.closedBox = nil
+        end
+        return
+    end
+    if e.closedBox then return end
+    local original = mesh.StaticMesh
+    local name = trunkBox.closed[original:GetFName():ToString()]
+    if not name then return end
+    local closed = ids.asset("/Game/Gameplay/Resources/ItemContainers/Crate/" .. name .. "." .. name)
+    if not closed then return end
+    local from, to = original:GetBounds(), closed:GetBounds()
+    local s, p = mesh.RelativeScale3D, mesh.RelativeLocation
+    local saved = {path=ids.path2(original), scale={X=s.X,Y=s.Y,Z=s.Z}, pos={X=p.X,Y=p.Y,Z=p.Z}}
+    local scale, offset = {}, {}
+    for _, k in ipairs({"X","Y","Z"}) do
+        if to.BoxExtent[k] <= 0 or from.BoxExtent[k] <= 0 then return end
+        scale[k] = s[k] * from.BoxExtent[k] / to.BoxExtent[k]
+        offset[k] = s[k] * from.Origin[k] - scale[k] * to.Origin[k]
+    end
+    mesh:SetStaticMesh(closed)
+    if alive(mesh.StaticMesh) and mesh.StaticMesh:GetAddress() == closed:GetAddress() then
+        e.closedBox = saved
+        mesh:SetRelativeScale3D(scale)
+        mesh:K2_AddLocalOffset(offset, false, {}, true)
+    end
+end
+
+function trunkBox.open(e)
+    if not e or e.boxOpened then return end
+    e.boxOpened, e.wreckAt = true, nil
+    pcall(trunkBox.show, e)
+end
+
+-- SetHighlightOpened also runs on lock removal and destruction. Only the
+-- actual transfer inventory confirms the player has inspected the box.
+function trunkBox.searched(addr)
+    local id = trunkBox.byContainer[addr]
+    local e = id and ents[id]
+    if not e or e.boxOpened or not entityAlive(e) then return end
+    local c = partBox(e.actor)
+    if not c or c:GetAddress() ~= addr then return end
+    trunkBox.open(e)
+    if common.netMode() == "client" and net.hostSupports("wreck-state") then
+        net.toHost("g.loot.box", net.worldToken() .. "|" .. id)
+    end
+end
+function trunkBox.hook()
+    if trunkBox.hooked then return end
+    local fn = trunkBox.class .. ":SetHighlightOpened"
+    if not alive(StaticFindObject(fn)) then return end
+    trunkBox.hooked = pcall(RegisterHook, fn, function(self)
+        local id = M.idOf(self:get())
+        if not id then return end
+        local c = partBox(self:get())
+        if c then trunkBox.byContainer[c:GetAddress()] = id end
+        common.defer(80, function()
+            local addr = visibleContainer()
+            if addr and trunkBox.byContainer[addr] == id then trunkBox.searched(addr) end
+        end)
+    end)
+end
+net.on("g.loot.box", function(pc, data)
+    if common.netMode() ~= "listen" or not pc or not net.peerSupports(pc,"wreck-state") then return end
+    local epoch, id = data:match("^([^|]+)|(P%d+)$")
+    if not id or epoch ~= net.worldToken() then return end
+    local a, cls = M.actorOf(id), StaticFindObject(trunkBox.class)
+    if not a or not alive(cls) or not a:IsA(cls) or not alive(pc.Pawn) or pc.Pawn:GetDistanceTo(a) > 600 then return end
+    trunkBox.open(ents[id])
+end)
+
+-- Lock removal and opening the outer lid are separate native events.
 local function openLid(a)
     if a.AnimStateOpened then return end
     a.AnimStateOpened=true
@@ -1817,12 +1916,14 @@ local function wreckTint(a)
                     require('itemtint').material(mid,a.SelectedPaintPalette,a.SelectedDecalPalette)
                 end
             end
+            local gp = package.loaded.guestparts
+            if gp and gp.resetWreckOverlay then pcall(gp.resetWreckOverlay, part, true) end
         end
     end
 end
 net.on('g.loot.wreck',function(_,data)
     if common.netMode()~='client' or not net.hostSupports('wreck-state') or #data>32000 then return end
-    local epoch,id,kind,body=data:match('^([^|]+)|([BP]%d+)|([BJTC])|(.*)$')
+    local epoch,id,kind,body=data:match('^([^|]+)|([BP]%d+)|([BJTCO])|(.*)$')
     if epoch~=net.worldToken() or not id then return end
     if kind=='B' then
         local paint,decal=body:match('^([^|]+)|([^|]+)$')
@@ -1832,6 +1933,7 @@ net.on('g.loot.wreck',function(_,data)
     elseif kind=='T' then
         local state,strength,opened=body:match('^(%d+),(%d+),([01])$')
         if not state or tonumber(state)>255 or tonumber(strength)>1000000 then return end
+    elseif kind=='O' and body~='1' then return
     elseif kind=='C' and not validLayout(body)then return end
     wreckPending[id..kind]={id=id,kind=kind,body=body}
 end)
@@ -1848,8 +1950,8 @@ LoopInGameThreadWithDelay(16,function()
                 local p,d=row.body:match('^([^|]+)|([^|]+)$')
                 local paint=p~='-' and ids.asset(p);local decal=d~='-' and ids.asset(d)
                 if (p=='-' or paint)and(d=='-' or decal)then
-                    if paint then a.SelectedPaintPalette=paint end
-                    if decal then a.SelectedDecalPalette=decal end
+                    if paint then a.SelectedPaintPalette=paint elseif p=='-' then pcall(function() a.SelectedPaintPalette=CreateInvalidObject() end) end
+                    if decal then a.SelectedDecalPalette=decal elseif d=='-' then pcall(function() a.SelectedDecalPalette=CreateInvalidObject() end) end
                     wreckTint(a)
                 else done=false end
             elseif row.kind=='J' and e.kind=='P' then
@@ -1866,20 +1968,27 @@ LoopInGameThreadWithDelay(16,function()
                 if e.hostOpened then
                     openLid(a)
                 else
-                    -- Explicitly force closed visuals so Guest RNG (TrunkState==2) never leaves closed trunks popped open!
+                    -- Match BP_TemplatePart_Trunk:InitializeTrunk poses exactly:
+                    --   stNum == 0 (Locked):   flat closed {0,0,0}
+                    --   stNum == 1 (Unlocked): popped ajar a.UnlockedRotation
+                    --   stNum == 2 (Empty):    a.OpenRotation
                     a.AnimStateOpened = false
                     a.TrunkState = stNum
                     pcall(function()
+                        if alive(a.OpenTrunkTimeline) then a.OpenTrunkTimeline:Stop() end
                         if alive(a.Mesh) then
                             a.Mesh:SetVisibility(true, false)
                             a.Mesh:SetCollisionEnabled(3)
-                            a.Mesh:K2_SetRelativeRotation(a.UnlockedRotation, false, {}, false)
+                            local rot = stNum == 0 and { Pitch = 0, Yaw = 0, Roll = 0 }
+                                or (stNum == 1 and a.UnlockedRotation or a.OpenRotation)
+                            a.Mesh:K2_SetRelativeRotation(rot, false, {}, false)
                         end
                         if alive(a.Highlight) then a.Highlight:SetActive(true, false) end
                     end)
-                    if stNum ~= 0 then pcall(function() a:InitializeTrunk(1) end) end
                 end
                 a:UpdateTrunkState()
+            elseif row.kind=='O' and e.kind=='P' then
+                trunkBox.open(e)
             elseif row.kind=='C' and e.kind=='P' then
                 local c=partBox(a)
                 if c and not linking and not next(wreckBodies) then
@@ -1917,6 +2026,8 @@ LoopInGameThreadWithDelay(500,function()
     if mode~='listen' and mode~='client' then return end
     if mode=='client' and not net.hostSupports('wreck-state')then return end
     local guests=mode=='listen' and net.guests() or {}
+    trunkBox.hook()
+    local contents = StaticFindObject(trunkBox.class)
     local vehicle,trunk=StaticFindObject(VEHICLE),StaticFindObject(TRUNK)
     local spots,far,now=playerSpots(),3,os.clock()
     -- a guest's copy of a part with storage stays empty until its first C row. The round robin ran (and stamped wreckAt) while no
@@ -1948,6 +2059,20 @@ LoopInGameThreadWithDelay(500,function()
         local e = ents[id]
         if e and (e.kind=='B' or e.kind=='P')and entityAlive(e)and(e.kind~='P' or alive(e.actor.ItemInstance))then
             local a=e.actor
+            if e.kind == "P" and not e.boxChecked and alive(contents) then
+                if a:IsA(contents) then
+                    local box = partBox(a)
+                    if box then
+                        local addr = box:GetAddress()
+                        trunkBox.byContainer[addr] = id
+                        if menuBox == addr then trunkBox.searched(addr) end
+                        pcall(trunkBox.show, e)
+                        e.boxChecked = true
+                    end
+                else
+                    e.boxChecked = true
+                end
+            end
             -- Retry until the host's T row acknowledges the lid. WorkLock
             -- can arrive after this packet. Never use a lid request to unlock.
             if mode=="client" and e.kind=="P" and alive(trunk) and a:IsA(trunk)
@@ -1970,6 +2095,7 @@ LoopInGameThreadWithDelay(500,function()
                 if e.kind=='B' and alive(vehicle)and a:IsA(vehicle)then
                     send(id,'B',assetName(a.SelectedPaintPalette)..'|'..assetName(a.SelectedDecalPalette))
                 elseif e.kind=='P' then
+                    if e.boxOpened then send(id,'O','1') end
                     local parent=a:GetAttachParentActor();local parentId=alive(parent)and byName[parent:GetAddress()]
                     if parentId and ents[parentId]and ents[parentId].kind=='B'then send(id,'J',parentId..'|'..a.MySocket:ToString())end
                     if alive(trunk)and a:IsA(trunk)then

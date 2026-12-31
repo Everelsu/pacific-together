@@ -895,6 +895,9 @@ local function resetGuestSaveState()
             wiped[#wiped + 1] = "quests"
         end)
     end
+    -- Reset backpack.lua guest shadow & sync flags in lockstep with container wipe
+    local bp = package.loaded["backpack"]
+    if bp and bp.onMenuReset then pcall(bp.onMenuReset) end
     log("PT|prog guest full save-state reset on RB_MainMenu (%s)", table.concat(wiped, ","))
 end
 RegisterLoadMapPreHook(function()
@@ -1008,6 +1011,9 @@ local function applyLb(data)
     end
 end
 
+local puSynced = false
+function M.playerUpgradesReady() return puSynced end
+
 local function applyPu(data)
     local c = mcm()
     if not c then return end
@@ -1041,6 +1047,9 @@ local function applyPu(data)
             pcall(function() c:RebuildPlayerUpgrades() end)
         end
         log("PT|prog guest reset stale player upgrades (%d -> %d)", haveCount, added)
+        puSynced = true
+        local bp = package.loaded["backpack"]
+        if bp and bp.onPlayerUpgradesApplied then pcall(bp.onPlayerUpgradesApplied) end
         return
     end
     for _, p in ipairs(wantList) do
@@ -1053,6 +1062,9 @@ local function applyPu(data)
             end
         end
     end
+    puSynced = true
+    local bp = package.loaded["backpack"]
+    if bp and bp.onPlayerUpgradesApplied then pcall(bp.onPlayerUpgradesApplied) end
 end
 
 function M.reapplyWb() if safety.guest() and next(hostWb) then pcall(applyWb, nil) end end
@@ -1075,7 +1087,7 @@ LoopInGameThreadWithDelay(16, function()
     end
     if head > #work then work, head = {}, 1 end
 end)
-RegisterLoadMapPostHook(function() work, head, pending, routeApplied, routeAskAt = {}, 1, {}, {}, -math.huge end)
+RegisterLoadMapPostHook(function() work, head, pending, routeApplied, routeAskAt, puSynced = {}, 1, {}, {}, -math.huge, false end)
 
 for sec, fn in pairs({ wb = applyWb, un = applyUn, rt = applyRt, rtm = applyRtm, lb = applyLb, pu = applyPu }) do
     net.on("g.prog." .. sec, function(_, data)

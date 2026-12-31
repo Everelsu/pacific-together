@@ -56,7 +56,7 @@ local function protected(kind)
     return kind == "g.heap.intent" or kind:find("^g%.parts%.") or kind == "g.rescue.do" or kind == "g.story.task" or kind == "g.story.skip"
         or kind:find("^g%.act%.") or kind:find("^g%.st%.") or kind:find("^g%.sprop%.") or kind == "g.loot.b" or kind == "g.swap.set"
         or kind == "g.garage.btn" or kind == "g.garage.charge" or kind == "g.garage.map" or kind == "g.garage.zeti" or kind == "g.car.ctl" or kind == "g.car.drive"
-        or kind == "g.vis.tint" or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.nativeSeat" or kind == "g.car.door" or kind == "g.doc.hp"
+        or kind == "g.loot.box" or kind == "g.vis.tint" or kind == "g.vis.keypad" or kind == "g.anomhit" or kind == "g.car.nativeSeat" or kind == "g.car.door" or kind == "g.doc.hp"
         or kind == "g.quirks.cure" or kind == "g.quirks.know" or kind == "g.rad.held" or kind == "g.rmap.act" or kind == "g.rmap.hover" or kind == "g.rmap.tbl"
         or kind == "g.prog.lbadd" or kind == "g.prog.unlock"
 end
@@ -150,10 +150,13 @@ end
 function M.guests()
     local list = {}
     for _, pc in ipairs(controllers()) do
-        if pc:IsValid() and not pc:IsLocalController() then list[#list + 1] = pc end
+        if pc:IsValid() and not pc:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) and not pc:IsLocalController() then
+            list[#list + 1] = pc
+        end
     end
     return list
 end
+
 
 local function legacyItems(data)
     return data:gsub(":p/Game/BaseArt/Palettes/Paints/[%w_/%.-]+", ""):gsub(":p%-", ""):gsub(":c/Game/BaseArt/Palettes/Decals/[%w_/%.-]+", ""):gsub(":c%-", ""):gsub(":t[01]", "")
@@ -190,6 +193,14 @@ local WINDOW = 160 -- of 256: the game's own RPCs on the controller share the ch
 local flow = {} -- controller address -> { pc, queue = { {kind, data, cost} }, inflight = { cost... }, acked, ackAt, at }
 RegisterLoadMapPreHook(function() flow = {} end)
 local function costOf(data) return math.ceil((#data + 40) / 1000) * (data:find("[\128-\255]") and 3 or 2) end
+function M.onGuestLeft(pc)
+    if pc and pc:IsValid() then
+        local addr = pc:GetAddress()
+        flow[addr] = nil
+        peers[addr] = nil
+    end
+    pcsAt = -1
+end
 local function flowFor(pc)
     local key = pc:GetAddress()
     local f = flow[key]

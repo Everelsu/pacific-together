@@ -209,19 +209,28 @@ local function restoreLootableClosed(a)
     end
 end
 
+-- BeginPlay and a replicated inventory refill can leave both meshes visible
+-- even when the saved flag is already correct. Only repair the mismatched lid.
+function M.syncLid(a, opened, silent)
+    local wasOpen = a.DataBlock_WasOpened == true
+    local mismatch = live(a.OpenMesh) and live(a.BaseMesh)
+        and (a.OpenMesh:IsVisible() ~= opened or a.BaseMesh:IsVisible() == opened)
+    if wasOpen == opened and not mismatch then return end
+    openedSent[a:GetAddress()] = nil
+    if opened then
+        a:SwitchToOpenedVisuals()
+        a:UpdateInteractionOpened()
+        if not silent and not wasOpen then pcall(function() a:VFX_dustBurst() end) end
+    else
+        restoreLootableClosed(a)
+    end
+end
+
 local function applyLootableState(a, isOpened, isEmpty, silent)
     if not live(a) then return end
     applying = true
     pcall(function()
-        if isOpened then
-            if not a.DataBlock_WasOpened then
-                a:SwitchToOpenedVisuals()
-                a:UpdateInteractionOpened()
-                if not silent then pcall(function() a:VFX_dustBurst() end) end
-            end
-        elseif a.DataBlock_WasOpened then
-            restoreLootableClosed(a)
-        end
+        M.syncLid(a, isOpened, silent)
         if isEmpty ~= (a.Empty and true or false) then
             a.Empty = isEmpty
             if isEmpty then

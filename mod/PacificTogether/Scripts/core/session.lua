@@ -276,11 +276,54 @@ local function refuse(pc, reason)
     pc:ClientReturnToMainMenuWithTextReason(text)
 end
 
+-- Prune disconnected/dead remote controllers from guests & greeted so reconnecting players never collide
+-- with their own stale entry (e.g. being bumped from Player 2 to Player 3 or hitting "lobby is full").
+local function pruneDeadGuests(w)
+    w = w or world()
+    local live = {}
+    if valid(w) then
+        for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
+            if inWorld(pc, w) and not pc:IsLocalController() then
+                live[pc:GetFullName()] = pc
+            end
+        end
+    end
+    for k, info in pairs(guests) do
+        local pc = info and common.resolve(info.lease) or nil
+        if not (pc and live[k]) then
+            guests[k] = nil
+            greeted[k] = nil
+        end
+    end
+    for k in pairs(greeted) do
+        if not live[k] then greeted[k] = nil end
+    end
+end
+
+local function onLogout(pc)
+    if not valid(pc) or pc:IsLocalController() then return end
+    local key = pc:GetFullName()
+    local info = guests[key]
+    if valid(pc.Pawn) then
+        local p = pc.Pawn
+        pcall(function() pc:UnPossess() end)
+        pcall(function() p:K2_DestroyActor() end)
+    end
+    greeted[key] = nil
+    guests[key] = nil
+    local netMod = package.loaded["net"]
+    if netMod and netMod.onGuestLeft then pcall(netMod.onGuestLeft, pc) end
+    if info then
+        log("PT|session logout %s (%s)", tostring(info.displayName or info.login or "Guest"), key)
+    end
+end
+
 -- S8: ordered list of currently connected guests on the host
 local function connectedGuests()
     local w = world()
     local list = {}
     if not listening(w) then return list end
+    pruneDeadGuests(w)
     for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
         if inWorld(pc, w) and not pc:IsLocalController() then
             local key = pc:GetFullName()
@@ -435,24 +478,52 @@ local function onHello(pc, s)
         refuse(pc, "host closed the session to new players.")
         return
     end
+    local w = world()
+    pruneDeadGuests(w)
+    local hSid = h.sid and h.sid:match("^%d+$") or nil
+    local hPid = h.pid and h.pid:match("^%x+$") or nil
+    -- If this same player (matching SteamID or player_id) still has a lingering stale controller from a fast reconnect,
+    -- evict the old entry before checking lobby capacity or deduplicating nicknames.
+    if hSid or hPid then
+        for gkey, ginfo in pairs(guests) do
+            if gkey ~= key and ginfo and ((hSid and ginfo.sid == hSid) or (hPid and ginfo.pid == hPid)) then
+                local oldPc = common.resolve(ginfo.lease)
+                if oldPc then
+                    if valid(oldPc.Pawn) then
+                        local p = oldPc.Pawn
+                        pcall(function() oldPc:UnPossess() end)
+                        pcall(function() p:K2_DestroyActor() end)
+                    end
+                    local netMod = package.loaded["net"]
+                    if netMod and netMod.onGuestLeft then pcall(netMod.onGuestLeft, oldPc) end
+                end
+                guests[gkey] = nil
+                greeted[gkey] = nil
+                log("PT|session replaced stale controller %s for reconnecting guest sid=%s pid=%s", gkey, tostring(hSid), tostring(hPid))
+            end
+        end
+    end
     local admitted = 0
-    for _, peer in pairs(guests) do if common.resolve(peer.lease) then admitted = admitted + 1 end end
+    for _, peer in pairs(guests) do
+        local gpc = common.resolve(peer.lease)
+        if gpc and inWorld(gpc, w) then admitted = admitted + 1 end
+    end
     if admitted >= lobby.limit - 1 then
         refuse(pc, "lobby is full.")
         return
     end
     greeted[key] = true
     -- S2: a guest with Steam is named by its persona and keyed by its SteamID; the login name stays as the backpack's old key
-    guests[key] = { lease = common.lease(pc), caps = h.caps, login = name, sid = h.sid and h.sid:match("^%d+$"), pid = h.pid and h.pid:match("^%x+$"), dlc = h.dlc }
+    guests[key] = { lease = common.lease(pc), caps = h.caps, login = name, sid = hSid, pid = hPid, dlc = h.dlc }
     log("PT|session guest %s login=%s sid=%s pid=%s dlc=%s", key, name, tostring(guests[key].sid), tostring(guests[key].pid), tostring(h.dlc))
     -- S2: custom nickname (nickname.txt) or Steam persona works on both Steam and Direct IP!
     if h.name and h.name ~= "" then
         local decoded = sanitizeNick(h.name:gsub("%%(%x%x)", function(x) return string.char(tonumber(x, 16)) end))
         if decoded ~= "" then name = decoded end
     end
-    -- Deduplicate identical nicknames across host and connected guests (e.g. "Re1s3v" -> "Re1s3v (2)")
+    -- Deduplicate identical nicknames across host and LIVE connected guests (e.g. "Re1s3v" -> "Re1s3v (2)")
     local used = {}
-    local hpc = localPC(world())
+    local hpc = localPC(w)
     if valid(hpc) and valid(hpc.PlayerState) then
         local hn = sanitizeNick(common.displayPlayerName(hpc.PlayerState))
         if hn ~= "" then used[hn:lower()] = true end
@@ -460,7 +531,10 @@ local function onHello(pc, s)
     if NICKNAME and NICKNAME ~= "" then used[NICKNAME:lower()] = true end
     for gkey, ginfo in pairs(guests) do
         if gkey ~= key and ginfo and ginfo.displayName and ginfo.displayName ~= "" then
-            used[ginfo.displayName:lower()] = true
+            local gpc = common.resolve(ginfo.lease)
+            if gpc and inWorld(gpc, w) then
+                used[ginfo.displayName:lower()] = true
+            end
         end
     end
     if used[name:lower()] then
@@ -531,6 +605,7 @@ local function removeRemoteCharacters(w)
         end
     end
     greeted = {}
+    guests = {}
     if n > 0 then log("PT|session cleanup removed=%d map=%s", n, mapOf(w)) end
 end
 
@@ -679,6 +754,10 @@ local function hookAll()
     hooked = true
     -- PostLogin's native event for every joining player (K2_PostLogin never fires: no Blueprint implements it)
     hook("/Script/Engine.GameModeBase:HandleStartingNewPlayer", function(gm, pc) onLogin(pc:get()) end)
+    -- Clean up disconnected guest state & orphaned pawn immediately on Logout
+    pcall(RegisterHook, "/Script/Engine.GameModeBase:Logout", function(_, pc)
+        pcall(onLogout, pc and pc:get())
+    end)
     hook("/Script/Engine.PlayerController:ServerChangeName", function(self, s)
         local pc = self:get()
         if pc:HasAuthority() and not pc:IsLocalController() then onHello(pc, s) end
@@ -792,6 +871,7 @@ LoopInGameThreadWithDelay(250, function()
     beat = beat + 1
     -- both sides: the other player's body is looked at again every 2 s (the game can put its invisible material back)
     if (mode == "client" or mode == "listen") and beat % 8 == 0 then pcall(refreshBodies) end
+    if mode == "listen" and beat % 4 == 0 then pcall(pruneDeadGuests, world()) end
     -- Auto-reconnect + hard timeout guard: if guest is trying to connect or lost connection mid-session,
     -- retry every 8 s and cleanly return to main menu after MAX_CONNECT_WAIT / MAX_TRAVEL_WAIT instead of looping forever!
     if guestActive and JOIN then

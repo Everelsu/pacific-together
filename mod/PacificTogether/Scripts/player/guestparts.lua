@@ -122,6 +122,26 @@ local function readPartHealth(hc)
     return hp, bh or 0, breaking and true or false, vb, vi, vr, maxHp, mbh or 0
 end
 
+-- Only the guest's reconstructed wreck parts. The template's baked wear stays
+-- on the mesh; zero out ST_VisualDamage via native C++ (UE4SS Lua cannot write GUID-suffixed
+-- UserDefinedStruct fields reliably and previously corrupted Burn/Impact/Rad into heavy black corrosion!).
+function M.resetWreckOverlay(part, retinted)
+    if not guest() or not valid(part) then return end
+    local cls = StaticFindObject("/Game/Gameplay/Vehicles/Templates/BaseActors/BP_BaseTemplatePart.BP_BaseTemplatePart_C")
+    if not valid(cls) or not part:IsA(cls) then return end
+    local hc = healthCompOf(part)
+    if not valid(hc) or not valid(hc.Instance) or not valid(part.ItemInstance)
+        or hc.Instance:GetAddress() ~= part.ItemInstance:GetAddress() then return end
+    if PTNative_SetVisDmg then
+        PTNative_SetVisDmg(hc:GetAddress(), 0.0, 0.0, 0.0)
+        return
+    end
+    if retinted then
+        hc:BuildMaterialCache()
+        hc:UpdateDamageVisuals()
+    end
+end
+
 local function msgClass(short)
     local p = "/Game/Systems/Messages/MSG_Damage_Physical_" .. short .. ".MSG_Damage_Physical_" .. short .. "_C"
     local c = StaticFindObject(p)
@@ -346,7 +366,11 @@ net.on("g.parts.hp", function(_, data)
                             didVis = true
                         end
                     end
-                    if vb and vi and vr and (math.abs(cb - vb) > 0.001 or math.abs(ci - vi) > 0.001 or math.abs(cr - vr) > 0.001) then
+                    -- Wreck template parts (BP_BaseTemplatePart) do not render MLB_Damage on Host unless explicitly damaged;
+                    -- never force PTNative_SetVisDmg onto wreck parts here (prevents blackened/over-corroded wrecks on Guest).
+                    local tpCls = StaticFindObject("/Game/Gameplay/Vehicles/Templates/BaseActors/BP_BaseTemplatePart.BP_BaseTemplatePart_C")
+                    local isWreckPart = valid(tpCls) and a:IsA(tpCls)
+                    if not isWreckPart and vb and vi and vr and (math.abs(cb - vb) > 0.001 or math.abs(ci - vi) > 0.001 or math.abs(cr - vr) > 0.001) then
                         if PTNative_SetVisDmg then
                             PTNative_SetVisDmg(hc:GetAddress(), vb, vi, vr)
                         else
@@ -361,7 +385,7 @@ net.on("g.parts.hp", function(_, data)
                             hc:BuildMaterialCache()
                             hc:UpdateDamageVisuals()
                         end
-                    elseif didVis then
+                    elseif didVis and not isWreckPart then
                         hc:UpdateDamageVisuals()
                     end
                 end)

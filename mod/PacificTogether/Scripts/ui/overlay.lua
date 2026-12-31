@@ -375,7 +375,9 @@ local function status()
     if mode == "listen" and valid(w) then
         local cur, kept, ping = {}, {}, 0
         for _, ps in ipairs(playerStates(w)) do
-            local pc = ps:GetOwner()
+            local inactive = false
+            pcall(function() inactive = ps.bIsInactive == true end)
+            local pc = not inactive and ps:GetOwner() or nil
             if valid(pc) and not pc:IsLocalController() then
                 local n = realName(ps)
                 if n then
