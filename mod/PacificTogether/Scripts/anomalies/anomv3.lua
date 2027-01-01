@@ -56,6 +56,7 @@ local BEGIN_PLAY_CLASSES = {
     "/Game/Gameplay/Hazards/Landmine/BP_landmine_Light.BP_landmine_Light_C",
     "/Game/Gameplay/Hazards/MalfunctionVolume/BP_Hazard_MalfunctionVolume.BP_Hazard_MalfunctionVolume_C",
     "/Game/Gameplay/Boons/ChubbyBunny/BP_Boon_LootCreature.BP_Boon_LootCreature_C",
+    "/Game/Gameplay/GameplayEvents/BP_AcidSquall_Helper.BP_AcidSquall_Helper_C",
 }
 
 local bpHooked = {}

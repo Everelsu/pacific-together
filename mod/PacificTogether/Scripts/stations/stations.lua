@@ -157,6 +157,8 @@ net.on("g.st.buy", function(pc, data)
     local ok = g:PurchaseNode(node)
     log("PT|st buy %s -> %s", data:match("[^:]+$"), tostring(ok))
     if ok then
+        pcall(function() im:ClearRecipeCache() end)
+        net.toGuests("g.prog.un1", "P" .. data)
         local bench = first("BP_Garage_InventingBench_C")
         local stfx = package.loaded.stations_fx
         if stfx then stfx.benchInitiator = pc end

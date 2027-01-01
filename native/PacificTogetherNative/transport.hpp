@@ -50,6 +50,8 @@ auto steam_register(const RC::LuaMadeSimple::Lua& lua) -> void;
 auto steam_shutdown() -> void;
 // Unified early engine-shutdown coordination (invoked on GameInstance::ReceiveShutdown, OnUObjectArrayShutdown, and mod unload)
 auto pt_begin_shutdown() -> void;
+auto pt_on_uobject_array_shutdown() -> void;
+auto pt_objindex_set_loading(bool loading) -> void;
 auto pt_is_shutting_down() -> bool;
 auto pt_mute_shutdown() -> void;
 auto pt_damage_shutdown() -> void;

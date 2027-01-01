@@ -248,6 +248,16 @@ local function stopNativeTool(m, instant)
                 if valid(c) then pcall(function() c:SetVisibility(false, false) end) end
             end
         end
+        if m.nativeKind == "vac" then
+            if valid(a.NS_Vacuum_Suck) then
+                pcall(function() a.NS_Vacuum_Suck:SetFloatParameter(FName("User.SpawnRate"), 0.0) end)
+                pcall(function() a.NS_Vacuum_Suck:SetFloatParameter(FName("User.OpacityScale"), 0.0) end)
+                if instant then pcall(function() a.NS_Vacuum_Suck:DeactivateImmediate() end) end
+            end
+            if valid(a.SM_VFX_lightCone) then
+                pcall(function() a.SM_VFX_lightCone:SetVisibility(false, false) end)
+            end
+        end
         if m.nativeKind == "heal" then
             a:TorchAnimEnd()
             if valid(a.HealerOuterFlame) then a.HealerOuterFlame:SetVisibility(false, false) end
@@ -294,6 +304,20 @@ local function startNativeTool(m, kind, pos)
                 for _, c in ipairs(a:K2_GetComponentsByClass(LIGHT)) do
                     c = c:get()
                     if valid(c) then pcall(function() c:SetVisibility(true, false) end) end
+                end
+            end
+            if m.nativeKind == "vac" then
+                if valid(a.NS_Vacuum_Suck) then
+                    pcall(function() a.NS_Vacuum_Suck:SetHiddenInGame(false, false) end)
+                    pcall(function() a.NS_Vacuum_Suck:SetVisibility(true, false) end)
+                    pcall(function() a.NS_Vacuum_Suck:Activate(false) end)
+                    pcall(function() a.NS_Vacuum_Suck:SetFloatParameter(FName("User.SpawnRate"), 1.0) end)
+                    pcall(function() a.NS_Vacuum_Suck:SetFloatParameter(FName("User.OpacityScale"), 1.0) end)
+                end
+                if valid(a.SM_VFX_lightCone) then
+                    pcall(function() a.SM_VFX_lightCone:SetScalarParameterValueOnMaterials(FName("FPFOVBlend"), 0.0) end)
+                    pcall(function() a.SM_VFX_lightCone:SetScalarParameterValueOnMaterials(FName("AnimOpac"), 2.5) end)
+                    pcall(function() a.SM_VFX_lightCone:SetVisibility(true, false) end)
                 end
             end
             if m.nativeKind == "heal" then
@@ -515,6 +539,9 @@ local function spawnNativeTool(char, spec, partsStr, tintSpec)
                         pcall(function() c:SetHiddenInGame(true, false) end)
                     elseif isStartOff then
                         pcall(function() c:SetVisibility(false, false) end)
+                        if cname:find("lightCone", 1, true) then
+                            pcall(function() c:SetScalarParameterValueOnMaterials(FName("FPFOVBlend"), 0.0) end)
+                        end
                     elseif valid(sm) and c:IsVisible() then
                         local name = sm:GetFName():ToString()
                         if name:match("^SM_Tool_ItemHarvester_Base_%d+$") or name:match("^SM_Tool_Vacuum_T%d+$")
@@ -568,6 +595,13 @@ local function spawnNativeTool(char, spec, partsStr, tintSpec)
                         pcall(function() c:SetFloatParameter(FName("intensity"), 1.0) end)
                         pcall(function() c:SetFloatParameter(FName("mult"), 100.0) end)
                         pcall(function() c:SetFloatParameter(FName("speed"), 1.25) end)
+                    elseif spec.kind == "vac" and valid(a.NS_Vacuum_Suck) and c:GetAddress() == a.NS_Vacuum_Suck:GetAddress() then
+                        -- BP_Tool_Target_ItemHarvest_Vacuum leaves NS_Vacuum_Suck active and drives User.SpawnRate/OpacityScale from MainTimeline.
+                        -- Never deactivate it here or suction particles stay invisible on the partner's tool!
+                        pcall(function() c:SetHiddenInGame(false, false) end)
+                        pcall(function() c:SetVisibility(true, false) end)
+                        pcall(function() c:SetFloatParameter(FName("User.SpawnRate"), 0.0) end)
+                        pcall(function() c:SetFloatParameter(FName("User.OpacityScale"), 0.0) end)
                     else
                         pcall(function() c:DeactivateImmediate() end)
                         pcall(function() c:Deactivate() end)
@@ -623,6 +657,11 @@ local function spawnNativeTool(char, spec, partsStr, tintSpec)
     a:K2_SetActorRelativeTransform(base, false, {}, true)
     if spec.kind == "vac" and valid(a.NS_Extractor2_core) and not a.NS_Extractor2_core.bHiddenInGame then
         pcall(function() a.NS_Extractor2_core:Activate(true) end)
+    end
+    if spec.kind == "vac" and valid(a.NS_Vacuum_Suck) then
+        pcall(function() a.NS_Vacuum_Suck:Activate(true) end)
+        pcall(function() a.NS_Vacuum_Suck:SetFloatParameter(FName("User.SpawnRate"), 0.0) end)
+        pcall(function() a.NS_Vacuum_Suck:SetFloatParameter(FName("User.OpacityScale"), 0.0) end)
     end
     return a, base, body and {actor=a,mesh=body,scale=s,kind=spec.kind}
 end
@@ -944,6 +983,28 @@ local function mirrorForId(pid)
     return valid(c) and mirrors[c:GetFullName()] or nil
 end
 
+function M.vacuumNozzleOf(pid)
+    local a
+    if pid == nil then
+        a = valid(held.actor) and held.actor or nil
+    else
+        local m = mirrorForId(pid)
+        a = (m and m.nativeTool and m.nativeKind == "vac" and valid(m.actor)) and m.actor or nil
+    end
+    if not valid(a) then return nil end
+    local loc
+    pcall(function()
+        if valid(a.NS_Vacuum_Suck) then loc = a.NS_Vacuum_Suck:K2_GetComponentLocation()
+        elseif valid(a.SpinMesh) then loc = a.SpinMesh:K2_GetComponentLocation()
+        else
+            local base = a:K2_GetActorLocation()
+            local f = a:GetActorForwardVector()
+            loc = { X = base.X + f.X * 55, Y = base.Y + f.Y * 55, Z = base.Z + f.Z * 55 }
+        end
+    end)
+    return loc
+end
+
 -- BP_ToolSpawn_CutterShot simulates its Collider independently of the
 -- actor root. Mirror its path only: the native Detonate also deals damage.
 local cutters={IA_Tool_Target_ItemHarvest_Cutter_T1=1,IA_Tool_Target_ItemHarvest_Cutter_T2=2}
@@ -1236,6 +1297,25 @@ local function follow(char, m, pid)
                 m.actor.SpinAmount=speed
                 pcall(function() m.actor:UpdateSpinningOnTick() end)
                 m.actor.SpinAmount=sa
+            end
+            if m.nativeKind == "vac" then
+                local vacPower = math.max(speed, m.nativeActive and 1.0 or 0.0)
+                if math.abs(vacPower - (m.lastVacPower or -1)) > 0.02 then
+                    m.lastVacPower = vacPower
+                    pcall(function()
+                        if valid(m.actor.NS_Vacuum_Suck) then
+                            m.actor.NS_Vacuum_Suck:SetFloatParameter(FName("User.SpawnRate"), vacPower)
+                            m.actor.NS_Vacuum_Suck:SetFloatParameter(FName("User.OpacityScale"), vacPower)
+                        end
+                        if valid(m.actor.SM_VFX_lightCone) then
+                            local show = vacPower > 0.05
+                            m.actor.SM_VFX_lightCone:SetVisibility(show, false)
+                            if show then
+                                m.actor.SM_VFX_lightCone:SetScalarParameterValueOnMaterials(FName("AnimOpac"), 2.0 + 6.0 * (1.0 - vacPower))
+                            end
+                        end
+                    end)
+                end
             end
         end
         if fx and fx.active then
@@ -1573,6 +1653,9 @@ local function hookUse()
     local VAC = "/Game/Gameplay/Inventory/Items/Tools/Vacuum/BP_Tool_Target_ItemHarvest_Vacuum.BP_Tool_Target_ItemHarvest_Vacuum_C:"
     hookTool(VAC .. "SpinUpAnimStart", function(self) if safety.active() and not isMirrorSelf(self) then send("g.hands.act", "vac|1") end end)
     hookTool(VAC .. "SpinDownAnimStart", function(self) if safety.active() and not isMirrorSelf(self) then send("g.hands.act", "vac|0") end end)
+    local VAC2 = "/Game/Gameplay/Inventory/Items/Tools/Vacuum/BP_Tool_Target_ItemHarvest_Vacuum_Light_T2.BP_Tool_Target_ItemHarvest_Vacuum_Light_T2_C:"
+    hookTool(VAC2 .. "T2SpinUpStart", function(self) if safety.active() and not isMirrorSelf(self) then send("g.hands.act", "vac|1") end end)
+    hookTool(VAC2 .. "T2SpinDownStart", function(self) if safety.active() and not isMirrorSelf(self) then send("g.hands.act", "vac|0") end end)
 
     -- 4. Impact Hammer: native SpinUpAnimStart / SpinDownAnimStart + real impact burst
     local HAM = "/Game/Gameplay/Inventory/Items/Tools/Breaker/BP_Tool_Target_Breaker.BP_Tool_Target_Breaker_C:"

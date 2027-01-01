@@ -46,7 +46,9 @@ static constexpr size_t BITSET_MAX_IDX = 524288;
 std::atomic<uint64_t> g_tracked_bits[BITSET_MAX_IDX / 64]{};
 std::atomic<bool> g_has_tracked{false};
 std::atomic<bool> g_shutdown{false};
-bool g_listeners_installed = false;
+std::atomic<bool> g_loading{false};
+bool g_create_installed = false;
+bool g_delete_installed = false;
 
 inline auto bit_set(int32_t idx) -> void
 {
@@ -68,23 +70,45 @@ inline auto bits_clear_all() -> void
     for (auto& w : g_tracked_bits) w.store(0, std::memory_order_relaxed);
 }
 
+inline auto item_usable(const FUObjectItem* item) -> bool
+{
+    if (!item) return false;
+    auto* mut = const_cast<FUObjectItem*>(item);
+    return mut->IsValid(false) && !mut->IsUnreachable() && !mut->IsPendingKill()
+        && !mut->HasAnyFlags(EInternalObjectFlags::AsyncLoading);
+}
+
+inline auto uobj_usable(const UObjectBase* obj) -> bool
+{
+    if (!obj) return false;
+    int32_t idx = const_cast<UObjectBase*>(obj)->GetInternalIndex();
+    if (idx < 0) return false;
+    FUObjectItem* item = FUObjectArray::IndexToObject(idx);
+    return item && item->GetUObject() == obj && item_usable(item);
+}
+
 class CreateListener final : public FUObjectCreateListener
 {
   public:
     void NotifyUObjectCreated(const UObjectBase* object, int32 index) override
     {
-        if (g_shutdown.load(std::memory_order_relaxed) || !g_has_tracked.load(std::memory_order_relaxed)) return;
+        if (g_shutdown.load(std::memory_order_relaxed) || g_loading.load(std::memory_order_relaxed)
+            || !g_has_tracked.load(std::memory_order_relaxed)) return;
         if (!object || index < 0) return;
+        FUObjectItem* item = FUObjectArray::IndexToObject(index);
+        if (!item_usable(item)) return;
         const UClass* cls = object->GetClassPrivate();
-        if (!cls) return;
+        if (!cls || !uobj_usable(cls)) return;
 
         std::lock_guard lock(g_mutex);
         auto cit = g_cls_cache.find(cls);
         if (cit == g_cls_cache.end())
         {
             std::vector<int32_t> hits;
-            for (const UStruct* s = cls; s; s = s->GetSuperStruct())
+            int depth = 0;
+            for (const UStruct* s = cls; s && depth < 32; s = s->GetSuperStruct(), ++depth)
             {
+                if (!uobj_usable(s)) break;
                 int32_t cidx = static_cast<int32_t>(s->GetNamePrivate().GetComparisonIndex().ToUnstableInt());
                 if (g_buckets.contains(cidx)) hits.push_back(cidx);
             }
@@ -111,9 +135,14 @@ class CreateListener final : public FUObjectCreateListener
     {
         g_shutdown.store(true, std::memory_order_release);
         g_has_tracked.store(false, std::memory_order_relaxed);
+        pt_on_uobject_array_shutdown();
         // the engine aborts the exit ("All UObject delete listeners should be unregistered") if a listener stays
-        FUObjectArray::RemoveUObjectCreateListener(this);
-        g_listeners_installed = false;
+        if (g_create_installed)
+        {
+            FUObjectArray::RemoveUObjectCreateListener(this);
+            g_create_installed = false;
+        }
+        pt_begin_shutdown();
     }
 };
 
@@ -140,8 +169,13 @@ class DeleteListener final : public FUObjectDeleteListener
     {
         g_shutdown.store(true, std::memory_order_release);
         g_has_tracked.store(false, std::memory_order_relaxed);
-        FUObjectArray::RemoveUObjectDeleteListener(this);
-        g_listeners_installed = false;
+        pt_on_uobject_array_shutdown();
+        if (g_delete_installed)
+        {
+            FUObjectArray::RemoveUObjectDeleteListener(this);
+            g_delete_installed = false;
+        }
+        pt_begin_shutdown();
     }
 };
 
@@ -155,24 +189,40 @@ auto widen(const std::string& s) -> std::wstring
 
 auto ensure_listeners_locked() -> void
 {
-    if (!g_listeners_installed && !g_shutdown.load(std::memory_order_relaxed))
+    if (!g_shutdown.load(std::memory_order_relaxed))
     {
-        FUObjectArray::AddUObjectCreateListener(&g_create_listener);
-        FUObjectArray::AddUObjectDeleteListener(&g_delete_listener);
-        g_listeners_installed = true;
+        if (!g_create_installed)
+        {
+            FUObjectArray::AddUObjectCreateListener(&g_create_listener);
+            g_create_installed = true;
+        }
+        if (!g_delete_installed)
+        {
+            FUObjectArray::AddUObjectDeleteListener(&g_delete_listener);
+            g_delete_installed = true;
+        }
     }
 }
 } // namespace
+
+auto pt_objindex_set_loading(bool loading) -> void
+{
+    g_loading.store(loading, std::memory_order_release);
+}
 
 auto pt_objindex_shutdown() -> void
 {
     g_shutdown.store(true, std::memory_order_relaxed);
     std::lock_guard lock(g_mutex);
-    if (g_listeners_installed)
+    if (g_create_installed)
     {
         FUObjectArray::RemoveUObjectCreateListener(&g_create_listener);
+        g_create_installed = false;
+    }
+    if (g_delete_installed)
+    {
         FUObjectArray::RemoveUObjectDeleteListener(&g_delete_listener);
-        g_listeners_installed = false;
+        g_delete_installed = false;
     }
     g_buckets.clear();
     g_rev.clear();
@@ -207,6 +257,7 @@ auto pt_register_objindex(const LuaMadeSimple::Lua& lua) -> void
 
     lua.register_function("PTNative_IndexReset", [](const LuaMadeSimple::Lua& l) -> int {
         if (g_shutdown.load(std::memory_order_acquire) || pt_is_shutting_down()) { l.set_bool(false); return 1; }
+        g_loading.store(false, std::memory_order_release);
         std::lock_guard lock(g_mutex);
         for (auto& [_, b] : g_buckets)
         {
@@ -293,7 +344,7 @@ auto pt_register_objindex(const LuaMadeSimple::Lua& lua) -> void
         for (const auto& [idx, ptr] : snap)
         {
             FUObjectItem* item = FUObjectArray::IndexToObject(idx);
-            if (!item || !item->IsValid(false) || item->IsUnreachable()) continue;
+            if (!item_usable(item)) continue;
             UObject* obj = item->GetUObject();
             if (!obj || obj != ptr) continue;
             if (obj->HasAnyFlags(RF_ClassDefaultObject)) continue;

@@ -2276,6 +2276,13 @@ function M.onTransitionGo()
     common.defer(350, reapply)
 end
 
+function M.transitionSeatReady()
+    if common.netMode() ~= "client" then return true end
+    if M.prevGuestSeat or M.pendingReenter then return false end
+    if riding and not guestExitingNative and not riding.confirmed then return false end
+    return true
+end
+
 net.on("g.car.seatAck", function(_, data)
     if common.netMode() ~= "client" or not riding then return end
     if riding.confirmed or guestExitingNative then return end

@@ -35,6 +35,7 @@ Call g_ring[RING]{};
 std::atomic<unsigned> g_ring_next{0};
 DWORD g_game_thread = 0;
 std::atomic<int32_t> g_fn_receive_shutdown{0};
+std::atomic<int32_t> g_fn_k2_shutdown{0};
 
 auto on_pre(Hook::TCallbackIterationData<void>&, UObject* context, UFunction* function, void*) -> void
 {
@@ -48,9 +49,16 @@ auto on_pre(Hook::TCallbackIterationData<void>&, UObject* context, UFunction* fu
             shut_idx = static_cast<int32_t>(FName(STR("ReceiveShutdown"), FNAME_Find).GetComparisonIndex().ToUnstableInt());
             if (shut_idx != 0) g_fn_receive_shutdown.store(shut_idx, std::memory_order_relaxed);
         }
-        if (shut_idx != 0 && static_cast<int32_t>(function->GetNamePrivate().GetComparisonIndex().ToUnstableInt()) == shut_idx)
+        int32_t k2_shut_idx = g_fn_k2_shutdown.load(std::memory_order_relaxed);
+        if (k2_shut_idx == 0)
         {
-            // Engine exit started (GameInstance::ReceiveShutdown): tear down listeners, threads, and hooks cleanly NOW,
+            k2_shut_idx = static_cast<int32_t>(FName(STR("K2_Shutdown"), FNAME_Find).GetComparisonIndex().ToUnstableInt());
+            if (k2_shut_idx != 0) g_fn_k2_shutdown.store(k2_shut_idx, std::memory_order_relaxed);
+        }
+        const int32_t fn_idx = static_cast<int32_t>(function->GetNamePrivate().GetComparisonIndex().ToUnstableInt());
+        if ((shut_idx != 0 && fn_idx == shut_idx) || (k2_shut_idx != 0 && fn_idx == k2_shut_idx))
+        {
+            // Engine exit started (GameInstance::ReceiveShutdown / K2_Shutdown): tear down listeners, threads, and hooks cleanly NOW,
             // BEFORE FUObjectArray::ShutdownUObjectArray() and SteamAPI_Shutdown()!
             pt_begin_shutdown();
             return;

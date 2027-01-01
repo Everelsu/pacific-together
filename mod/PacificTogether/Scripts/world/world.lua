@@ -43,6 +43,7 @@ local REPLICATED = {
     "BP_Hazard_ConductiveLink_C", "BP_Hazard_Spore_Tendril_C",
     "BP_Hazard_LargeGeyser_GlowFeedback_C", "BP_Anomaly_StatusEffect_C",
     "BP_AnchorPull_IASpawn_Base_C", "BP_landmine_Light_C", "BP_SetPiece_01_TownAnomaly_C",
+    "BP_AcidSquall_Helper_C",
 }
 -- Short-lived VFX / spawn-animation anomalies whose local guest timelines/VFX must keep ticking
 local KEEP_GUEST_TICK = {
@@ -103,6 +104,64 @@ end
 local OBJMARK = "BP_ScriptKit_GobblerMap_GenericObjective_C"
 local function f(v) return string.format("%.4f", v) end
 
+local mpcCache = {}
+RegisterLoadMapPreHook(function() mpcCache = {} end)
+local function getMpc()
+    local lib = common.resolve(mpcCache.lib)
+    local mg = common.resolve(mpcCache.g)
+    local mv = common.resolve(mpcCache.v)
+    if not lib then
+        local o = StaticFindObject("/Script/Engine.Default__KismetMaterialLibrary")
+        if o and o:IsValid() then lib = o; mpcCache.lib = common.lease(o) end
+    end
+    if not mg then
+        local o = StaticFindObject("/Game/BaseArt/MPC/MPC_GlobalProperties.MPC_GlobalProperties")
+        if o and o:IsValid() then mg = o; mpcCache.g = common.lease(o) end
+    end
+    if not mv then
+        local o = StaticFindObject("/Game/VFX/MPC_VFX.MPC_VFX")
+        if o and o:IsValid() then mv = o; mpcCache.v = common.lease(o) end
+    end
+    return lib, mg, mv
+end
+
+local function readStormWall(st)
+    if not (st and live(st)) then return nil, nil end
+    local wall = table.concat({ f(st.Vol_Rad_Main or 0), f(st.Vol_Rad_Weak or 0), tostring(st.Collapsed == true) }, "|")
+    local appearOp, radOp, zoneOp, vfxOp, yellowOp = 0, 0, 0, 0, 0
+    local fwX, fwY, swX, swY, gwOpen = 0, 0, 0, 0, 0
+    pcall(function() appearOp = tonumber(st.StormAppearOpacity) or 0 end)
+    pcall(function() radOp = tonumber(st.StormRadiusOpacity) or 0 end)
+    pcall(function() gwOpen = st.GateWayOpen and 1 or 0 end)
+    local lib, mg, mv = getMpc()
+    if lib and mg then
+        pcall(function() zoneOp = tonumber(lib:GetScalarParameterValue(st, mg, FName("ZoneStormOpacity"))) or 0 end)
+    end
+    if lib and mv then
+        pcall(function() vfxOp = tonumber(lib:GetScalarParameterValue(st, mv, FName("Storm Opacity"))) or 0 end)
+    end
+    pcall(function()
+        if st.MID_YellowWall and st.MID_YellowWall:IsValid() then
+            yellowOp = tonumber(st.MID_YellowWall:K2_GetScalarParameterValue(FName("Opacity"))) or 0
+        end
+    end)
+    pcall(function()
+        if st.FirstWall and st.FirstWall:IsValid() then
+            local rl = st.FirstWall.RelativeLocation
+            if rl then fwX, fwY = rl.X or 0, rl.Y or 0 end
+        end
+        if st.SecondWall and st.SecondWall:IsValid() then
+            local rl = st.SecondWall.RelativeLocation
+            if rl then swX, swY = rl.X or 0, rl.Y or 0 end
+        end
+    end)
+    local wallfx = table.concat({
+        f(appearOp), f(radOp), f(zoneOp), f(vfxOp), f(yellowOp),
+        f(fwX), f(fwY), f(swX), f(swY), tostring(gwOpen)
+    }, "|")
+    return wall, wallfx
+end
+
 local function snapshot()
     local L = {}
     local function add(k, v) L[#L + 1] = k .. "\t" .. tostring(v) end
@@ -154,7 +213,11 @@ local function snapshot()
     for _, c in ipairs({ "BP_LevelTransition_ExitPortal_C", PROP }) do each(c, function(o) names[#names + 1] = short(o) end) end
     add("keep", table.concat(names, ","))
     local st = firstLive("BP_ZoneStorm_Base_C")
-    if st then add("wall", table.concat({ f(st.Vol_Rad_Main), f(st.Vol_Rad_Weak), tostring(st.Collapsed) }, "|")) end
+    if st then
+        local wall, wallfx = readStormWall(st)
+        if wall then add("wall", wall) end
+        if wallfx then add("wallfx", wallfx) end
+    end
     for class, b in pairs(BOONS) do
         each(class, function(o)
             local l = o:K2_GetActorLocation()
@@ -251,10 +314,46 @@ local function hookGlob()
     end)
 end
 
+local STORM_CLS = "/Game/Gameplay/Hazards/ZoneSTorm/BP_ZoneStormRoyale.BP_ZoneStormRoyale_C"
+local STORM_EVENTS = {
+    "VFX_OnWeakWallEnterMap", "VFX_OnStrongWallEnterMap", "VFX_OnStrongWallImminent",
+    "VFX_WeakWallApproachingFeedback", "SFX_StrongWallApproachingFeedback", "SFX_WeakWallApproachingFeedback",
+    "VFX_OnYellowCollapseFinished", "VFX_OnRedCollapseFinished",
+}
+local stormHooked, stormFxReplaying = {}, false
+local function hookStormEvents()
+    if not StaticFindObject(STORM_CLS):IsValid() then return end
+    for _, evName in ipairs(STORM_EVENTS) do
+        if not stormHooked[evName] then
+            stormHooked[evName] = pcall(RegisterHook, STORM_CLS .. ":" .. evName, function()
+                if stormFxReplaying or not (M.enabled and safety.active() and not safety.guest()) or #net.guests() == 0 then return end
+                net.toGuests("g.world.stormfx", evName)
+            end)
+        end
+    end
+end
+
+local lastStormPacket, lastStormAt = nil, 0
+RegisterLoadMapPreHook(function() lastStormPacket, lastStormAt = nil, 0 end)
+LoopInGameThreadWithDelay(250, function()
+    if not (M.enabled and safety.active() and not safety.guest()) or #net.guests() == 0 then return end
+    local st = firstLive("BP_ZoneStorm_Base_C")
+    if not st then lastStormPacket = nil; return end
+    local wall, wallfx = readStormWall(st)
+    if not (wall and wallfx) then return end
+    local pkt = wall .. "\n" .. wallfx
+    local nowT = os.clock()
+    if pkt ~= lastStormPacket or nowT - lastStormAt >= 1.0 then
+        lastStormPacket, lastStormAt = pkt, nowT
+        net.toGuests("g.world.storm", pkt)
+    end
+end)
+
 local lastWorldSig, lastWorldAt, lastWorldGuests = nil, 0, 0
 RegisterLoadMapPreHook(function() lastWorldSig, lastWorldAt, lastWorldGuests = nil, 0, 0 end)
 local function hostTick()
     try("globhook", hookGlob)
+    try("stormhook", hookStormEvents)
     replicate()
     if M.coopWeather then try("coopweather", spookyTick) end
     local data = snapshot()
@@ -434,8 +533,70 @@ local function applyTime(s)
 end
 
 local gateMissing, gateShown -- the last gateway position logged as not found / shown, so each happens once
-local stormWallTarget = nil -- { st, main, weak, collapsed }
+local stormWallTarget = nil -- { st, main, weak, collapsed, appearOp, radOp, zoneOp, vfxOp, yellowOp, fwX, fwY, swX, swY, gwOpen, lastConstructAt, lastZoneCheckAt, inStrong, inWeak, splineBound }
 RegisterLoadMapPostHook(function() gateMissing, gateShown, stormWallTarget = nil, nil, nil end)
+local function applyWallData(wallStr, wallFxStr)
+    local st = firstLive("BP_ZoneStorm_Base_C")
+    if not (st and wallStr) then return end
+    local v = split(wallStr)
+    local tm, tw, col = tonumber(v[1]), tonumber(v[2]), v[3] == "true"
+    if not (tm and tw) then return end
+    st.Collapsed = col
+    local prev = stormWallTarget
+    local firstOrJump = not prev or not live(prev.st) or prev.st:GetAddress() ~= st:GetAddress() or math.abs((st.Vol_Rad_Main or 0) - tm) > 25000
+    if firstOrJump then
+        st.Vol_Rad_Main, st.Vol_Rad_Weak = tm, tw
+    end
+    local sw = (prev and live(prev.st) and prev.st:GetAddress() == st:GetAddress()) and prev or { st = st }
+    sw.main, sw.weak, sw.collapsed = tm, tw, col
+    if wallFxStr then
+        local fx = split(wallFxStr)
+        sw.appearOp = tonumber(fx[1]) or sw.appearOp or 0
+        sw.radOp = tonumber(fx[2]) or sw.radOp or 0
+        sw.zoneOp = tonumber(fx[3]) or sw.zoneOp or 0
+        sw.vfxOp = tonumber(fx[4]) or sw.vfxOp or 0
+        sw.yellowOp = tonumber(fx[5]) or sw.yellowOp or 0
+        sw.fwX = tonumber(fx[6]) or sw.fwX or 0
+        sw.fwY = tonumber(fx[7]) or sw.fwY or 0
+        sw.swX = tonumber(fx[8]) or sw.swX or 0
+        sw.swY = tonumber(fx[9]) or sw.swY or 0
+        sw.gwOpen = tonumber(fx[10]) or sw.gwOpen or 0
+        pcall(function()
+            if st.FirstWall and st.FirstWall:IsValid() then
+                local cur = st.FirstWall.RelativeLocation
+                if math.abs((cur.X or 0) - sw.fwX) + math.abs((cur.Y or 0) - sw.fwY) > 10 then
+                    st.FirstWall:K2_SetRelativeLocation({ X = sw.fwX, Y = sw.fwY, Z = cur.Z or 0 }, false, {}, true)
+                end
+            end
+            if st.SecondWall and st.SecondWall:IsValid() then
+                local cur = st.SecondWall.RelativeLocation
+                if math.abs((cur.X or 0) - sw.swX) + math.abs((cur.Y or 0) - sw.swY) > 10 then
+                    st.SecondWall:K2_SetRelativeLocation({ X = sw.swX, Y = sw.swY, Z = cur.Z or 0 }, false, {}, true)
+                end
+            end
+        end)
+    end
+    if firstOrJump then
+        sw.lastConstructAt = 0
+    end
+    stormWallTarget = sw
+end
+net.on("g.world.storm", function(_, data)
+    if not (M.enabled and safety.guest()) or type(data) ~= "string" then return end
+    local w, fx = data:match("^([^\n]+)\n?(.*)$")
+    if w then try("stormwall", applyWallData, w, fx ~= "" and fx or nil) end
+end)
+net.on("g.world.stormfx", function(_, evName)
+    if not (M.enabled and safety.guest()) or type(evName) ~= "string" then return end
+    local allowed = false
+    for _, n in ipairs(STORM_EVENTS) do if n == evName then allowed = true; break end end
+    if not allowed then return end
+    local st = firstLive("BP_ZoneStorm_Base_C")
+    if not st then return end
+    stormFxReplaying = true
+    pcall(function() if st[evName] then st[evName](st) end end)
+    stormFxReplaying = false
+end)
 local function applyStorm(s)
     local wb = whiteboard()
     if wb and s.instab then wb:SetTagFloat(INSTAB, tonumber(s.instab)) end
@@ -453,16 +614,7 @@ local function applyStorm(s)
             pcall(function() sm.OnInstabilityStormStateChange:Broadcast(newSt) end)
         end
     end
-    local st = firstLive("BP_ZoneStorm_Base_C")
-    if st and s.wall then
-        local v = split(s.wall)
-        local tm, tw, col = tonumber(v[1]), tonumber(v[2]), v[3] == "true"
-        st.Collapsed = col
-        if not stormWallTarget or not live(stormWallTarget.st) or math.abs((st.Vol_Rad_Main or 0) - tm) > 25000 then
-            st.Vol_Rad_Main, st.Vol_Rad_Weak = tm, tw
-        end
-        stormWallTarget = { st = st, main = tm, weak = tw }
-    end
+    if s.wall then applyWallData(s.wall, s.wallfx) end
     -- the gateway the host summoned: its portal is the picked exit here too
     if sm and s.gate and s.gate ~= "none" then
         local p = common.findPortal(s.gate)
@@ -627,6 +779,10 @@ local function weatherTick()
         tod:SetCurrentWindDirection({X=v[4], Y=v[5], Z=v[6]})
     end
     if math.abs(tod.CurrentWetnessBuildup - v[7]) > 0.001 then tod:SetCurrentWetnessBuildup(v[7]) end
+    local mLib, mGlob = getMpc()
+    if mLib and mGlob then
+        pcall(mLib.SetScalarParameterValue, mLib, tod, mGlob, FName("Rain"), v[1])
+    end
     if not am or not am.VFXInitialized or M.mutate == "noambience" then return end
     if drift and am.RainSystem and am.RainSystem:IsValid() and am.RainSplashSystem and am.RainSplashSystem:IsValid() then
         am:UpdateRainVFX()
@@ -634,22 +790,38 @@ local function weatherTick()
     local car = package.loaded.car
     local actor = car and car.theCar(false)
     if actor and actor:IsValid() then
+        local cm = first("BP_CarManager_C")
+        if cm and (not cm.NewCarActor or not cm.NewCarActor:IsValid() or cm.NewCarActor:GetAddress() ~= actor:GetAddress()) then
+            pcall(function() cm.NewCarActor = actor end)
+        end
         local current = common.resolve(weather.car)
         if not current or current:GetAddress() ~= actor:GetAddress() then
-            weather.car, weather.rain = nil, nil
+            weather.car, weather.rain, weather.carRainVis, weather.windshieldAt = nil, nil, nil, 0
             local capture = actor.Capture_RainSim
             if capture and capture:IsValid() and actor.NS_RainSim:IsValid() and actor.NS_RainWipeBurst_L:IsValid()
                 and actor.NS_RainWipeBurst_R:IsValid() then
                 actor:RainSimSetup()
                 capture:SetActive(true, false)
-                if am.RainSystem and am.RainSystem:IsValid() then actor:SetCarRainVFXVisibility(not am.RainSystem.bHiddenInGame) end
                 weather.car = common.lease(actor)
             end
         end
-        -- Native density curve, local cave/roof occlusion and graphics options.
-        if weather.car and (drift or weather.rain ~= v[1]) then
-            am:UpdateWindshield()
+        local wantVis = v[1] > 0.005
+        if weather.car and weather.carRainVis ~= wantVis then
+            pcall(function() actor:SetCarRainVFXVisibility(wantVis) end)
+            if wantVis then
+                pcall(function()
+                    if actor.Capture_RainSim and actor.Capture_RainSim:IsValid() then actor.Capture_RainSim:SetActive(true, false) end
+                    if actor.NS_RainSim and actor.NS_RainSim:IsValid() then actor.NS_RainSim:Activate(false) end
+                end)
+            end
+            weather.carRainVis = wantVis
+        end
+        -- Refresh windshield rain on precipitation changes AND every 0.5 s while raining so cave/tunnel/garage occlusion updates live!
+        local nowW = os.clock()
+        if weather.car and (drift or weather.rain ~= v[1] or (wantVis and nowW - (weather.windshieldAt or 0) >= 0.5)) then
+            pcall(function() am:UpdateWindshield() end)
             weather.rain = v[1]
+            weather.windshieldAt = nowW
         end
     end
     if am.AmbsReadyToPlay and v[8] >= 0 and am.AcidRainPlaying ~= (v[8] == 1) then
@@ -752,11 +924,12 @@ net.on("g.world.pos", function(_, data)
                 if cx then at[n].c = { X = tonumber(cx), Y = tonumber(cy), Z = tonumber(cz) } end
             end
         end
+        local am = package.loaded.anommove -- anommove.lua places grabber/roamer positions & cores itself
         each("BP_Base_Hazard_C", function(o)
+            if am and am.owns and am.owns(o) then return end
             local l = at[o:GetFName():ToString()]
             if not l then return end
             o:K2_SetActorLocation(l, false, {}, true)
-            local am = package.loaded.anommove -- anommove.lua places grabber cores (and their physics) itself
             local c = l.c and not (am and am.enabled) and core(o)
             if c then c:K2_SetWorldLocation(l.c, false, {}, true) end
         end)
@@ -773,22 +946,101 @@ local function dist(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (
 local NEAR = 8000 -- uu: farther hazards jump to their updates unsmoothed (nobody sees it)
 LoopInGameThreadWithDelay(16, function()
     if not M.enabled or os.getenv("PT_MUTATE") == "nosmooth" or not safety.guest() then return end
+    local now = os.clock()
     if stormWallTarget and live(stormWallTarget.st) then
         pcall(function()
             local sw = stormWallTarget
-            sw.st.Vol_Rad_Main = sw.st.Vol_Rad_Main + (sw.main - sw.st.Vol_Rad_Main) * 0.08
-            sw.st.Vol_Rad_Weak = sw.st.Vol_Rad_Weak + (sw.weak - sw.st.Vol_Rad_Weak) * 0.08
+            local st = sw.st
+            local prevM, prevW = st.Vol_Rad_Main or 0, st.Vol_Rad_Weak or 0
+            local newM = prevM + (sw.main - prevM) * 0.10
+            local newW = prevW + (sw.weak - prevW) * 0.10
+            st.Vol_Rad_Main = newM
+            st.Vol_Rad_Weak = newW
+            if sw.appearOp ~= nil then st.StormAppearOpacity = sw.appearOp end
+            if sw.gwOpen ~= nil then st.GateWayOpen = (sw.gwOpen == 1) end
+            -- Reconstruct red dome + yellow wall meshes, influence volumes, and ARC map rings (~10 Hz or on jump)
+            if now - (sw.lastConstructAt or 0) >= 0.10 or math.abs(newM - prevM) > 250 or math.abs(newW - prevW) > 250 then
+                sw.lastConstructAt = now
+                pcall(function() st:ConstructVolume(0.0) end)
+                pcall(function() st:ConstructWeakStormVolume(0.0) end)
+                if sw.radOp and sw.radOp > 0 then st.StormRadiusOpacity = math.max(st.StormRadiusOpacity or 0, sw.radOp) end
+                local lib, mg = getMpc()
+                if lib and mg then
+                    local op = math.max(sw.zoneOp or 0, (st.StormRadiusOpacity or sw.radOp or 0) * (sw.appearOp or 0))
+                    pcall(lib.SetScalarParameterValue, lib, st, mg, FName("ZoneStormOpacity"), op)
+                end
+                if sw.yellowOp ~= nil then
+                    pcall(function()
+                        if not (st.MID_YellowWall and st.MID_YellowWall:IsValid()) and st.SM_ZoneStorm_YellowWall and st.SM_ZoneStorm_YellowWall:IsValid() then
+                            local matPath = "/Game/VFX/Gameplay/ZoneStorm/M_ZoneStorm_YellowBorder.M_ZoneStorm_YellowBorder"
+                            local mat = StaticFindObject(matPath)
+                            if not (mat and mat:IsValid()) then pcall(LoadAsset, matPath); mat = StaticFindObject(matPath) end
+                            if mat and mat:IsValid() then
+                                st.MID_YellowWall = st.SM_ZoneStorm_YellowWall:CreateDynamicMaterialInstance(0, mat, FName("None"))
+                            end
+                        end
+                        if st.MID_YellowWall and st.MID_YellowWall:IsValid() then
+                            st.MID_YellowWall:SetScalarParameterValue(FName("Opacity"), sw.yellowOp)
+                        end
+                    end)
+                end
+                if not sw.splineBound and st.NS_ZoneStorm_Border and st.NS_ZoneStorm_Border:IsValid() then
+                    sw.splineBound = true
+                    pcall(function() st.NS_ZoneStorm_Border:SetNiagaraVariableObject("User.MySpline", st) end)
+                end
+            end
+            -- Local Guest inside/outside storm evaluation (~5 Hz): drives native ToD_Simulation storm lighting, lightning & Wwise RTPC
+            if now - (sw.lastZoneCheckAt or 0) >= 0.20 then
+                sw.lastZoneCheckAt = now
+                pcall(function() st:UpdateAmbientEffectData() end)
+                local pc = UEHelpers.GetPlayerController()
+                local pawn = pc and pc:IsValid() and pc.Pawn
+                if pawn and pawn:IsValid() then
+                    local pl = pawn:K2_GetActorLocation()
+                    local inStrong, inWeak = false, false
+                    if st.SecondWall and st.SecondWall:IsValid() and newM > 1 then
+                        local sl = st.SecondWall:K2_GetComponentLocation()
+                        local d = math.sqrt((pl.X - sl.X) ^ 2 + (pl.Y - sl.Y) ^ 2)
+                        inStrong = d > newM
+                    end
+                    if st.FirstWall and st.FirstWall:IsValid() and newW > 1 then
+                        local fl = st.FirstWall:K2_GetComponentLocation()
+                        local d = math.sqrt((pl.X - fl.X) ^ 2 + (pl.Y - fl.Y) ^ 2)
+                        inWeak = d > newW
+                    end
+                    local sm = first("BP_StormManager_C")
+                    if sm then
+                        if sw.inStrong ~= inStrong then
+                            sw.inStrong = inStrong
+                            sm.PlayerInsideStrongStorm = inStrong
+                            pcall(function()
+                                if inStrong then sm.PlayerEnteredStrongStorm:Broadcast()
+                                else sm.PlayerExitStrongStorm:Broadcast() end
+                            end)
+                        end
+                        if sw.inWeak ~= inWeak then
+                            sw.inWeak = inWeak
+                            sm.PlayerInsideWeakStorm = inWeak
+                            pcall(function()
+                                if inWeak then sm.PlayerEnterWeakStorm:Broadcast()
+                                else sm.PlayerExitWeakStorm:Broadcast() end
+                            end)
+                        end
+                    end
+                end
+            end
         end)
     end
-    local now = os.clock()
     if now - scanned > 1 then
         scanned, hz = now, {}
         -- only hazards near the guest: every hazard of a big zone each frame cost ~6 ms a frame after 2 h (playtest 2026-10-31)
         local pc = UEHelpers.GetPlayerController()
         local me = pc and pc:IsValid() and pc.Pawn
         local here = me and me:IsValid() and me:K2_GetActorLocation()
+        local am = package.loaded.anommove
         each("BP_Base_Hazard_C", function(o)
-            if o.Role == 1 and not (WI:IsValid() and o:IsA(WI)) and (not here or dist(o:K2_GetActorLocation(), here) < NEAR) then hz[#hz + 1] = o end
+            if o.Role == 1 and not (WI:IsValid() and o:IsA(WI)) and not (am and am.owns and am.owns(o))
+                and (not here or dist(o:K2_GetActorLocation(), here) < NEAR) then hz[#hz + 1] = o end
         end)
     end
     for _, o in ipairs(hz) do

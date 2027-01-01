@@ -35,24 +35,105 @@ end
 -- host ----------------------------------------------------------------------------------------------------------------------
 
 local expectGuest, holdSince, routeAt, hadGuestsAt = false, nil, nil, -100
+local expectedGuests, hadExpected, guestReady, releasing, hostInputLocked = {}, false, {}, false, false
 local clock=require("worldclock")
 local clocks = {} -- guest controller address -> { lease, since, done }: its world-clock handshake (3-4 players: one per guest)
 local function startClock(pc)
     if clocks[pc:GetAddress()] then return end
     clock.begin(pc); clocks[pc:GetAddress()] = { lease = common.lease(pc), since = os.clock() }
 end
--- the hold ends once every guest has its spawned character and its clock (or its clock timed out)
+local function lockHostInput(on)
+    if on then
+        if hostInputLocked then return end
+        local pc = UEHelpers.GetPlayerController()
+        if valid(pc) then
+            pcall(function() pc:SetIgnoreMoveInput(true) end)
+            pcall(function() pc:SetIgnoreLookInput(true) end)
+            hostInputLocked = true
+        end
+    else
+        if not hostInputLocked then return end
+        local pc = UEHelpers.GetPlayerController()
+        if valid(pc) then
+            pcall(function() pc:SetIgnoreMoveInput(false) end)
+            pcall(function() pc:SetIgnoreLookInput(false) end)
+        end
+        hostInputLocked = false
+    end
+end
+local function snapshotExpectedGuests()
+    local out = {}
+    local sess = package.loaded.session
+    for _, pc in ipairs(net.guests()) do
+        local info = sess and sess.guestInfo and sess.guestInfo(pc) or nil
+        out[#out + 1] = {
+            key = (info and (info.sid or info.pid or info.login)) or pc:GetFullName(),
+            name = overlay.nameOf(pc),
+            sid = info and info.sid or nil,
+        }
+    end
+    return out
+end
+local function pruneAbsentSteamGuests()
+    if not holdSince or os.clock() - holdSince <= 4.0 or #expectedGuests == 0 then return end
+    if not PTNative_SteamLobbyMembers then return end
+    local ok, _, members = pcall(PTNative_SteamLobbyMembers)
+    if not ok or type(members) ~= "string" or #members == 0 then return end
+    local inLobby = {}
+    for m in members:gmatch("%d+") do inLobby[m] = true end
+    local sess = package.loaded.session
+    local connectedSid = {}
+    for _, pc in ipairs(net.guests()) do
+        local info = sess and sess.guestInfo and sess.guestInfo(pc) or nil
+        if info and info.sid then connectedSid[info.sid] = true end
+    end
+    local kept = {}
+    for _, e in ipairs(expectedGuests) do
+        if e.sid and not inLobby[e.sid] and not connectedSid[e.sid] then
+            log("PT|trans host dropped absent lobby guest %s", tostring(e.name or e.sid))
+        else
+            kept[#kept + 1] = e
+        end
+    end
+    expectedGuests = kept
+end
+local function readyCounts()
+    local list = net.guests()
+    local need = #expectedGuests > 0 and #expectedGuests or 1
+    local ready, waitSec = 0, holdSince and (os.clock() - holdSince) or 0
+    for _, g in ipairs(list) do
+        local addr = g:GetAddress()
+        local life = net.lifecycle(g)
+        local c = clocks[addr]
+        local clockOk = (net.peerSupports(g, 'world-clock') and (clock.ready(g) or (c and c.done)))
+        local lifeOk = (life == "active") or (waitSec > 25 and life == "baseline")
+        local rdyOk = (guestReady[addr] == true) or (waitSec > 20 and life == "active")
+        if valid(g.Pawn) and clockOk and lifeOk and rdyOk then ready = ready + 1 end
+    end
+    return ready, math.max(need, #list)
+end
+local function updateHostHoldText()
+    local ls = screen()
+    if not ls then return end
+    local r, tot = readyCounts()
+    pcall(function() ls.CurrentStateText:SetText(FText(string.format("WAITING FOR PLAYERS (%d/%d) \226\128\148 SYNCING... [F7 SKIP]", r, tot))) end)
+end
+-- the hold ends once every expected guest has reconnected, spawned, synced baseline, synced clock, and sent g.trans.rdy
 local function allReady()
     local list = net.guests()
-    if #list == 0 then return false end -- after the load the guests reconnect: none yet is not "all ready" (dayclock 2026-11-14)
+    local waitSec = holdSince and (os.clock() - holdSince) or 0
+    if hadExpected and #expectedGuests == 0 and #list == 0 then return true end
+    local need = #expectedGuests > 0 and #expectedGuests or 1
+    if #list == 0 or #list < need then return false end
     for _, g in ipairs(list) do
         local life = net.lifecycle(g)
-        if life ~= "baseline" and life ~= "active" then return false end
-        -- Wait until the guest's pawn is actually spawned (keeps garage returns & zone entries in lockstep!)
         if not valid(g.Pawn) then return false end
+        if life ~= "active" and not (waitSec > 25 and life == "baseline") then return false end
         if not net.peerSupports(g, 'world-clock') then return false end
-        local c = clocks[g:GetAddress()]
+        local addr = g:GetAddress()
+        local c = clocks[addr]
         if not clock.ready(g) and not (c and c.done) then startClock(g); return false end
+        if not guestReady[addr] and not (waitSec > 20 and life == "active") then return false end
     end
     return true
 end
@@ -78,21 +159,42 @@ local function dismissStuckJunctionBanner()
 end
 local function others() return #net.guests() > 1 and "the others" or overlay.other() end
 local function release(why,force)
-    if not holdSince then return end
+    if not holdSince or releasing then return end
     if not force and not allReady() then return end
+    releasing = true
     local clocked, synced = false, true
     for _, g in ipairs(net.guests()) do
         if net.peerSupports(g, 'world-clock') then clocked, synced = true, synced and clock.ready(g) end
     end
     if clocked then why = why .. (synced and ' (guest clock ready)' or ' (clock timeout)') end
-    local ls = screen()
-    if ls then ls.FadeGoal = 0.0; ls.FadeDirection = false end
-    log("PT|trans host release after %.1f s: %s", os.clock() - holdSince, why)
-    holdSince, expectGuest = nil, false
     net.toGuests("g.trans", "go")
-    -- If the welcome banner or junction conditions toast got stuck, dismiss them after their normal display window.
-    common.defer(11000, function() pcall(dismissStuckJunctionBanner) end)
+    local leadMs = 0
+    if not force then
+        leadMs = 35
+        if PTNative_TunnelRtt then
+            local ok, _, avg = pcall(PTNative_TunnelRtt)
+            if ok and type(avg) == "number" and avg > 0 then
+                leadMs = math.max(0, math.min(150, math.floor(avg * 0.5)))
+            end
+        end
+    end
+    local started = holdSince
+    local function finishRelease()
+        lockHostInput(false)
+        local ls = screen()
+        if ls then ls.FadeGoal = 0.0; ls.FadeDirection = false end
+        log("PT|trans host release after %.1f s (lead=%dms): %s", os.clock() - started, leadMs, why)
+        holdSince, releasing, expectGuest, expectedGuests, hadExpected, guestReady = nil, false, false, {}, false, {}
+        -- If the welcome banner or junction conditions toast got stuck, dismiss them after their normal display window.
+        common.defer(11000, function() pcall(dismissStuckJunctionBanner) end)
+    end
+    if leadMs > 0 then common.defer(leadMs, finishRelease) else finishRelease() end
 end
+common.onKey("F7", function()
+    if OFF or common.netMode() ~= "listen" or not holdSince or releasing then return end
+    overlay.post("Skipped waiting for players", "warn")
+    release("host skipped (F7)", true)
+end)
 local hooked = {}
 local function hook(path, fn)
     if hooked[path] then return end
@@ -303,19 +405,21 @@ local function hookAll()
     -- UE4SS RegisterHook fires PRE-execution: defer 0 ms so our hold runs AFTER K2_OnLevelReady sets FadeGoal=0,
     -- preventing a premature first LoadScreenFinishedFadingOut (which triggered DisplayWelcomeBanner twice and left it stuck!).
     hook("/Game/UI/System/LoadingScreen.LoadingScreen_C:K2_OnLevelReady", function(self)
-        if OFF or not expectGuest or common.netMode() ~= "listen" then return end
-        holdSince = os.clock()
+        local mn = mapName()
+        if OFF or not expectGuest or common.netMode() ~= "listen" or mn == MENU or mn == "Transition_EmptyToGarage" then return end
+        holdSince, releasing = os.clock(), false
+        lockHostInput(true)
         overlay.post("Waiting for " .. others() .. " to load\226\128\166")
-        log("PT|trans host hold")
+        log("PT|trans host hold (%d expected)", #expectedGuests > 0 and #expectedGuests or 1)
         local function applyHold()
-            if not holdSince then return end
+            if not holdSince or releasing then return end
             local ls = screen()
             if not ls then return end
             ls.FadeGoal = 1.0
             ls.FadeDirection = true
             pcall(function() ls.StatusBox:SetRenderOpacity(1.0) end)
             pcall(function() ls.CurrentStatusSwitcher:SetActiveWidgetIndex(0) end)
-            pcall(function() ls.CurrentStateText:SetText(FText("WAITING FOR " .. others():upper() .. "...")) end)
+            updateHostHoldText()
             pcall(function() ls.StatusBorder.Slot:SetAutoSize(true) end)
         end
         applyHold()
@@ -323,22 +427,52 @@ local function hookAll()
     end)
 end
 
--- the guest's character is there (net.lua): let go, or tell a guest that joined mid-map to show the world
+net.on("g.trans.rdy", function(pc, data)
+    if OFF or common.netMode() ~= "listen" or not valid(pc) then return end
+    if data and data ~= "" and data ~= net.worldToken() then return end
+    guestReady[pc:GetAddress()] = true
+    if holdSince then release("guest ready signal") else net.toGuest(pc, "g.trans", "go") end
+end)
+
+-- the guest's character & baseline are there (net.lua): release once all expected guests are ready, or let a mid-map joiner in
 net.ready = function(pc)
     if OFF then return end
     if not clock.ready(pc) then
         startClock(pc)
-    elseif holdSince then release("guest ready") else net.toGuest(pc, "g.trans", "go") end
+    elseif holdSince then
+        release("guest baseline ready")
+    else
+        local addr = pc:GetAddress()
+        if guestReady[addr] then
+            net.toGuest(pc, "g.trans", "go")
+        else
+            local lease = common.lease(pc)
+            common.defer(4000, function()
+                local target = common.resolve(lease)
+                if target and not holdSince and common.netMode() == "listen" then
+                    net.toGuest(target, "g.trans", "go")
+                end
+            end)
+        end
+    end
 end
 
 RegisterLoadMapPreHook(function()
-    clocks = {}
+    lockHostInput(false)
+    clocks, guestReady, releasing = {}, {}, false
     pcall(function()
-        -- On garage returns (ExitPortal / BaseSaveGameManager), remote pawns can be cleaned up just before LoadMapPreHook.
-        -- Check hadGuestsAt as well so the host still holds its loading screen until the guest finishes loading the garage!
-        if common.netMode() == "listen" and (#net.guests() > 0 or os.clock() - hadGuestsAt < 25) then
-            expectGuest = true
-            tell("load")
+        -- On garage returns (ExitPortal / BaseSaveGameManager / Transition_EmptyToGarage), remote pawns can be cleaned up
+        -- just before LoadMapPreHook. Snapshot connected guests when present, or preserve expectedGuests across the empty map.
+        if common.netMode() == "listen" then
+            if #net.guests() > 0 then
+                expectedGuests = snapshotExpectedGuests()
+                hadExpected = #expectedGuests > 0
+                expectGuest = true
+                tell("load")
+            elseif os.clock() - hadGuestsAt < 30 then
+                expectGuest = true
+                tell("load")
+            end
         end
     end)
 end)
@@ -346,6 +480,7 @@ end)
 -- guest ---------------------------------------------------------------------------------------------------------------------
 
 local phase, phaseAt, clientWorld, hostMap, charSince, hostLoadAt = nil, 0, nil, "", nil, -999 -- phase: "fade" (black), "load" (loading screen up), nil
+local mapLoadedAt, clientReadySent, clientReadyAt, lastReadySendAt = -999, false, -999, -999
 local function fadeCamera(from, to, secs, hold)
     local pc = UEHelpers.GetPlayerController()
     local cm = valid(pc) and pc.PlayerCameraManager
@@ -385,6 +520,9 @@ local function setPhase(p, why)
     if phase == p then return end
     log("PT|trans guest %s -> %s (%s)", tostring(phase), tostring(p), why)
     phase, phaseAt = p, os.clock()
+    if p == "load" or p == nil then
+        clientReadySent, clientReadyAt, lastReadySendAt = false, -999, -999
+    end
     overlay.transition(p ~= nil)
     if p == "load" then showScreen()
     elseif p == nil then
@@ -440,13 +578,25 @@ end)
 -- while we still wait for the host to place us
 RegisterLoadMapPreHook(function()
     routeAt = nil
+    mapLoadedAt, clientReadySent, clientReadyAt, lastReadySendAt = -999, false, -999, -999
     pcall(function() closeRoute(); hideScreen(); fadeCamera(0, 0, 0, false) end)
 end)
 RegisterLoadMapPostHook(function()
     pcall(function()
-        if mapName() == MENU then setPhase(nil, "menu"); return end
+        local mn = mapName()
+        if mn == MENU then
+            if common.netMode() == "listen" then
+                lockHostInput(false)
+                expectGuest, expectedGuests, hadExpected, holdSince, releasing, guestReady = false, {}, false, nil, false, {}
+            end
+            setPhase(nil, "menu")
+            return
+        end
+        if mn == "Transition_EmptyToGarage" then return end
         local s = package.loaded["session"]
         if OFF or common.netMode() ~= "client" or not (s and s.wanted()) then return end
+        mapLoadedAt = os.clock()
+        clientReadySent, clientReadyAt, lastReadySendAt = false, -999, -999
         -- a moment later: the engine takes its own copy down around here, ours must not sit in the viewport beside it
         common.defer(1000, function()
             pcall(function()
@@ -472,16 +622,18 @@ LoopInGameThreadWithDelay(100, function()
         end
         hookAll()
         if #net.guests() > 0 and not holdSince then pcall(checkFastGateCrossing, "listen") end
-        if holdSince then
+        if holdSince and not releasing then
+            pcall(pruneAbsentSteamGuests)
             local ls = screen()
             if ls then
                 ls.FadeGoal = 1.0
                 ls.FadeDirection = true
                 pcall(function() ls.StatusBox:SetRenderOpacity(1.0) end)
+                updateHostHoldText()
             end
             release("guests here")
         end -- lets go once allReady() holds (or starts their clocks)
-        if holdSince and os.clock() - holdSince > HOLD_MAX then
+        if holdSince and not releasing and os.clock() - holdSince > HOLD_MAX then
             overlay.post(others() .. " did not load in time", "warn")
             release("timeout", true)
         end
@@ -519,13 +671,39 @@ LoopInGameThreadWithDelay(100, function()
     end
     -- the host's transition was called off (nobody in the car at the portal): no drop followed the fade
     if phase == "fade" and os.clock() - phaseAt > 15 then setPhase(nil, "no travel followed") end
-    -- no "go" within 3 s of having our own character: the host's word is what makes both fade in together, but it must not
-    -- keep a guest on the screen when it does not come (an older host, a lost message)
+    -- Guest readiness handshake & live LoadingScreen text while waiting for host barrier
     local p = client and UEHelpers.GetPlayerController().Pawn or nil
     local char = valid(p) and p:IsA(StaticFindObject("/Script/PenDriverPro.BaseCharacter"))
     charSince = char and (charSince or os.clock()) or nil
-    if phase == "load" and charSince and os.clock() - charSince > 3
-        and (not net.hostSupports("intents") or net.lifecycle() == "active") then setPhase(nil, "own character, no go") end
+    local curMap = mapName()
+    if phase == "load" and client and curMap ~= MENU and curMap ~= "Transition_EmptyToGarage" then
+        local carMod = package.loaded.car
+        local seatOk = not (carMod and carMod.transitionSeatReady) or carMod.transitionSeatReady() or (charSince and os.clock() - charSince > 8)
+        local lifeOk = net.lifecycle() == "active" or (charSince and os.clock() - charSince > 15)
+        if char and os.clock() - mapLoadedAt >= 0.4 and lifeOk and seatOk then
+            if not clientReadySent or os.clock() - lastReadySendAt >= 1.5 then
+                if net.toHost("g.trans.rdy", net.worldToken() or "") then
+                    if not clientReadySent then
+                        clientReadySent, clientReadyAt = true, os.clock()
+                        log("PT|trans guest ready (active=%s)", tostring(net.lifecycle()))
+                    end
+                    lastReadySendAt = os.clock()
+                end
+            end
+        end
+        local ls = screen()
+        if ls and ls:IsInViewport() then
+            local txt = clientReadySent and "WAITING FOR ALL PLAYERS..." or (char and "SYNCING WORLD..." or "WAITING FOR HOST...")
+            pcall(function() ls.CurrentStateText:SetText(FText(txt)) end)
+        end
+    end
+    -- Fallback release only for legacy hosts without intents or if our explicit g.trans.rdy went unanswered for 12 s
+    if phase == "load" and (
+        (not net.hostSupports("intents") and charSince and os.clock() - charSince > 5)
+        or (clientReadySent and os.clock() - clientReadyAt > 12)
+    ) then
+        setPhase(nil, "own character, no go")
+    end
 end)
 
 function M.hostLoadPending() return os.clock() - hostLoadAt < 90 end

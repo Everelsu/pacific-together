@@ -62,11 +62,31 @@ namespace pt_guard // guard.cpp
 }
 
 static std::atomic<bool> g_shutting_down{false};
+static std::atomic<bool> g_uobject_array_shutdown{false};
 static UEngine* g_patched_engine = nullptr;
+static PVOID g_late_exit_veh = nullptr;
 
 auto pt_is_shutting_down() -> bool
 {
     return g_shutting_down.load(std::memory_order_acquire);
+}
+
+auto pt_on_uobject_array_shutdown() -> void
+{
+    g_uobject_array_shutdown.store(true, std::memory_order_release);
+}
+
+static LONG WINAPI pt_late_exit_veh(EXCEPTION_POINTERS* ep)
+{
+    if (!g_uobject_array_shutdown.load(std::memory_order_acquire)) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+    {
+        // Pacific Drive's own Wwise/CRT atexit teardown hits null pointers after ShutdownUObjectArray;
+        // terminate cleanly so UE4SS doesn't intercept them and emit spurious exit crash_*.dmp files.
+        OutputDebugStringA("[PacificTogether] Suppressed post-ShutdownUObjectArray exit AV; terminating with code 0.\n");
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // X1b: native travel (Browse -> LoadMap) drops ?listen, so the host would come back standalone.
@@ -184,6 +204,7 @@ static auto patch_load_map(UEngine* engine) -> void
 auto pt_begin_shutdown() -> void
 {
     if (g_shutting_down.exchange(true, std::memory_order_acq_rel)) return;
+    const bool uobj_gone = g_uobject_array_shutdown.load(std::memory_order_acquire);
     // Unregister FUObjectArray create/delete listeners FIRST — UE4 fatals on ShutdownUObjectArray if any listener remains!
     pt_objindex_shutdown();
     pt_car_sync_shutdown();
@@ -195,6 +216,25 @@ auto pt_begin_shutdown() -> void
     transport_shutdown();
     steam_shutdown();
     pt_background_shutdown();
+    pt_guard::shutdown();
+    if (!uobj_gone && g_patched_engine)
+    {
+        if (g_load_map)
+        {
+            patch_slot(g_patched_engine, STR("LoadMap"), reinterpret_cast<void*>(g_load_map));
+            g_load_map = nullptr;
+        }
+        if (g_browse)
+        {
+            patch_slot(g_patched_engine, STR("Browse"), reinterpret_cast<void*>(g_browse));
+            g_browse = nullptr;
+        }
+        g_patched_engine = nullptr;
+    }
+    if (!uobj_gone)
+    {
+        Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native shutdown complete\n"));
+    }
 }
 
 // S4: the Steam build id of the running game, through the game's own steam_api64.dll; 0 when Steam is not up
@@ -220,12 +260,18 @@ class PacificTogetherNative : public CppUserModBase
         Output::send<LogLevel::Verbose>(STR("[PacificTogether] PT|native loaded\n"));
         pt_guard::install();
         pt_background_install();
+        g_late_exit_veh = AddVectoredExceptionHandler(1, pt_late_exit_veh);
     }
 
     ~PacificTogetherNative() override
     {
         pt_begin_shutdown();
         pt_guard::shutdown();
+        if (g_late_exit_veh && !g_uobject_array_shutdown.load(std::memory_order_acquire))
+        {
+            RemoveVectoredExceptionHandler(g_late_exit_veh);
+            g_late_exit_veh = nullptr;
+        }
     }
 
     auto on_unreal_init() -> void override
@@ -234,11 +280,16 @@ class PacificTogetherNative : public CppUserModBase
         // the first LoadMap (boot -> menu) hands us the live engine; patch its vtable then
         Hook::RegisterLoadMapPreCallback([](auto&, UEngine* engine, FWorldContext&, FURL, UPendingNetGame*, FString&) {
             if (pt_is_shutting_down()) return;
+            pt_objindex_set_loading(true);
             pt_car_sync_shutdown();
             pt_visdmg_reset();
             pt_blackbox_set_game_thread();
             if (!g_load_map) patch_load_map(engine);
         }, {true, true, STR("PacificTogether"), STR("PatchLoadMap")});
+        Hook::RegisterLoadMapPostCallback([](auto&, UEngine*, FWorldContext&, FURL, UPendingNetGame*, FString&) {
+            if (pt_is_shutting_down()) return;
+            pt_objindex_set_loading(false);
+        }, {true, true, STR("PacificTogether"), STR("LoadMapPost")});
         // outside UE4SS's own Lua game-thread work (a separate tick callback), so its Lua lock is free for the uninstall
         Hook::RegisterEngineTickPreCallback([](auto&, UEngine*, float, bool) {
             if (pt_is_shutting_down()) return;

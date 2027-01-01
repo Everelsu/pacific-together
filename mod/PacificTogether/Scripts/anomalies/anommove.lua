@@ -1,13 +1,7 @@
--- Abductor (BP_Hazard_PhysicsGrabber) and Can Opener (BP_Hazard_SawBlade) move for the guest like on the host (W6, owner playtest 2026-11-17).
--- Why the guest saw nothing: the saw is a pure host-driven puppet. Its Mount component rides a spline on timelines started by its state machine
---   (PlayerRange of the HOST camera), the actor root never moves, so nothing replicates and the guest copy (tick off) stood still.
---   The Abductor's floating Core and its Magnet are simulated physics bodies detached from the root: on the guest they fell to the ground
---   under their own gravity (copy root z 9818, core z 9147 in the probe) because nothing drives them there.
--- The host (authority) sends, 10 times a second, for every saw and grabber within NEAR of a player: Mount position + blade rotation + visibility,
--- or Core and Magnet world transforms + the arm angle. The guest matches the copy by the (static) root position, turns the grabber's physics off
--- and shows the received transforms smoothed; the cable is the game's own UpdateCableMesh. Whatever the Abductor carries (the car, an item) is
--- moved by the host's physics and reaches the guest through car.lua / item replication as before.
--- The saw's hit on a guest pawn is the game's own overlap on the host (damage message to the pawn, forwarded by anomalies.lua).
+-- Moving & roaming anomalies sync: SawBlade, Abductor (PhysicsGrabber), Pickpocket (PartStealer),
+-- Flying/Crawling roamers, Swarmers, CarSeekers, Bouncers, Leeches, BombRocks, LootCreatures, AcidGlobs & AcidSqualls.
+-- Persistent integer IDs (hostIds[addr] -> id) + 30 Hz binary UDP poses (PTNative_EntityMotionStage/Sample)
+-- + 5 Hz metadata (g.anom.move) + 60 FPS smooth interpolation on Guest.
 -- Inert outside a session (Q7). Mutation noanommove switches the module off.
 local UEHelpers = require("UEHelpers")
 local common = require("common")
@@ -16,9 +10,30 @@ local safety = require("safety")
 local log = common.log
 
 local M = { enabled = os.getenv("PT_MUTATE") ~= "noanommove", homeKey = os.getenv("PT_MUTATE") ~= "anomrootkey" }
-local SAW, GRAB = "BP_Hazard_SawBlade_C", "BP_Hazard_PhysicsGrabber_C"
-local NEAR = 15000 -- uu from any player
-local function live(o) return o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill) and not o:GetFullName():find("Default__", 1, true) end
+local SAW = "BP_Hazard_SawBlade_C"
+local GRAB = "BP_Hazard_PhysicsGrabber_C"
+local PICK = "BP_Hazard_PartStealer_C"
+local ROAM_CLASSES = {
+    "BP_Hazard_Base_Flying_C",
+    "BP_Hazard_Base_Crawling_C",
+    "BP_Hazard_Swarmer_Base_C",
+    "BP_Hazard_CarSeeker_C",
+    "BP_Hazard_Bouncing_Base_C",
+    "BP_Hazard_Leech_C",
+    "BP_Hazard_BombRock_C",
+    "BP_Boon_LootCreature_C",
+    "BP_Hazard_AcidGlob_C",
+    "BP_AcidSquall_Helper_C",
+}
+local OWNED_CLASS_SET = { [SAW] = true, [GRAB] = true, [PICK] = true }
+for _, c in ipairs(ROAM_CLASSES) do OWNED_CLASS_SET[c] = true end
+local NEAR = 18000 -- uu from any player
+
+local function live(o)
+    return o ~= nil and o:IsValid() and not o:HasAnyInternalFlags(EInternalObjectFlags.PendingKill)
+        and not o:GetFullName():find("Default__", 1, true)
+        and not o:GetFullName():find("/Engine/Transient", 1, true)
+end
 local function try(what, fn, ...)
     local ok, err = pcall(fn, ...)
     if not ok then log("PT|error anommove %s %s", what, tostring(err)) end
@@ -28,11 +43,43 @@ local function fetch(class)
     for _, o in ipairs(FindAllOf(class) or {}) do if live(o) then r[#r + 1] = o end end
     return r
 end
+local function shortCls(o)
+    local ok, n = pcall(function() return o:GetClass():GetFName():ToString() end)
+    return ok and n or ""
+end
+local function shortName(o)
+    local ok, n = pcall(function() return o:GetFName():ToString() end)
+    return ok and n or ""
+end
+local function safeComp(o, field)
+    local ok, c = pcall(function() return o[field] end)
+    return (ok and c and c:IsValid()) and c or nil
+end
+local function angLerp(a, b, k)
+    local d = ((b - a + 180) % 360) - 180
+    return a + d * k
+end
 
 -- ---------------------------------------------------------------- host
 
 local hostList, hostAt, sent, beat = {}, -99, {}, 0
-RegisterLoadMapPreHook(function() hostList, hostAt, sent, homes = {}, -99, {}, {} end)
+local hostIds, nextHostId = {}, 1
+local homes = {} -- kept only for backwards log compatibility
+local target = {} -- guest: copy address -> state table
+RegisterLoadMapPreHook(function()
+    hostList, hostAt, sent, homes, hostIds, nextHostId = {}, -99, {}, {}, {}, 1
+end)
+
+local function idFor(o)
+    local addr = o:GetAddress()
+    local id = hostIds[addr]
+    if not id then
+        id = nextHostId
+        nextHostId = nextHostId + 1
+        hostIds[addr] = id
+    end
+    return id
+end
 
 local function players()
     local r = {}
@@ -43,23 +90,42 @@ local function players()
 end
 local function near(l, pts)
     for _, p in ipairs(pts) do if (l.X - p.X) ^ 2 + (l.Y - p.Y) ^ 2 < NEAR ^ 2 then return true end end
+    return false
 end
-local function changed(a, b) -- a, b: arrays of numbers
-    if not a then return true end
-    for i = 1, #b do if math.abs(a[i] - b[i]) > 1 then return true end end
+local function changed(a, b)
+    if not a or #a ~= #b then return true end
+    for i = 1, #b do
+        if type(b[i]) == "number" and math.abs((a[i] or 0) - b[i]) > 1 then return true end
+    end
+    return false
 end
 
 local function sawRow(o)
-    local l, m, r = o:K2_GetActorLocation(), o.Mount.RelativeLocation, o.StaticMesh.RelativeRotation
-    return { l.X, l.Y, m.X, m.Y, m.Z, r.Pitch, r.Yaw, r.Roll, o.StaticMesh:IsVisible() and 1 or 0 }
+    local m, r = o.Mount.RelativeLocation, o.StaticMesh.RelativeRotation
+    return { m.X, m.Y, m.Z, r.Pitch, r.Yaw, r.Roll, o.StaticMesh:IsVisible() and 1 or 0 }
 end
-local homes = {} -- host: grabber address -> root xy when first seen (the root travels while it hunts, the guest copy's does not)
 local function grabRow(o)
-    local key = o:GetAddress()
-    local l, c, cr = o:K2_GetActorLocation(), o.CoreFloatingMesh:K2_GetComponentLocation(), o.CoreFloatingMesh:K2_GetComponentRotation()
+    local l, r = o:K2_GetActorLocation(), o:K2_GetActorRotation()
+    local c, cr = o.CoreFloatingMesh:K2_GetComponentLocation(), o.CoreFloatingMesh:K2_GetComponentRotation()
     local g, gr = o.SM_PG_Magnet:K2_GetComponentLocation(), o.SM_PG_Magnet:K2_GetComponentRotation()
-    if not homes[key] then homes[key] = { l.X, l.Y } end
-    return { homes[key][1], homes[key][2], l.X, l.Y, l.Z, c.X, c.Y, c.Z, cr.Pitch, cr.Yaw, cr.Roll, g.X, g.Y, g.Z, gr.Pitch, gr.Yaw, gr.Roll, o.armAnim }
+    return { l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll, c.X, c.Y, c.Z, cr.Pitch, cr.Yaw, cr.Roll, g.X, g.Y, g.Z, gr.Pitch, gr.Yaw, gr.Roll, o.armAnim or 0 }
+end
+local function pickRow(o)
+    local l, r = o:K2_GetActorLocation(), o:K2_GetActorRotation()
+    local coreC = safeComp(o, "CoreFloatingMesh")
+    local cl, cr = coreC and coreC:K2_GetComponentLocation() or l, coreC and coreC:K2_GetComponentRotation() or r
+    local hookC = safeComp(o, "Grabber") or safeComp(o, "SM_PS_Hook")
+    local hl, hr = hookC and hookC:K2_GetComponentLocation() or l, hookC and hookC:K2_GetComponentRotation() or r
+    return { l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll, cl.X, cl.Y, cl.Z, cr.Pitch, cr.Yaw, cr.Roll, hl.X, hl.Y, hl.Z, hr.Pitch, hr.Yaw, hr.Roll }
+end
+local function roamRow(o)
+    local l, r = o:K2_GetActorLocation(), o:K2_GetActorRotation()
+    local coreC = safeComp(o, "CoreFloatingMesh") or safeComp(o, "HiddenMover")
+    if coreC then
+        local cl, cr = coreC:K2_GetComponentLocation(), coreC:K2_GetComponentRotation()
+        return { l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll, 1, cl.X, cl.Y, cl.Z, cr.Pitch, cr.Yaw, cr.Roll }
+    end
+    return { l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll, 0 }
 end
 
 local hostBinAt = 0
@@ -68,57 +134,88 @@ LoopInGameThreadWithDelay(33, function()
     try("host", function()
         if #net.guests() == 0 then return end
         local now = os.clock()
-        if now - hostAt > 2 then -- the lists are refetched every 2 s, a spawned one shows up late
+        if now - hostAt > 1.5 then
             hostList, hostAt = {}, now
-            for _, o in ipairs(fetch(SAW)) do hostList[#hostList + 1] = { o = o, k = "S", row = sawRow } end
-            for _, o in ipairs(fetch(GRAB)) do hostList[#hostList + 1] = { o = o, k = "G", row = grabRow } end
+            local seen = {}
+            local function add(o, k, rowFn)
+                local addr = o:GetAddress()
+                if seen[addr] then return end
+                seen[addr] = true
+                hostList[#hostList + 1] = { o = o, id = idFor(o), k = k, cls = shortCls(o), fname = shortName(o), row = rowFn }
+            end
+            for _, o in ipairs(fetch(SAW)) do add(o, "S", sawRow) end
+            for _, o in ipairs(fetch(GRAB)) do add(o, "G", grabRow) end
+            for _, o in ipairs(fetch(PICK)) do add(o, "P", pickRow) end
+            for _, cls in ipairs(ROAM_CLASSES) do
+                for _, o in ipairs(fetch(cls)) do add(o, "R", roamRow) end
+            end
         end
         if #hostList == 0 then return end
         local pts = players()
+        if #pts == 0 then return end
         local useBin = PTNative_EntityMotionStage ~= nil and PTNative_EntityMotionFlush ~= nil
             and os.getenv("PT_MUTATE") ~= "nodgramlane" and os.getenv("PT_MUTATE") ~= "nobinmotion"
-        local sendMeta = (now - hostBinAt) >= 0.20 -- 5 Hz metadata (vis / armAnim / home), 30 Hz binary UDP poses!
+        local sendMeta = (now - hostBinAt) >= 0.20 -- 5 Hz metadata, 30 Hz binary UDP poses
         if sendMeta then hostBinAt = now; beat = beat + 1 end
         local L, staged = {}, false
         for _, h in ipairs(hostList) do
-            if h.o:IsValid() and near(h.o:K2_GetActorLocation(), pts) then
-                local row = h.row(h.o)
-                local key = h.o:GetAddress()
-                local dirty = changed(sent[key], row)
-                if useBin and (dirty or sendMeta) then
-                    local tag = string.format("%s:%.0f,%.0f", h.k, math.floor(row[1] / 50 + 0.5) * 50, math.floor(row[2] / 50 + 0.5) * 50)
-                    if h.k == "S" then
-                        if PTNative_EntityMotionStage(tag, row[3], row[4], row[5], row[6], row[7], row[8], 0, 0, 0) then staged = true end
-                    else
-                        if PTNative_EntityMotionStage(tag .. ":c", row[6], row[7], row[8], row[9], row[10], row[11], 0, 0, 0) then staged = true end
-                        if PTNative_EntityMotionStage(tag .. ":m", row[12], row[13], row[14], row[15], row[16], row[17], 0, 0, 0) then staged = true end
+            if live(h.o) then
+                local al = h.o:K2_GetActorLocation()
+                if near(al, pts) then
+                    local ok, row = pcall(h.row, h.o)
+                    if ok and row then
+                        local key = h.o:GetAddress()
+                        local dirty = changed(sent[key], row)
+                        local tag = "A:" .. h.id
+                        if useBin and (dirty or sendMeta) then
+                            if h.k == "S" then
+                                if PTNative_EntityMotionStage(tag, row[1], row[2], row[3], row[4], row[5], row[6], 0, 0, 0) then staged = true end
+                            elseif h.k == "G" or h.k == "P" then
+                                if PTNative_EntityMotionStage(tag, row[1], row[2], row[3], row[4], row[5], row[6], 0, 0, 0) then staged = true end
+                                if PTNative_EntityMotionStage(tag .. ":c", row[7], row[8], row[9], row[10], row[11], row[12], 0, 0, 0) then staged = true end
+                                if PTNative_EntityMotionStage(tag .. ":m", row[13], row[14], row[15], row[16], row[17], row[18], 0, 0, 0) then staged = true end
+                            else -- "R"
+                                if PTNative_EntityMotionStage(tag, row[1], row[2], row[3], row[4], row[5], row[6], 0, 0, 0) then staged = true end
+                                if row[7] == 1 then
+                                    if PTNative_EntityMotionStage(tag .. ":c", row[8], row[9], row[10], row[11], row[12], row[13], 0, 0, 0) then staged = true end
+                                end
+                            end
+                        end
+                        if sendMeta and (beat % 5 == 0 or dirty) then
+                            sent[key] = row
+                            local f = {}
+                            for i, v in ipairs(row) do f[i] = string.format("%.1f", v) end
+                            L[#L + 1] = string.format("%s\t%d\t%s\t%s\t%s", h.k, h.id, h.cls, h.fname, table.concat(f, "\t"))
+                        end
                     end
-                end
-                if sendMeta and (beat % 5 == 0 or dirty) then
-                    sent[key] = row
-                    local f = {}
-                    for i, v in ipairs(row) do f[i] = string.format("%.1f", v) end
-                    L[#L + 1] = h.k .. "\t" .. table.concat(f, "\t")
                 end
             end
         end
         if staged then PTNative_EntityMotionFlush(net.worldToken()) end
-        if #L > 0 then net.toGuests("g.anom.move", table.concat(L, "\n")); M.sent = (M.sent or 0) + #L end
+        if #L > 0 then
+            local chunk, size = {}, 0
+            for _, line in ipairs(L) do
+                chunk[#chunk + 1] = line; size = size + #line + 1
+                if size > 1200 then
+                    net.toGuests("g.anom.move", table.concat(chunk, "\n"))
+                    chunk, size = {}, 0
+                end
+            end
+            if #chunk > 0 then net.toGuests("g.anom.move", table.concat(chunk, "\n")) end
+            M.sent = (M.sent or 0) + #L
+        end
     end)
 end)
 
--- The saw's Logic Driver state machine does not run in a listen session (network config 0 = client only, like the garage doors, PT1-garage.md):
--- the blade stood at its start even for the host (probe 2026-11-18). The game's own steps stay: IDLE -> StartPreMove, PreMove done (state 1)
--- -> OnMoveStart, the rest (HitEndPoint, OnEndMove, state 0) chains by itself. A saw that has stood still in the same state for 2.5 s (the machine's
--- own tick is 1 s, so a working one never waits that long) is pushed to its next step. Only saws the game's range check has armed.
-local still = {} -- address -> { sig, since }
+-- Host Logic Driver fallback for SawBlade (network config 0 = client only in listen session)
+local still = {}
 LoopInGameThreadWithDelay(500, function()
     if not (M.enabled and M.drive ~= false and safety.active() and not safety.guest()) or #net.guests() == 0 then return end
     try("drive", function()
         local now = os.clock()
         for _, h in ipairs(hostList) do
             local o = h.o
-            if h.k == "S" and o:IsValid() and o.DataBlock_PlayerInRange then
+            if h.k == "S" and live(o) and o.DataBlock_PlayerInRange then
                 local st = o.SawbladeState
                 local busy = o.PreMoveTimeline:IsPlaying() or o.MovingTimeline:IsPlaying() or o.EndMoveTimeline:IsPlaying() or o.Timeline_0:IsPlaying()
                 local sig, key = st .. (busy and "b" or "i"), o:GetAddress()
@@ -134,27 +231,21 @@ LoopInGameThreadWithDelay(500, function()
     end)
 end)
 
-
--- The Abductor's Logic Driver machine does not run in a listen session either (same config 0, probe 2026-11-18): the cone sets state 1
--- (BP_Hazard_PhysicsGrabber CurrentPatStealerState) and nothing else happens, the grabber just drifts over the car. The machine's calls are the game's
--- own, so the host makes them: state 1 StartMoveToGrabCar + TICK_MoveToGrabCar (flies to the car, sets 2), 2 StartStartAttack (hook on, sets 3),
--- 3 StartAttacking + AttackingStateTick (drags the car until EndPull's timer sets 0). Item hunts (state 5) are not driven here (probe: MoveToOBJ_TICK did
--- not home in): they come from the game's own machine once smhost.lua un-froze it, and then this driver does nothing for that grabber.
--- shortcut: car hunts only, and only for a grabber whose machine smhost could not fix (nosmhost).
+-- Host Logic Driver fallback for Abductor car hunts (when smhost.lua could not un-freeze its machine)
 local SMC = StaticFindObject("/Script/SMSystem.SMStateMachineComponent")
-local function machineRuns(o) -- smhost.lua un-froze the grabber's own machine: it does every state itself (car, loose items, the player)
+local function machineRuns(o)
     local c = o:GetComponentByClass(SMC)
     local i = c:IsValid() and c.R_Instance
     return i and i:IsValid() and i.bCanEvaluateTransitionsLocally
 end
 local DRIVE = { [1] = { "StartMoveToGrabCar", "TICK_MoveToGrabCar" }, [2] = { "StartStartAttack" }, [3] = { "StartAttacking", "AttackingStateTick" } }
-local drv = {} -- address -> last driven state
+local drv = {}
 LoopInGameThreadWithDelay(33, function()
     if not (M.enabled and M.drive ~= false and safety.active() and not safety.guest()) or #net.guests() == 0 then return end
     try("drivegrab", function()
         for _, h in ipairs(hostList) do
             local o = h.o
-            if h.k == "G" and o:IsValid() and not machineRuns(o) then
+            if h.k == "G" and live(o) and not machineRuns(o) then
                 local key, st = o:GetAddress(), o.CurrentPatStealerState
                 local d = DRIVE[st]
                 if d then
@@ -168,30 +259,106 @@ end)
 
 -- ---------------------------------------------------------------- guest
 
-local copies, copiesAt = { S = {}, G = {} }, -99 -- the guest's own copies by kind
-local copyHome = {} -- guest: grabber copy address -> its root xy when first seen (before anommove moves it)
-local target = {} -- copy address -> { o, k, v = row, t = when it arrived, shown = { ... } }
-RegisterLoadMapPostHook(function() copies, copiesAt, target, copyHome = { S = {}, G = {} }, -99, {}, {} end)
+local copiesByCls, copiesAt = {}, -99
+local claim, claimedAddr = {}, {} -- claim[hostId] = copy, claimedAddr[copyAddr] = hostId
+RegisterLoadMapPostHook(function()
+    copiesByCls, copiesAt, target, claim, claimedAddr = {}, -99, {}, {}, {}
+end)
 
-local function copyAt(k, x, y)
-    local now = os.clock()
-    if now - copiesAt > 1 then
-        copies.S, copies.G, copiesAt = fetch(SAW), fetch(GRAB), now
+local function refreshCopies()
+    copiesByCls, copiesAt = {}, os.clock()
+    for _, cls in ipairs({ SAW, GRAB, PICK }) do
+        copiesByCls[cls] = fetch(cls)
     end
-    local best, bd = nil, 80 ^ 2
-    for _, o in ipairs(copies[k == "S" and "S" or "G"]) do
-        if o:IsValid() then
+    for _, cls in ipairs(ROAM_CLASSES) do
+        if not copiesByCls[cls] then copiesByCls[cls] = fetch(cls) end
+    end
+end
+
+local function isMeshComp(c)
+    local ok, n = pcall(function() return c:GetClass():GetFName():ToString() end)
+    return ok and n and n:find("MeshComponent", 1, true) ~= nil
+end
+
+local function findCopy(id, cls, fname, x, y, z)
+    local c = claim[id]
+    if c then
+        if live(c) then return c end
+        claim[id] = nil
+    end
+    if os.clock() - copiesAt > 1.0 or not copiesByCls[cls] then refreshCopies() end
+    local list = copiesByCls[cls]
+    if not list then
+        list = fetch(cls)
+        copiesByCls[cls] = list
+    end
+    -- 1) Exact FName match (same class, Role == 1 or unclaimed)
+    for _, o in ipairs(list) do
+        if live(o) and not claimedAddr[o:GetAddress()] and shortName(o) == fname then
+            claim[id], claimedAddr[o:GetAddress()] = o, id
+            return o
+        end
+    end
+    -- 2) Nearest unclaimed same-class copy within 200 uu
+    local best, bd = nil, 200 ^ 2
+    for _, o in ipairs(list) do
+        if live(o) and not claimedAddr[o:GetAddress()] then
             local l = o:K2_GetActorLocation()
-            local key = o:GetAddress()
-            if k == "G" and M.homeKey then
-                if not copyHome[key] then copyHome[key] = { l.X, l.Y } end
-                l = { X = copyHome[key][1], Y = copyHome[key][2] }
-            end
-            local d = (l.X - x) ^ 2 + (l.Y - y) ^ 2
+            local d = (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2
             if d < bd then best, bd = o, d end
         end
     end
-    return best
+    if best then
+        claim[id], claimedAddr[best:GetAddress()] = best, id
+        return best
+    end
+    -- 3) Nearest unclaimed same-class copy within 2500 uu (roaming spawned actor drift)
+    bd = 2500 ^ 2
+    for _, o in ipairs(list) do
+        if live(o) and not claimedAddr[o:GetAddress()] then
+            local l = o:K2_GetActorLocation()
+            local d = (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2
+            if d < bd then best, bd = o, d end
+        end
+    end
+    if best then
+        claim[id], claimedAddr[best:GetAddress()] = best, id
+        return best
+    end
+    return nil
+end
+
+local function disablePhysicsOnGuest(o, k)
+    pcall(function()
+        local rc = o:K2_GetRootComponent()
+        if rc and rc:IsValid() and isMeshComp(rc) then
+            local okS, sim = pcall(function() return rc.BodyInstance.bSimulatePhysics end)
+            if okS and sim then pcall(rc.SetSimulatePhysics, rc, false) end
+        end
+        if k == "G" then
+            local coreC, magC = safeComp(o, "CoreFloatingMesh"), safeComp(o, "SM_PG_Magnet")
+            if coreC then pcall(coreC.SetSimulatePhysics, coreC, false) end
+            if magC then pcall(magC.SetSimulatePhysics, magC, false) end
+        elseif k == "P" then
+            local coreC, hookC = safeComp(o, "CoreFloatingMesh"), safeComp(o, "Grabber") or safeComp(o, "SM_PS_Hook")
+            if coreC then pcall(coreC.SetSimulatePhysics, coreC, false) end
+            if hookC then pcall(hookC.SetSimulatePhysics, hookC, false) end
+        elseif k == "R" then
+            local coreC = safeComp(o, "CoreFloatingMesh") or safeComp(o, "HiddenMover")
+            if coreC then pcall(coreC.SetSimulatePhysics, coreC, false) end
+        end
+    end)
+end
+
+-- Check whether anommove.lua owns root/core motion for this actor (so world.lua / anomvis.lua do not fight us!)
+function M.owns(o)
+    if not (M.enabled and safety.guest() and live(o)) then return false end
+    if target[o:GetAddress()] then return true end
+    local okR, role = pcall(function() return o.Role end)
+    if okR and role == 1 then
+        if OWNED_CLASS_SET[shortCls(o)] then return true end
+    end
+    return false
 end
 
 net.on("g.anom.move", function(_, data)
@@ -199,17 +366,25 @@ net.on("g.anom.move", function(_, data)
     try("recv", function()
         for line in data:gmatch("[^\n]+") do
             local f = {}
-            for v in line:gmatch("[^\t]+") do f[#f + 1] = v end
-            local k = table.remove(f, 1)
-            local v = {}
-            for i, s in ipairs(f) do v[i] = tonumber(s) or 0 end
-            local o = #v >= 2 and copyAt(k, v[1], v[2])
-            if o then
-                local key = o:GetAddress()
-                local t = target[key]
-                if not t then t = { o = o, k = k }; target[key] = t end
-                t.v, t.t = v, os.clock()
-                M.applied = (M.applied or 0) + 1
+            for s in line:gmatch("[^\t]+") do f[#f + 1] = s end
+            if #f >= 5 then
+                local k, id, cls, fname = f[1], tonumber(f[2]), f[3], f[4]
+                if id and (k == "S" or k == "G" or k == "P" or k == "R") then
+                    local v = {}
+                    for i = 5, #f do v[#v + 1] = tonumber(f[i]) or 0 end
+                    local rx, ry, rz = (k == "S") and 0 or (v[1] or 0), (k == "S") and 0 or (v[2] or 0), (k == "S") and 0 or (v[3] or 0)
+                    local o = findCopy(id, cls, fname, rx, ry, rz)
+                    if o then
+                        local key = o:GetAddress()
+                        local t = target[key]
+                        if not t then
+                            t = { o = o, k = k, id = id }
+                            target[key] = t
+                        end
+                        t.v, t.t, t.id, t.k = v, os.clock(), id, k
+                        M.applied = (M.applied or 0) + 1
+                    end
+                end
             end
         end
     end)
@@ -222,14 +397,59 @@ local lastFrame = os.clock()
 LoopInGameThreadWithDelay(16, function()
     if not (M.enabled and safety.guest() and next(target)) then lastFrame = os.clock(); return end
     local now = os.clock()
-    local k = math.min(1, (now - lastFrame) / 0.1) -- close the gap to the newest update over ~0.1 s
+    local dt = math.min(0.05, now - lastFrame)
+    local k = math.min(1, dt / 0.08)
     lastFrame = now
+    local useBin = PTNative_EntityMotionSample ~= nil and net.hostSupports("entity-motion-bin")
     for key, t in pairs(target) do
         try("frame", function()
             local o, v = t.o, t.v
-            if not (o:IsValid() and live(o)) or now - t.t > 5 then target[key] = nil return end
-            local useBin = PTNative_EntityMotionSample ~= nil and net.hostSupports("entity-motion-bin")
-            local tag = string.format("%s:%.0f,%.0f", t.k, math.floor(v[1] / 50 + 0.5) * 50, math.floor(v[2] / 50 + 0.5) * 50)
+            if not live(o) or now - t.t > 5 then
+                if t.id then claim[t.id] = nil end
+                claimedAddr[key] = nil
+                target[key] = nil
+                return
+            end
+            if not t.off then
+                t.off = true
+                disablePhysicsOnGuest(o, t.k)
+            end
+            local tag = "A:" .. t.id
+            local function putComp(c, i, suffix)
+                if not c then return end
+                if useBin then
+                    local bx, by, bz, bp, byaw, br = PTNative_EntityMotionSample(tag .. suffix)
+                    if bx then
+                        c:K2_SetWorldLocationAndRotation({ X = bx, Y = by, Z = bz }, { Pitch = bp, Yaw = byaw, Roll = br }, false, {}, true)
+                        return
+                    end
+                end
+                local cur, to = c:K2_GetComponentLocation(), vec(v, i)
+                local d2 = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
+                local cr = c:K2_GetComponentRotation()
+                local rot = d2 > 3000 ^ 2 and { Pitch = v[i + 3], Yaw = v[i + 4], Roll = v[i + 5] }
+                    or { Pitch = angLerp(cr.Pitch, v[i + 3], k), Yaw = angLerp(cr.Yaw, v[i + 4], k), Roll = angLerp(cr.Roll, v[i + 5], k) }
+                c:K2_SetWorldLocationAndRotation(d2 > 3000 ^ 2 and to or glide(cur, to, k), rot, false, {}, true)
+            end
+            local function putRoot()
+                if useBin then
+                    local bx, by, bz, bp, byaw, br = PTNative_EntityMotionSample(tag)
+                    if bx then
+                        o:K2_SetActorLocationAndRotation({ X = bx, Y = by, Z = bz }, { Pitch = bp, Yaw = byaw, Roll = br }, false, {}, true)
+                        return
+                    end
+                end
+                local cur, to = o:K2_GetActorLocation(), vec(v, 1)
+                local d2 = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
+                if d2 > 1 then
+                    o:K2_SetActorLocation(d2 > 3000 ^ 2 and to or glide(cur, to, k), false, {}, true)
+                end
+                local cr = o:K2_GetActorRotation()
+                if math.abs(cr.Pitch - v[4]) + math.abs(cr.Yaw - v[5]) + math.abs(cr.Roll - v[6]) > 0.3 then
+                    o:K2_SetActorRotation({ Pitch = angLerp(cr.Pitch, v[4], k), Yaw = angLerp(cr.Yaw, v[5], k), Roll = angLerp(cr.Roll, v[6], k) }, false)
+                end
+            end
+
             if t.k == "S" then
                 local m = o.Mount
                 local bx, by, bz, bp, byaw, br = useBin and PTNative_EntityMotionSample(tag)
@@ -237,38 +457,28 @@ LoopInGameThreadWithDelay(16, function()
                     m:K2_SetRelativeLocation({ X = bx, Y = by, Z = bz }, false, {}, true)
                     o.StaticMesh:K2_SetRelativeRotation({ Pitch = bp, Yaw = byaw, Roll = br }, false, {}, true)
                 else
-                    local cur = m.RelativeLocation
-                    local to = vec(v, 3)
-                    local d = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
-                    m:K2_SetRelativeLocation(d > 1500 ^ 2 and to or glide(cur, to, k), false, {}, true)
-                    o.StaticMesh:K2_SetRelativeRotation({ Pitch = v[6], Yaw = v[7], Roll = v[8] }, false, {}, true)
+                    local cur, to = m.RelativeLocation, vec(v, 1)
+                    local d2 = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
+                    m:K2_SetRelativeLocation(d2 > 1500 ^ 2 and to or glide(cur, to, k), false, {}, true)
+                    o.StaticMesh:K2_SetRelativeRotation({ Pitch = v[4], Yaw = v[5], Roll = v[6] }, false, {}, true)
                 end
-                local vis = v[9] == 1
+                local vis = v[7] == 1
                 if t.vis ~= vis then t.vis = vis; o.StaticMesh:SetVisibility(vis, false) end
-            else
-                local core, mag = o.CoreFloatingMesh, o.SM_PG_Magnet
-                if not t.off then -- the host's physics decides: the guest's bodies must not fall by themselves
-                    t.off = true
-                    core:SetSimulatePhysics(false); mag:SetSimulatePhysics(false)
+            elseif t.k == "G" then
+                putRoot()
+                putComp(safeComp(o, "CoreFloatingMesh"), 7, ":c")
+                putComp(safeComp(o, "SM_PG_Magnet"), 13, ":m")
+                if t.arm ~= v[19] then t.arm = v[19]; pcall(function() o:AnimateArm(v[19]) end) end
+                pcall(function() o:UpdateCableMesh() end)
+            elseif t.k == "P" then
+                putRoot()
+                putComp(safeComp(o, "CoreFloatingMesh"), 7, ":c")
+                putComp(safeComp(o, "Grabber") or safeComp(o, "SM_PS_Hook"), 13, ":m")
+            else -- "R"
+                putRoot()
+                if v[7] == 1 then
+                    putComp(safeComp(o, "CoreFloatingMesh") or safeComp(o, "HiddenMover"), 8, ":c")
                 end
-                local function put(c, i, suffix)
-                    if useBin then
-                        local bx, by, bz, bp, byaw, br = PTNative_EntityMotionSample(tag .. suffix)
-                        if bx then
-                            c:K2_SetWorldLocationAndRotation({ X = bx, Y = by, Z = bz }, { Pitch = bp, Yaw = byaw, Roll = br }, false, {}, true)
-                            return
-                        end
-                    end
-                    local cur, to = c:K2_GetComponentLocation(), vec(v, i)
-                    local d = (cur.X - to.X) ^ 2 + (cur.Y - to.Y) ^ 2 + (cur.Z - to.Z) ^ 2
-                    c:K2_SetWorldLocationAndRotation(d > 3000 ^ 2 and to or glide(cur, to, k), { Pitch = v[i + 3], Yaw = v[i + 4], Roll = v[i + 5] }, false, {}, true)
-                end
-                local r, to = o:K2_GetActorLocation(), vec(v, 3) -- the root travels with the hunting grabber (the guest copy's does not replicate)
-                local d = (r.X - to.X) ^ 2 + (r.Y - to.Y) ^ 2 + (r.Z - to.Z) ^ 2
-                if d > 1 then o:K2_SetActorLocation(d > 3000 ^ 2 and to or glide(r, to, k), false, {}, true) end
-                put(core, 6, ":c"); put(mag, 12, ":m")
-                if t.arm ~= v[18] then t.arm = v[18]; o:AnimateArm(v[18]) end
-                o:UpdateCableMesh()
             end
             M.shown = (M.shown or 0) + 1
         end)

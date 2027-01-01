@@ -68,14 +68,27 @@ local function slowCaptures(on)
         slowed = {}
     end
 end
+local function isInCar()
+    local pc = UEHelpers.GetPlayerController()
+    local pawn = pc and validObj(pc) and pc.Pawn
+    if not validObj(pawn) then return false end
+    local parent = pawn:GetAttachParentActor()
+    return validObj(parent) or pawn:GetClass():GetFName():ToString() == "BP_PlayerCarNew_C"
+end
 LoopInGameThreadWithDelay(100, function()
     if not slowOn then return end
     pcall(function()
         if os.clock() - slowAt > 5 then refreshCaptures() end
+        local inCar = isInCar()
         for _, c in ipairs(slowed) do
             if validObj(c) then
-                if c.bCaptureEveryFrame then c.bCaptureEveryFrame = false end
-                c:CaptureScene()
+                -- Keep windshield droplet fluid simulation at full frame rate while inside the car!
+                if inCar and c:GetFName():ToString() == "Capture_RainSim" then
+                    if not c.bCaptureEveryFrame then c.bCaptureEveryFrame = true end
+                else
+                    if c.bCaptureEveryFrame then c.bCaptureEveryFrame = false end
+                    c:CaptureScene()
+                end
             end
         end
     end)

@@ -50,10 +50,11 @@ local replicas = replica.new(nil)
 --   hot[id]    = expireAt (host: 30 Hz binary Frame 7 physics streaming for active/moving world items)
 --   remote[id] = expireAt (guest: 60 FPS C++ cubic Hermite interpolation + smooth throw-takeover + settle glide)
 --   wakeAt     = next resting-item wake scan timestamp on host
-local v3 = { hot = {}, remote = {}, wakeAt = 0 }
+local v3 = { hot = {}, remote = {}, localVac = {}, wakeAt = 0 }
 local M = {}
 local ents, byName, nextId = {}, {}, 1 -- id -> entity; actor full name -> id (host)
 local partIds = {} -- wreck part actor full name -> id, both sides (idOf), checked on lookup
+local worldByAddr = {} -- world item actor address -> id, both sides (GetVacuumed hook), checked on lookup
 local reported = {} -- guest: dropped items already told to the host
 local DROPVEL = os.getenv("PT_MUTATE") ~= "nodropvel" -- tests only: the guest's drop is reported without its velocity
 local ADOPT = os.getenv("PT_MUTATE") ~= "nodropadopt" -- tests only: the guest's drop is replaced by the host's copy
@@ -450,6 +451,7 @@ local function register(id, kind, actor, invName)
         end
     end
     if kind == "P" or kind == "R" then partIds[e.name] = id end
+    if kind == "W" and e.addr then worldByAddr[e.addr] = id end
     return e
 end
 
@@ -808,6 +810,24 @@ local function freezeItem(a)
                 c:SetPhysicsAngularVelocityInDegrees(zero, false, NONE)
                 c:SetSimulatePhysics(false)
             end)
+        end
+    end
+end
+
+local function unfreezeItem(a)
+    if not alive(a) then return end
+    local primCls = StaticFindObject("/Script/Engine.PrimitiveComponent")
+    if not alive(primCls) then return end
+    local NONE = FName("None")
+    for _, wrapped in ipairs(a:K2_GetComponentsByClass(primCls) or {}) do
+        local c = wrapped.get and wrapped:get() or wrapped
+        if alive(c) and c:GetCollisionEnabled() > 0 then
+            pcall(function()
+                c:SetSimulatePhysics(true)
+                c:SetEnableGravity(false)
+                c:WakeRigidBody(NONE)
+            end)
+            return
         end
     end
 end
@@ -1612,8 +1632,40 @@ LoopInGameThreadWithDelay(16, function()
         if not exp then
         elseif not (e and e.kind == "W" and entityAlive(e)) then
             v3.remote[id] = nil
+            v3.localVac[id] = nil
+        elseif v3.localVac[id] and now < v3.localVac[id] then
+            -- Guest is actively vacuuming this item locally: let native GetVacuumed physics swirl it into Guest's nozzle!
+            busy = true
         else
+            if v3.localVac[id] then
+                v3.localVac[id] = nil
+                e.frozen = false
+            end
             if not e.frozen then freezeItem(e.actor); e.frozen = true end
+            local vp = e.vacPull
+            if vp then
+                local dt = now - vp.t0
+                if dt > 0.65 then
+                    e.vacPull = nil
+                else
+                    local hands = package.loaded.hands
+                    local target = (hands and hands.vacuumNozzleOf and hands.vacuumNozzleOf(vp.from)) or { X = vp.nx, Y = vp.ny, Z = vp.nz }
+                    local cur = e.actor:K2_GetActorLocation()
+                    local alpha = math.min(1, vp.consume and (dt / 0.16) or 0.28)
+                    local p = {
+                        X = cur.X + (target.X - cur.X) * alpha,
+                        Y = cur.Y + (target.Y - cur.Y) * alpha,
+                        Z = cur.Z + (target.Z - cur.Z) * alpha,
+                    }
+                    e.actor:K2_SetActorLocation(p, false, {}, true)
+                    if vp.consume then
+                        local sc = math.max(0.1, 1.0 - alpha * 0.9)
+                        pcall(function() e.actor:SetActorScale3D({ X = sc, Y = sc, Z = sc }) end)
+                    end
+                    e.appliedPose = { p.X, p.Y, p.Z, 0, 0, 0 }
+                    busy = true
+                end
+            end
             local pose = replica.take(replicas, id)
             if pose then
                 e.motion = e.motion or {}
@@ -1724,11 +1776,11 @@ end)
 
 RegisterLoadMapPreHook(function()
     replicas = replica.new(nil)
-    v3.hot, v3.remote, v3.wakeAt, v3.wakeIds, v3.hotIds, v3.remIds, v3.spawningOwn = {}, {}, 0, nil, nil, nil, false
+    v3.hot, v3.remote, v3.localVac, v3.wakeAt, v3.wakeIds, v3.hotIds, v3.remIds, v3.spawningOwn = {}, {}, {}, 0, nil, nil, nil, false
 end)
 RegisterLoadMapPostHook(function()
     hostScanned, fullAt, allQueue, readyFor, lastRx, fullSentAt, listFor, listNext = false, nil, nil, {}, -math.huge, -math.huge, nil, nil
-    ents, byName, claimed, reported, out, partial, partIds, skip = {}, {}, {}, {}, {}, {}, {}, {}
+    ents, byName, claimed, reported, out, partial, partIds, worldByAddr, skip = {}, {}, {}, {}, {}, {}, {}, {}, {}
     inbox, head, tail, cands, made, rxA = {}, 1, 0, {}, { claimed = 0, spawned = 0 }, {}
     passIds, wreckIds = nil, nil
 end)
@@ -2154,6 +2206,93 @@ function M.syncFromStorage(id, layoutStr, numItems)
     end
     if numItems then e.n = numItems end
 end
+-- Hand Vacuum suction sync: promote Host world items immediately at 0 ms and mirror flight into either player's nozzle
+local vacSentAt = {}
+local vacHooked = false
+RegisterLoadMapPreHook(function() vacSentAt = {} end)
+net.on("g.loot.vac", function(pc, data)
+    if DEAF or type(data) ~= "string" or #data > 96 then return end
+    local id, cStr, nxS, nyS, nzS = data:match("^(W%d+)|([01])|([%-%.%d]+)|([%-%.%d]+)|([%-%.%d]+)$")
+    if not id then return end
+    local nx, ny, nz = tonumber(nxS), tonumber(nyS), tonumber(nzS)
+    if not (nx and ny and nz) or math.max(math.abs(nx), math.abs(ny), math.abs(nz)) > 1e7 then return end
+    local consume = cStr == "1"
+    local e = ents[id]
+    if not (e and e.kind == "W" and entityAlive(e)) then return end
+    local now = os.clock()
+    local mode = common.netMode()
+    if mode == "listen" then
+        v3.hot[id] = now + 2.5
+        e.hotUntil = v3.hot[id]
+        unfreezeItem(e.actor)
+        local cur = e.actor:K2_GetActorLocation()
+        local dx, dy, dz = nx - cur.X, ny - cur.Y, nz - cur.Z
+        local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > 1 then
+            local spd = consume and math.max(900, dist * 7) or math.min(900, math.max(250, dist * 3.5))
+            local vel = { X = dx / dist * spd, Y = dy / dist * spd, Z = dz / dist * spd }
+            local primCls = StaticFindObject("/Script/Engine.PrimitiveComponent")
+            if alive(primCls) then
+                local NONE = FName("None")
+                for _, wrapped in ipairs(e.actor:K2_GetComponentsByClass(primCls) or {}) do
+                    local c = wrapped.get and wrapped:get() or wrapped
+                    if alive(c) and c:IsSimulatingPhysics(NONE) then
+                        pcall(function() c:SetPhysicsLinearVelocity(vel, false, NONE) end)
+                        break
+                    end
+                end
+            end
+        end
+    elseif mode == "client" then
+        local fromId = pc and net.idOf(pc) or nil
+        e.vacPull = { nx = nx, ny = ny, nz = nz, consume = consume, t0 = now, from = fromId }
+        v3.remote[id] = math.max(v3.remote[id] or 0, now + 0.8)
+        M.motionBusy = true
+    end
+end)
+LoopInGameThreadWithDelay(1000, function()
+    if vacHooked then return end
+    local cls = StaticFindObject("/Game/Gameplay/Inventory/BaseItems/BP_WorldItem.BP_WorldItem_C")
+    if not alive(cls) then return end
+    vacHooked = pcall(RegisterHook, "/Game/Gameplay/Inventory/BaseItems/BP_WorldItem.BP_WorldItem_C:GetVacuumed",
+        function(self, consumeP, _, _, _, _, consumePtP)
+            local mode = common.netMode()
+            if mode ~= "listen" and mode ~= "client" then return end
+            local a = self:get()
+            if not alive(a) then return end
+            local id = worldByAddr[a:GetAddress()] or byName[a:GetAddress()]
+            if not id then return end
+            local e = ents[id]
+            if not (e and e.kind == "W" and entityAlive(e)) then return end
+            local now = os.clock()
+            local consume = false
+            pcall(function() consume = consumeP and consumeP:get() == true end)
+            local cp
+            pcall(function() cp = consumePtP and consumePtP:get() end)
+            if not (cp and cp.X) then cp = a:K2_GetActorLocation() end
+            if mode == "listen" then
+                v3.hot[id] = now + 2.5
+                e.hotUntil = v3.hot[id]
+                if consume or now - (vacSentAt[id] or -1) >= 0.066 then
+                    vacSentAt[id] = now
+                    net.toGuests("g.loot.vac", string.format("%s|%d|%.1f|%.1f|%.1f", id, consume and 1 or 0, cp.X, cp.Y, cp.Z))
+                end
+            else
+                if e.frozen then
+                    unfreezeItem(a)
+                    e.frozen = false
+                end
+                v3.localVac[id] = now + 1.2
+                M.motionBusy = true
+                if consume or now - (vacSentAt[id] or -1) >= 0.05 then
+                    vacSentAt[id] = now
+                    net.toHost("g.loot.vac", string.format("%s|%d|%.1f|%.1f|%.1f", id, consume and 1 or 0, cp.X, cp.Y, cp.Z))
+                end
+            end
+        end)
+    if vacHooked then log("PT|loot GetVacuumed hook registered") end
+end)
+
 function M.markContainerDirty(c)
     if alive(c) then dirty[c:GetAddress()] = true end
 end

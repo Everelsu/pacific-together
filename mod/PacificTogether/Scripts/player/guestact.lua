@@ -578,10 +578,44 @@ local function refreshAnchor()
     pcall(function()
         if valid(col) and col:GetCollisionEnabled() == 0 then col:SetCollisionEnabled(1) end
     end)
-    local key = common.identity(arc) .. ":" .. common.identity(item)
-    if arcFocus == key and highlight:IsActive() then
-        local okS, should = pcall(function() return arc:K2_ShouldHighlight(highlight) end)
-        if okS and should then return end
+    local cm = common.first("BP_CarManager_C")
+    local theCar = car.theCar and car.theCar(false) or nil
+    local doorOpen = false
+    if valid(cm) then
+        -- If guest is standing outside the car on foot, ensure PlayerCarState isn't stuck at 1/2 (which makes BP_HighlightManager reject with "Must be outside car!")
+        pcall(function()
+            local par = pawn:GetAttachParentActor()
+            if (not valid(par) or not valid(theCar) or not same(par, theCar)) and cm.PlayerCarState ~= 0 then
+                local okSet = pcall(function() cm["Set PlayerCarState"](cm, 0) end)
+                if not okSet then cm.PlayerCarState = 0 end
+            end
+        end)
+        -- Check Front Right (passenger) door state (index 1): if missing or physically swung open, sync DoorState(1)=true so RequireOpenDoor never blocks [E]!
+        pcall(function()
+            local o = {}
+            cm:GetDoorState(1, o)
+            doorOpen = o.Open == true
+            if not doorOpen and valid(theCar) then
+                local installed = {}
+                local okSlot = pcall(function()
+                    cm:GetItemManifestationEquippedInSlot({ TagName = FName("Car.Equip.Body.Door.FrontRight") }, installed)
+                end)
+                local part = okSlot and installed.Manifestation or nil
+                local hasDoor = okSlot and installed.HasItem == true and valid(part)
+                if not hasDoor then
+                    cm:SetDoorState(1, true)
+                    doorOpen = true
+                elseif valid(part.MainMesh) then
+                    local sim = false
+                    pcall(function() sim = part.MainMesh:IsSimulatingPhysics(FName("None")) end)
+                    local relRot = part.MainMesh.RelativeRotation
+                    if sim or (relRot and math.abs(relRot.Yaw or 0) > 15) then
+                        cm:SetDoorState(1, true)
+                        doorOpen = true
+                    end
+                end
+            end
+        end)
     end
     local inventory = common.first("BP_InventoryManager_C")
     local hm = common.first("BP_HighlightManager_C")
@@ -590,8 +624,31 @@ local function refreshAnchor()
     inventory:GetAnchorInventories(out)
     if not valid(out.GobblerInventory) then return end
     local external = arc.BP_InventoryContainerComponent_ExternalInventory
-    if valid(external) and not same(external.Container, out.GobblerInventory) then
-        external.Container = out.GobblerInventory
+    if valid(external) then
+        if not same(external.Container, out.GobblerInventory) then
+            external.Container = out.GobblerInventory
+        end
+        -- If Guest's local GobblerInventory still holds a stale anchor from an earlier deposit, clear it so CanAddItem returns true (Host's GobblerInventory is the authoritative bank!)
+        if valid(item.Instance) then
+            local canOut = {}
+            local okCan = pcall(function() external:CanAddItem(item.Instance, canOut) end)
+            if okCan and canOut["Can Add"] == false then
+                pcall(function()
+                    out.GobblerInventory.Slots:ForEach(function(_, sRef)
+                        local s = sRef:get()
+                        if valid(s) and s:GetNumItems() > 0 then s:RemoveAllItems({}) end
+                    end)
+                end)
+                log("PT|act guest cleared full local GobblerInventory to restore ARC insert prompt")
+            end
+        end
+    end
+    local activeHl = nil
+    pcall(function() activeHl = hm:GetActiveHighlight() end)
+    local key = common.identity(arc) .. ":" .. common.identity(item) .. ":" .. (doorOpen and "1" or "0")
+    if arcFocus == key and highlight:IsActive() and valid(activeHl) and same(activeHl, highlight) then
+        local okS, should = pcall(function() return arc:K2_ShouldHighlight(highlight) end)
+        if okS and should then return end
     end
     local okS, should = pcall(function() return arc:K2_ShouldHighlight(highlight) end)
     if not (okS and should) then return end

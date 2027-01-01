@@ -18,6 +18,7 @@
 #include <Unreal/NameTypes.hpp>
 #include <Unreal/UFunction.hpp>
 #include <Unreal/UObject.hpp>
+#include <Unreal/UObjectArray.hpp>
 
 #include <atomic>
 #include <cstdint>
@@ -73,11 +74,23 @@ auto widen(const std::string& s) -> std::wstring
     return std::wstring(s.begin(), s.end());
 }
 
-auto class_matches(UObject* obj, int32_t want_class_idx) -> bool
+auto valid_uobj(const UObject* obj) -> bool
 {
     if (!obj) return false;
-    for (const UStruct* c = obj->GetClassPrivate(); c; c = c->GetSuperStruct())
+    int32_t idx = const_cast<UObject*>(obj)->GetInternalIndex();
+    if (idx < 0) return false;
+    FUObjectItem* item = FUObjectArray::IndexToObject(idx);
+    return item && item->GetUObject() == obj && item->IsValid(false) && !item->IsUnreachable()
+        && !item->IsPendingKill() && !item->HasAnyFlags(EInternalObjectFlags::AsyncLoading);
+}
+
+auto class_matches(UObject* obj, int32_t want_class_idx) -> bool
+{
+    if (!valid_uobj(obj)) return false;
+    int depth = 0;
+    for (const UStruct* c = obj->GetClassPrivate(); c && depth < 32; c = c->GetSuperStruct(), ++depth)
     {
+        if (!valid_uobj(static_cast<const UObject*>(c))) break;
         if (static_cast<int32_t>(c->GetNamePrivate().GetComparisonIndex().ToUnstableInt()) == want_class_idx) return true;
     }
     return false;
@@ -88,6 +101,7 @@ auto find_actor(UObject* context, FFrame* stack) -> UObject*
     UObject* cur = context;
     for (int hop = 0; cur && hop < 5; ++hop)
     {
+        if (!valid_uobj(cur)) break;
         if (cur->GetValuePtrByPropertyNameInChain<uint8_t>(STR("Role")) != nullptr) return cur;
         cur = cur->GetOuterPrivate();
     }
@@ -97,7 +111,7 @@ auto find_actor(UObject* context, FFrame* stack) -> UObject*
         for (int depth = 0; f && depth < 8; ++depth, f = f->PreviousFrame())
         {
             UObject* fo = f->Object();
-            if (fo && fo->GetValuePtrByPropertyNameInChain<uint8_t>(STR("Role")) != nullptr) return fo;
+            if (valid_uobj(fo) && fo->GetValuePtrByPropertyNameInChain<uint8_t>(STR("Role")) != nullptr) return fo;
         }
     }
     return nullptr;
@@ -118,7 +132,7 @@ auto mode_matches(uint8_t mode, UObject* context, FFrame* stack) -> bool
     {
         auto* ctrl_ptr = actor->GetValuePtrByPropertyNameInChain<UObject*>(STR("Controller"));
         UObject* ctrl = ctrl_ptr ? *ctrl_ptr : nullptr;
-        if (!ctrl) return false;
+        if (!valid_uobj(ctrl)) return false;
         auto* conn_ptr = ctrl->GetValuePtrByPropertyNameInChain<UObject*>(STR("NetConnection"));
         return conn_ptr && *conn_ptr != nullptr;
     }

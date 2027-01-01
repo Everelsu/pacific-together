@@ -268,9 +268,22 @@ end)
 local guestUnlockedLocal = {}
 RegisterLoadMapPreHook(function() guestUnlockedLocal = {} end)
 
+local function refreshBenchUI()
+    local im = FindFirstOf("BP_InventoryManager_C")
+    if valid(im) then pcall(function() im:ClearRecipeCache() end) end
+    for _, b in ipairs(FindAllOf("BP_Garage_InventingBench_C") or {}) do
+        if valid(b) then pcall(function() b:UpdateAnchorCounts() end) end
+    end
+end
+
+local function safeAssetPath(p)
+    return type(p) == "string" and #p >= 6 and #p <= 300
+        and not p:find("..", 1, true) and not p:find("/Engine/", 1, true)
+        and p:match("^/[%w_-]+/[%w_/%.-]+$") ~= nil
+end
+
 net.on("g.prog.unlock", function(pc, data)
-    if common.netMode() ~= "listen" or type(data) ~= "string" or #data < 6 or #data > 300 then return end
-    if data:find("..", 1, true) or data:find("/Engine/", 1, true) or not data:match("^/[%w_-]+/[%w_/%.-]+$") then return end
+    if common.netMode() ~= "listen" or not safeAssetPath(data) then return end
     local im = FindFirstOf("BP_InventoryManager_C")
     local g = valid(im) and im.UnlockState
     if not valid(g) then return end
@@ -279,7 +292,7 @@ net.on("g.prog.unlock", function(pc, data)
         log("PT|prog host unlock node not found: %s", data)
         return
     end
-    local already = false
+    local already, addedProd = false, nil
     pcall(function()
         g.UnlockedNodes:ForEach(function(n)
             if valid(n:get()) and path(n:get()) == data then already = true end
@@ -293,9 +306,13 @@ net.on("g.prog.unlock", function(pc, data)
             local rec = node.Recipe
             if valid(lb) and valid(rec) then
                 local prod = rec:GetPrincipalProductArchetype()
-                if valid(prod) then lb:AddEntry(prod) end
+                if valid(prod) then
+                    lb:AddEntry(prod)
+                    addedProd = path(prod)
+                end
             end
         end)
+        refreshBenchUI()
         log("PT|prog host unlocked blueprint %s (from %s)", data:match("[^.]+$") or data, ov.nameOf(pc))
         ov.post(ov.nameOf(pc) .. " unlocked a blueprint", "good")
     end
@@ -316,7 +333,9 @@ net.on("g.prog.unlock", function(pc, data)
             end
         end
     end)
-    lastHash.un, lastCount.lb = nil, nil
+    lastSent.un, lastCount.un, lastSent.lb, lastCount.lb = nil, nil, nil, nil
+    net.toGuests("g.prog.un1", "U" .. data)
+    if addedProd then net.toGuests("g.prog.lb1", addedProd) end
     common.defer(80, function()
         pcall(broadcastSec, "un", false)
         pcall(broadcastSec, "lb", false)
@@ -325,8 +344,7 @@ end)
 
 -- Bidirectional LogBook: Guest scans (C), lore pickups & audio tapes are forwarded to Host's authoritative LogBook
 net.on("g.prog.lbadd", function(pc, data)
-    if common.netMode() ~= "listen" or type(data) ~= "string" or #data < 6 or #data > 300 then return end
-    if data:find("..", 1, true) or data:find("/Engine/", 1, true) or not data:match("^/[%w_-]+/[%w_/%.-]+$") then return end
+    if common.netMode() ~= "listen" or not safeAssetPath(data) then return end
     local m = pm()
     local lb = m and m.LogBook
     if not valid(lb) then return end
@@ -343,7 +361,8 @@ net.on("g.prog.lbadd", function(pc, data)
     end
     local ok, err = pcall(function() lb:AddEntry(obj) end)
     if ok then
-        lastCount.lb = nil
+        lastSent.lb, lastCount.lb = nil, nil
+        net.toGuests("g.prog.lb1", data)
         log("PT|prog host added guest logbook entry %s (from %s)", data:match("[^.]+$") or data, ov.nameOf(pc))
         common.defer(80, function() pcall(broadcastSec, "lb", false) end)
     else
@@ -470,9 +489,9 @@ local function applyWb(data)
     if n > 0 or cleared > 0 then log("PT|prog guest whiteboard %d tags set, %d stale cleared", n, cleared) end
 end
 
-local unFirst, unBatch -- os.clock() of the first graph chunk since the map load: the join's full graph stays quiet
-RegisterLoadMapPreHook(function() unBatch = nil end)
-RegisterLoadMapPostHook(function() unFirst, unBatch = nil, nil end)
+local unFirst, unBatch, applyingUn -- os.clock() of the first graph chunk since the map load: the join's full graph stays quiet
+RegisterLoadMapPreHook(function() unBatch, applyingUn = nil, false end)
+RegisterLoadMapPostHook(function() unFirst, unBatch, applyingUn = nil, nil, false end)
 local function applyUn(data)
     local g = gstate()
     if not g then return end
@@ -530,28 +549,36 @@ local function applyUn(data)
         end
     end
     local nu, miss = 0, 0
-    for _, e in ipairs(entries) do
-        local kind, p = e:sub(1, 1), e:sub(2)
-        if have[kind] and not have[kind][p] then
-            local node = StaticFindObject(p)
-            if not valid(node) then pcall(LoadAsset, p); node = StaticFindObject(p) end -- a node asset not loaded yet was skipped for good
-            if valid(node) then
-                -- after the first sync the game's own events run, like the host's unlock: the guest's benches and crafting
-                -- lists refresh (playtest 2026-11-01: new blueprints only showed after a rejoin)
-                if kind == "U" then g:UnlockNode(node, not loud) else g:MarkAsPurchased(node) end
-                have[kind][p] = true
-                nu = nu + 1
-            else
-                miss = miss + 1
+    applyingUn = true
+    local okUn, errUn = pcall(function()
+        for _, e in ipairs(entries) do
+            local kind, p = e:sub(1, 1), e:sub(2)
+            if have[kind] and not have[kind][p] then
+                local node = StaticFindObject(p)
+                if not valid(node) then pcall(LoadAsset, p); node = StaticFindObject(p) end -- a node asset not loaded yet was skipped for good
+                if valid(node) then
+                    -- after the first sync the game's own events run, like the host's unlock: the guest's benches and crafting
+                    -- lists refresh (playtest 2026-11-01: new blueprints only showed after a rejoin)
+                    if kind == "U" then g:UnlockNode(node, not loud) else g:MarkAsPurchased(node) end
+                    have[kind][p] = true
+                    nu = nu + 1
+                else
+                    miss = miss + 1
+                end
             end
         end
-    end
-    if resetDone then
-        local im = FindFirstOf("BP_InventoryManager_C")
-        if valid(im) then pcall(function() im:ClearRecipeCache() end) end
-        log("PT|prog guest reset stale unlock graph -> %d nodes set, %d not found", nu, miss)
-    elseif nu > 0 or miss > 0 then
-        log("PT|prog guest unlock graph %d nodes set, %d not found", nu, miss)
+    end)
+    applyingUn = false
+    if not okUn then error(errUn) end
+    if resetDone or nu > 0 then
+        refreshBenchUI()
+        if resetDone then
+            log("PT|prog guest reset stale unlock graph -> %d nodes set, %d not found", nu, miss)
+        else
+            log("PT|prog guest unlock graph %d nodes set, %d not found", nu, miss)
+        end
+    elseif miss > 0 then
+        log("PT|prog guest unlock graph 0 nodes set, %d not found", miss)
     end
 end
 
@@ -1145,6 +1172,161 @@ LoopInGameThreadWithDelay(1000, function()
     net.toHost("g.prog.map", "")
 end)
 
+-- Instant 0-ms delta receivers for blueprints/research (g.prog.un1) and logbook entries (g.prog.lb1)
+net.on("g.prog.un1", function(_, data)
+    if not safety.guest() or type(data) ~= "string" then return end
+    local kind, p = data:sub(1, 1), data:sub(2)
+    if (kind ~= "U" and kind ~= "P") or not safeAssetPath(p) then return end
+    local g = gstate()
+    if not valid(g) then return end
+    local node = loadAsset(p)
+    if not valid(node) then return end
+    local have = false
+    pcall(function()
+        local arr = (kind == "U") and g.UnlockedNodes or g.PurchasedNodes
+        arr:ForEach(function(n)
+            if valid(n:get()) and path(n:get()) == p then have = true end
+        end)
+    end)
+    if have then return end
+    applyingUn = true
+    local ok, err = pcall(function()
+        if kind == "U" then g:UnlockNode(node, false) else g:MarkAsPurchased(node) end
+    end)
+    applyingUn = false
+    if ok then
+        refreshBenchUI()
+        log("PT|prog guest instant %s %s", kind, p:match("[^.]+$") or p)
+    else
+        log("PT|error prog guest un1 %s %s", data, tostring(err))
+    end
+end)
+
+net.on("g.prog.lb1", function(_, data)
+    if not safety.guest() or not safeAssetPath(data) then return end
+    local m = pm()
+    local lb = m and m.LogBook
+    if not valid(lb) then return end
+    for i = 1, #lb.Entries do
+        local o = lb.Entries[i].DataObject
+        if valid(o) and path(o) == data then lbKnown[data] = true; return end
+    end
+    local obj = loadAsset(data)
+    if not valid(obj) then return end
+    local muted = {}
+    if not lbReady and os.getenv("PT_MUTATE") ~= "noprogressquiet" and PTNative_Mute then
+        for _, w in ipairs(FindAllOf("UMG_LogBook_NotifMain_C") or {}) do
+            if valid(w) and PTNative_Mute(w:GetAddress(), "OnLogbookEntryAdded") then muted[#muted + 1] = w end
+        end
+    end
+    applyingLb = true
+    local ok, err = pcall(function() lb:AddEntry(obj) end)
+    applyingLb = false
+    for _, w in ipairs(muted) do PTNative_Unmute(w:GetAddress()) end
+    if ok then
+        lbKnown[data] = true
+        log("PT|prog guest instant logbook %s", data:match("[^.]+$") or data)
+    else
+        log("PT|error prog guest lb1 %s %s", data, tostring(err))
+    end
+end)
+
+-- Instant 0-ms native event hooks on unlock graph & logbook (both Host->Guest push and Guest->Host push)
+local progHooks = {}
+local function installProgHooks()
+    if not progHooks.unlock then
+        local g = gstate()
+        if valid(g) then
+            local gCls = path(g:GetClass()) or "/Script/PenDriverPro.BaseGenericGraphState"
+            local any = false
+            for _, fn in ipairs({ "UnlockNode", "PurchaseNode", "MarkAsPurchased" }) do
+                local kind = (fn == "UnlockNode") and "U" or "P"
+                local hooked = pcall(RegisterHook, gCls .. ":" .. fn, function(self, nodeP)
+                    if applyingUn or safety.guest() or #net.guests() == 0 then return end
+                    local gs = self:get()
+                    local node = nodeP and nodeP:get()
+                    if not (valid(gs) and valid(node)) then return end
+                    local p = path(node)
+                    if not safeAssetPath(p) then return end
+                    common.defer(0, function()
+                        if safety.guest() or #net.guests() == 0 or not valid(gs) or not valid(node) then return end
+                        local confirmed = false
+                        pcall(function()
+                            local arr = (kind == "U") and gs.UnlockedNodes or gs.PurchasedNodes
+                            arr:ForEach(function(n)
+                                if valid(n:get()) and path(n:get()) == p then confirmed = true end
+                            end)
+                        end)
+                        if not confirmed then return end
+                        lastSent.un, lastCount.un = nil, nil
+                        refreshBenchUI()
+                        net.toGuests("g.prog.un1", kind .. p)
+                    end)
+                end)
+                if not hooked and gCls ~= "/Script/PenDriverPro.BaseGenericGraphState" then
+                    hooked = pcall(RegisterHook, "/Script/PenDriverPro.BaseGenericGraphState:" .. fn, function(self, nodeP)
+                        if applyingUn or safety.guest() or #net.guests() == 0 then return end
+                        local gs = self:get()
+                        local node = nodeP and nodeP:get()
+                        if not (valid(gs) and valid(node)) then return end
+                        local p = path(node)
+                        if not safeAssetPath(p) then return end
+                        common.defer(0, function()
+                            if safety.guest() or #net.guests() == 0 or not valid(gs) or not valid(node) then return end
+                            local confirmed = false
+                            pcall(function()
+                                local arr = (kind == "U") and gs.UnlockedNodes or gs.PurchasedNodes
+                                arr:ForEach(function(n)
+                                    if valid(n:get()) and path(n:get()) == p then confirmed = true end
+                                end)
+                            end)
+                            if not confirmed then return end
+                            lastSent.un, lastCount.un = nil, nil
+                            refreshBenchUI()
+                            net.toGuests("g.prog.un1", kind .. p)
+                        end)
+                    end)
+                end
+                if hooked then any = true end
+            end
+            if any then progHooks.unlock = true; log("PT|prog unlock graph hooks registered (%s)", gCls) end
+        end
+    end
+    if not progHooks.lb then
+        local m = pm()
+        local lb = m and m.LogBook
+        if valid(lb) then
+            local lbCls = path(lb:GetClass())
+            if lbCls then
+                progHooks.lb = pcall(RegisterHook, lbCls .. ":AddEntry", function(_, objP)
+                    if applyingLb then return end
+                    local obj = objP and objP:get()
+                    if not valid(obj) then return end
+                    local p = path(obj)
+                    if not safeAssetPath(p) then return end
+                    if not safety.guest() then
+                        if #net.guests() == 0 then return end
+                        lastSent.lb, lastCount.lb = nil, nil
+                        net.toGuests("g.prog.lb1", p)
+                    elseif lbReady and net.lifecycle() == "active" then
+                        if not lbKnown[p] and not lbSentUp[p] then
+                            if net.toHost("g.prog.lbadd", p) then
+                                lbKnown[p] = true
+                                lbSentUp[p] = os.clock()
+                                log("PT|prog guest -> host instant logbook %s", p:match("[^.]+$") or p)
+                            end
+                        end
+                    end
+                end)
+                if progHooks.lb then log("PT|prog logbook AddEntry hook registered (%s)", lbCls) end
+            end
+        end
+    end
+end
+LoopInGameThreadWithDelay(1000, function()
+    if not (progHooks.unlock and progHooks.lb) then pcall(installProgHooks) end
+end)
+
 -- Guest blueprint unfurl watcher: forward any locally unfurled blueprint to Host immediately!
 local unfurlHooked, unfurlSent = false, {}
 RegisterLoadMapPreHook(function() unfurlSent = {} end)
@@ -1169,9 +1351,9 @@ local lastAsk = 0
 LoopInGameThreadWithDelay(1000, function()
     if not safety.guest() then got = false; return end
     if not unfurlHooked then
-        local cls = StaticFindObject("/Game/Gameplay/Inventory/Items/Blueprints/BP_RecipeUnfurl.BP_RecipeUnfurl_C")
+        local cls = StaticFindObject("/Game/VFX/Items/Unlocked_Blueprint/BP_RecipeUnfurl.BP_RecipeUnfurl_C")
         if valid(cls) then
-            unfurlHooked = pcall(RegisterHook, "/Game/Gameplay/Inventory/Items/Blueprints/BP_RecipeUnfurl.BP_RecipeUnfurl_C:PlayAnimation", function(self)
+            unfurlHooked = pcall(RegisterHook, "/Game/VFX/Items/Unlocked_Blueprint/BP_RecipeUnfurl.BP_RecipeUnfurl_C:PlayAnimation", function(self)
                 pcall(reportGuestUnfurl, self:get())
             end)
             if unfurlHooked then log("PT|prog guest blueprint unfurl hook registered") end

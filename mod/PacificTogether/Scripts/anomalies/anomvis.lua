@@ -187,7 +187,9 @@ net.on("g.anomvis", function(_, data)
                 st.o = o
                 st.activeUntil = now + 0.45
                 local to = { tonumber(f[3]) or 0, tonumber(f[4]) or 0, tonumber(f[5]) or 0, tonumber(f[6]) or 0, tonumber(f[7]) or 0, tonumber(f[8]) or 0 }
-                if firstSeen or not st.rootCur then
+                local am = package.loaded.anommove
+                local rootOwned = am and am.owns and am.owns(o)
+                if not rootOwned and (firstSeen or not st.rootCur) then
                     local l, r = o:K2_GetActorLocation(), o:K2_GetActorRotation()
                     st.rootCur = { l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll }
                     if (l.X - to[1]) ^ 2 + (l.Y - to[2]) ^ 2 + (l.Z - to[3]) ^ 2 > 1 then
@@ -199,7 +201,7 @@ net.on("g.anomvis", function(_, data)
                         st.rootCur[4], st.rootCur[5], st.rootCur[6] = to[4], to[5], to[6]
                     end
                 end
-                st.rootTgt = to
+                if not rootOwned then st.rootTgt = to end
                 for i = 9, #f do
                     local name, nums = f[i]:match("^(.-)=(.*)$")
                     local c = name and st.names[name]
@@ -250,7 +252,9 @@ LoopInGameThreadWithDelay(16, function()
             else
                 pcall(function()
                     local rc, rt = st.rootCur, st.rootTgt
-                    if rc and rt then
+                    local am = package.loaded.anommove
+                    local rootOwned = am and am.owns and am.owns(o)
+                    if rc and rt and not rootOwned then
                         local d2 = (rc[1] - rt[1]) ^ 2 + (rc[2] - rt[2]) ^ 2 + (rc[3] - rt[3]) ^ 2
                         if d2 > 800 ^ 2 then
                             rc[1], rc[2], rc[3] = rt[1], rt[2], rt[3]
